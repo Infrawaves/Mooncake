@@ -151,6 +151,159 @@ TEST_F(OffloadOnEvictTest, UpsertPreemptsQueuedOffloadWithOffloadOnEvict) {
     service->RemoveAll();
 }
 
+// =============================================================================
+// offload_on_evict_if_missing / refresh_disk_on_evict: PutEnd still offloads;
+// eviction re-offloads what has no disk replica and asks the disk owner to
+// refresh what was read since its put.
+// =============================================================================
+
+class EvictDiskFollowUpTest : public OffloadOnEvictTest {
+   protected:
+    static constexpr uint64_t kLeaseTtlMs = 200;
+    static constexpr size_t kObjectSize = 1024 * 1024;
+
+    std::unique_ptr<MasterService> MakeService(bool if_missing, bool refresh) {
+        MasterServiceConfig config;
+        config.enable_offload = true;
+        config.offload_on_evict_if_missing = if_missing;
+        config.refresh_disk_on_evict = refresh;
+        config.default_kv_lease_ttl = kLeaseTtlMs;
+        auto service = std::make_unique<MasterService>(config);
+        ctx_ = PrepareSegment(*service, "seg", kDefaultSegmentBase,
+                              16 * kObjectSize);
+        EXPECT_TRUE(service->MountLocalDiskSegment(ctx_.client_id, true));
+        return service;
+    }
+
+    // Completes (or, with ack=false, NACKs) every task the PutEnd queued.
+    void FinishOffloads(MasterService& service, bool ack) {
+        auto tasks = service.OffloadObjectHeartbeat(ctx_.client_id, true);
+        ASSERT_TRUE(tasks.has_value());
+        std::vector<StorageObjectMetadata> metas;
+        for (size_t i = 0; i < tasks->size(); ++i) {
+            StorageObjectMetadata meta{};
+            meta.bucket_id = 1;
+            meta.data_size = ack ? static_cast<int64_t>(kObjectSize) : -1;
+            meta.transport_endpoint = "disk";
+            metas.push_back(meta);
+        }
+        ASSERT_TRUE(
+            service.NotifyOffloadSuccess(ctx_.client_id, *tasks, metas));
+    }
+
+    void EvictAll(MasterService& service) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kLeaseTtlMs * 2));
+        MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
+    }
+
+    bool Readable(MasterService& service, const std::string& key) {
+        return service.GetReplicaList(key, TenantId::Default()).has_value();
+    }
+
+    // Acts as if the eviction's read gap (lease TTL + 11 min) had passed
+    // since the puts of `keys`.
+    void AgePuts(MasterService& service, std::vector<std::string> keys) {
+        for (const auto& key : keys) {
+            ASSERT_TRUE(
+                MasterServiceTestPeer(service).BackdatePutStartForTesting(
+                    key, std::chrono::milliseconds(kLeaseTtlMs) +
+                             std::chrono::minutes(12)));
+        }
+    }
+
+    MountedSegmentContext ctx_;
+};
+
+TEST_F(EvictDiskFollowUpTest, IfMissingReoffloadsObjectWithoutDiskReplica) {
+    for (const bool if_missing : {false, true}) {
+        SCOPED_TRACE(if_missing ? "if_missing" : "baseline");
+        auto service = MakeService(if_missing, /*refresh=*/false);
+        PutObject(*service, ctx_.client_id, "k", kObjectSize);
+        FinishOffloads(*service, /*ack=*/false);  // no disk replica left
+        EvictAll(*service);
+
+        auto queued = DrainOffloadQueue(*service, ctx_.client_id);
+        if (if_missing) {
+            ASSERT_EQ(queued.count("k"), 1u);
+            EXPECT_EQ(queued["k"], static_cast<int64_t>(kObjectSize));
+            EXPECT_TRUE(Readable(*service, "k"))
+                << "memory is kept until the offload lands";
+        } else {
+            EXPECT_TRUE(queued.empty());
+            EXPECT_FALSE(Readable(*service, "k"));
+        }
+        service->RemoveAll();
+    }
+}
+
+TEST_F(EvictDiskFollowUpTest, IfMissingLeavesObjectWithDiskReplicaAlone) {
+    auto service = MakeService(/*if_missing=*/true, /*refresh=*/false);
+    PutObject(*service, ctx_.client_id, "k", kObjectSize);
+    FinishOffloads(*service, /*ack=*/true);
+    EvictAll(*service);
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+    EXPECT_TRUE(Readable(*service, "k")) << "still on disk";
+    service->RemoveAll();
+}
+
+TEST_F(EvictDiskFollowUpTest, RefreshQueuedOnlyForObjectsReadSincePut) {
+    for (const bool refresh : {false, true}) {
+        SCOPED_TRACE(refresh ? "refresh" : "baseline");
+        auto service = MakeService(/*if_missing=*/false, refresh);
+        PutObject(*service, ctx_.client_id, "read", kObjectSize);
+        PutObject(*service, ctx_.client_id, "cold", kObjectSize);
+        FinishOffloads(*service, /*ack=*/true);
+        // Only "read" is read, as if past the gap; "cold" keeps the lease
+        // its put left (backdating it would make that lease look late too).
+        AgePuts(*service, {"read"});
+        ASSERT_TRUE(Readable(*service, "read"));
+        EvictAll(*service);
+
+        auto queued = DrainOffloadQueue(*service, ctx_.client_id);
+        if (refresh) {
+            ASSERT_EQ(queued.size(), 1u);
+            ASSERT_EQ(queued.count("read"), 1u);
+            EXPECT_EQ(queued["read"], kLocalDiskRefreshTaskSize);
+        } else {
+            EXPECT_TRUE(queued.empty());
+        }
+        // Both live on through their disk replicas either way.
+        EXPECT_TRUE(Readable(*service, "read"));
+        EXPECT_TRUE(Readable(*service, "cold"));
+        service->RemoveAll();
+    }
+}
+
+// A read soon after the put, as the primary offload's and the SSD backup's
+// source queries are, does not count as a read since the put.
+TEST_F(EvictDiskFollowUpTest, ReadWithinGapAfterPutQueuesNoRefresh) {
+    auto service = MakeService(/*if_missing=*/false, /*refresh=*/true);
+    PutObject(*service, ctx_.client_id, "k", kObjectSize);
+    FinishOffloads(*service, /*ack=*/true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(kLeaseTtlMs));
+    ASSERT_TRUE(Readable(*service, "k"));  // leases it, within the gap
+    EvictAll(*service);
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+    EXPECT_TRUE(Readable(*service, "k")) << "still on disk";
+    service->RemoveAll();
+}
+
+TEST_F(EvictDiskFollowUpTest, DisabledOffloadingIgnoresQueuedRefresh) {
+    auto service = MakeService(/*if_missing=*/false, /*refresh=*/true);
+    PutObject(*service, ctx_.client_id, "k", kObjectSize);
+    FinishOffloads(*service, /*ack=*/true);
+    AgePuts(*service, {"k"});
+    ASSERT_TRUE(Readable(*service, "k"));
+    EvictAll(*service);
+    // Draining with offloading off walks pending tasks to release their pins;
+    // a refresh pins nothing and must not touch the object.
+    auto drained = service->OffloadObjectHeartbeat(ctx_.client_id, false);
+    ASSERT_TRUE(drained.has_value());
+    EXPECT_TRUE(drained->empty());
+    EXPECT_TRUE(Readable(*service, "k"));
+    service->RemoveAll();
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

@@ -1206,6 +1206,28 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
+    // LRU refreshes (refresh_disk_on_evict) write nothing and pin nothing on
+    // the master: refresh the keys on disk and drop them from the offload
+    // batch, so they are neither written nor NACKed.
+    {
+        std::vector<std::string> refresh_keys;
+        std::erase_if(offloading_objects,
+                      [&refresh_keys](const OffloadTaskItem& task) {
+                          if (task.size != kLocalDiskRefreshTaskSize) {
+                              return false;
+                          }
+                          refresh_keys.push_back(
+                              TenantId(task.tenant_id).MakeScopedKey(task.key));
+                          return true;
+                      });
+        if (!refresh_keys.empty() && storage_backend_) {
+            const size_t refreshed =
+                storage_backend_->RefreshKeys(refresh_keys);
+            VLOG(1) << "Refreshed LRU time of " << refreshed << " of "
+                    << refresh_keys.size() << " key(s) on local disk";
+        }
+    }
+
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===

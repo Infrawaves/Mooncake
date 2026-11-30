@@ -121,6 +121,11 @@ class MasterServiceTestPeer {
     void RunBatchEvictForTesting(double evict_ratio_target,
                                  double evict_ratio_lowerbound);
 
+    // Moves the put start of `key` (default tenant) `by` into the past, so a
+    // test can act as if that much time passed since the put.
+    bool BackdatePutStartForTesting(const std::string& key,
+                                    std::chrono::milliseconds by);
+
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
 

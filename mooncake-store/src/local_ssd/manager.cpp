@@ -16,13 +16,23 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
     if (!enable_offloading_) {
         return ErrorCode::UNABLE_OFFLOADING;
     }
+    auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
+    // A real offload supersedes a queued LRU refresh of the same key, even
+    // when the mailbox is full: it takes the refresh's slot. A refresh never
+    // supersedes anything.
+    if (auto it = pending_offloads_.find(index);
+        it != pending_offloads_.end()) {
+        if (it->second.size == kLocalDiskRefreshTaskSize &&
+            task.size != kLocalDiskRefreshTaskSize) {
+            it->second = std::move(task);
+            return ErrorCode::OK;
+        }
+        return ErrorCode::OBJECT_ALREADY_EXISTS;
+    }
     if (pending_offloads_.size() >= limit) {
         return ErrorCode::KEYS_ULTRA_LIMIT;
     }
-    auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
-    if (!pending_offloads_.emplace(std::move(index), std::move(task)).second) {
-        return ErrorCode::OBJECT_ALREADY_EXISTS;
-    }
+    pending_offloads_.emplace(std::move(index), std::move(task));
     return ErrorCode::OK;
 }
 

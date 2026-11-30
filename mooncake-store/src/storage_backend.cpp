@@ -2828,6 +2828,34 @@ std::optional<int64_t> BucketStorageBackend::GetObjectDataSize(
     return it->data_size;
 }
 
+size_t BucketStorageBackend::RefreshKeys(const std::vector<std::string>& keys) {
+    if (bucket_backend_config_.eviction_policy != BucketEvictionPolicy::LRU) {
+        return 0;
+    }
+    const int64_t now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    size_t found = 0;
+    // Same as BatchLoad: the shared lock keeps the bucket alive, the time is
+    // an atomic, and SelectEvictionCandidate repairs the stale lru_index_.
+    SharedMutexLocker lock(&mutex_, shared_lock);
+    for (const auto& key : keys) {
+        const auto* metadata = object_bucket_map_.find(key);
+        if (metadata == nullptr) {
+            continue;
+        }
+        auto bucket_it = buckets_.find(metadata->bucket_id);
+        // A delayed primary refresh must not touch a backup that has since
+        // taken over this key's local mapping.
+        if (bucket_it == buckets_.end() || bucket_it->second->backup) {
+            continue;
+        }
+        bucket_it->second->last_access_ns_.store(now,
+                                                 std::memory_order_relaxed);
+        ++found;
+    }
+    return found;
+}
+
 tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
     // When eviction is enabled, always allow offloading since PrepareEviction
     // will manage capacity by evicting old buckets as needed.
