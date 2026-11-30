@@ -42,6 +42,18 @@ void MasterServiceTestPeer::RunBatchEvictForTesting(
     service_.BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
 }
 
+bool MasterServiceTestPeer::BackdatePutStartForTesting(
+    const std::string& key, std::chrono::milliseconds by) {
+    MasterService::MetadataAccessorRW accessor(
+        &service_, MasterService::ObjectIdentity{
+                       .tenant_id = TenantId::Default(), .user_key = key});
+    if (!accessor.Exists()) {
+        return false;
+    }
+    accessor.Get().put_start_time -= by;
+    return true;
+}
+
 void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
     double evict_ratio_target, double evict_ratio_lowerbound) {
     service_.NoFBatchEvict(evict_ratio_target, evict_ratio_lowerbound);

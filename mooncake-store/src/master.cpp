@@ -257,6 +257,13 @@ DEFINE_bool(offload_on_evict, false,
             "Defer LOCAL_DISK offload to eviction time instead of PutEnd");
 DEFINE_bool(offload_force_evict, false,
             "Force-evict objects exceeding offload cap without disk offload");
+DEFINE_bool(offload_on_evict_if_missing, false,
+            "Keep the PutEnd offload, and also offload at memory eviction an "
+            "object that has no LOCAL_DISK replica left");
+DEFINE_bool(refresh_disk_on_evict, false,
+            "At memory eviction, ask the LOCAL_DISK owner to refresh the LRU "
+            "time of an object read since its put (needs clients that "
+            "understand disk refresh tasks)");
 DEFINE_uint64(offloading_queue_limit, 50000,
               "Maximum number of objects allowed in the offloading queue per "
               "local disk segment. Increase to allow more objects to be "
@@ -614,6 +621,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("offload_force_evict",
                            &master_config.offload_force_evict,
                            FLAGS_offload_force_evict);
+    default_config.GetBool("offload_on_evict_if_missing",
+                           &master_config.offload_on_evict_if_missing,
+                           FLAGS_offload_on_evict_if_missing);
+    default_config.GetBool("refresh_disk_on_evict",
+                           &master_config.refresh_disk_on_evict,
+                           FLAGS_refresh_disk_on_evict);
     {
         uint64_t tmp_offloading_queue_limit = FLAGS_offloading_queue_limit;
         default_config.GetUInt64("offloading_queue_limit",
@@ -970,6 +983,17 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_force_evict = FLAGS_offload_force_evict;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_if_missing", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_if_missing =
+            FLAGS_offload_on_evict_if_missing;
+    }
+    if ((google::GetCommandLineFlagInfo("refresh_disk_on_evict", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.refresh_disk_on_evict = FLAGS_refresh_disk_on_evict;
     }
     if ((google::GetCommandLineFlagInfo("offloading_queue_limit", &info) &&
          !info.is_default) ||
@@ -1636,6 +1660,9 @@ int main(int argc, char* argv[]) {
         << ", kv_events_backend_id=" << master_config.kv_events_backend_id
         << ", offload_on_evict=" << master_config.offload_on_evict
         << ", offload_force_evict=" << master_config.offload_force_evict
+        << ", offload_on_evict_if_missing="
+        << master_config.offload_on_evict_if_missing
+        << ", refresh_disk_on_evict=" << master_config.refresh_disk_on_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
         << ", ha_backend_type=" << master_config.ha_backend_type

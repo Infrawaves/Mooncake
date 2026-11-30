@@ -47,6 +47,61 @@ TEST(LocalSsdTaskMailboxTest, DisabledOffloadingDrainsPendingTasks) {
                 ErrorCode::UNABLE_OFFLOADING);
 }
 
+TEST(LocalSsdTaskMailboxTest, RealOffloadSupersedesQueuedRefresh) {
+    LocalSsdTaskMailbox mailbox(true);
+    const auto refresh = [](const std::string& key) {
+        return Offload("t", key, kLocalDiskRefreshTaskSize);
+    };
+    // A queued refresh is replaced by a real offload of the same key.
+    EXPECT_TRUE(mailbox.EnqueueOffload(refresh("a"), 10) == ErrorCode::OK);
+    EXPECT_TRUE(mailbox.EnqueueOffload(refresh("a"), 10) ==
+                ErrorCode::OBJECT_ALREADY_EXISTS);
+    EXPECT_TRUE(mailbox.EnqueueOffload(Offload("t", "a", 7), 10) ==
+                ErrorCode::OK);
+    // A refresh never replaces a queued real offload.
+    EXPECT_TRUE(mailbox.EnqueueOffload(Offload("t", "b", 9), 10) ==
+                ErrorCode::OK);
+    EXPECT_TRUE(mailbox.EnqueueOffload(refresh("b"), 10) ==
+                ErrorCode::OBJECT_ALREADY_EXISTS);
+    // Refreshes respect the limit they are given.
+    EXPECT_TRUE(mailbox.EnqueueOffload(refresh("c"), 2) ==
+                ErrorCode::KEYS_ULTRA_LIMIT);
+
+    auto tasks = mailbox.SetOffloadingAndTakePending(true);
+    ASSERT_EQ(tasks.size(), 2u);
+    for (const auto& task : tasks) {
+        EXPECT_EQ(task.size, task.key == "a" ? 7 : 9) << task.key;
+    }
+}
+
+TEST(LocalSsdTaskMailboxTest, RealOffloadSupersedesRefreshInFullMailbox) {
+    LocalSsdTaskMailbox mailbox(true);
+    // Fill the mailbox (limit 2) with a refresh of "a" and an offload of "b".
+    EXPECT_TRUE(mailbox.EnqueueOffload(
+                    Offload("t", "a", kLocalDiskRefreshTaskSize), 2) ==
+                ErrorCode::OK);
+    EXPECT_TRUE(mailbox.EnqueueOffload(Offload("t", "b", 9), 2) ==
+                ErrorCode::OK);
+    // Full: a new key is rejected, and so is a new refresh.
+    EXPECT_TRUE(mailbox.EnqueueOffload(Offload("t", "c", 5), 2) ==
+                ErrorCode::KEYS_ULTRA_LIMIT);
+    EXPECT_TRUE(mailbox.EnqueueOffload(
+                    Offload("t", "d", kLocalDiskRefreshTaskSize), 2) ==
+                ErrorCode::KEYS_ULTRA_LIMIT);
+    // A real offload of "a" takes the refresh's slot even though it is full.
+    EXPECT_TRUE(mailbox.EnqueueOffload(Offload("t", "a", 7), 2) ==
+                ErrorCode::OK);
+    // A queued key is reported as such, full or not.
+    EXPECT_TRUE(mailbox.EnqueueOffload(Offload("t", "b", 9), 2) ==
+                ErrorCode::OBJECT_ALREADY_EXISTS);
+
+    auto tasks = mailbox.SetOffloadingAndTakePending(true);
+    ASSERT_EQ(tasks.size(), 2u);
+    for (const auto& task : tasks) {
+        EXPECT_EQ(task.size, task.key == "a" ? 7 : 9) << task.key;
+    }
+}
+
 TEST(LocalSsdTaskMailboxTest, PromotionsAreBatchedAndRemoveAllIsConsumed) {
     LocalSsdTaskMailbox mailbox(false);
     EXPECT_TRUE(mailbox.EnqueuePromotion(Promotion("a", "key", 1)) ==

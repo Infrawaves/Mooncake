@@ -155,6 +155,26 @@ TEST_F(StorageBackendBackupTest, FifoSkipsPinned) {
     EXPECT_FALSE(backend.IsExist("p0_0").value());
 }
 
+TEST_F(StorageBackendBackupTest, PrimaryRefreshDoesNotTouchBackupMapping) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    Write(backend, "primary_", 1, false);
+    Write(backend, "backup_", 1, true);
+    const auto before = backend.ListPinnedBackupBuckets(1);
+    ASSERT_EQ(before.size(), 1u);
+
+    // A delayed primary refresh can find a backup under the same local key.
+    // It must neither count nor refresh that backup (backup refresh has its
+    // own path), and missing/previously-evicted keys stay harmless no-ops.
+    EXPECT_EQ(backend.RefreshKeys({"primary_0", "backup_0", "missing"}), 1u);
+    const auto after = backend.ListPinnedBackupBuckets(1);
+    ASSERT_EQ(after.size(), 1u);
+    EXPECT_EQ(after[0].last_access_ns, before[0].last_access_ns);
+    EXPECT_EQ(backend.RefreshKeys({"backup_0", "missing"}), 0u);
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+}
+
 TEST_F(StorageBackendBackupTest, SampleRotatesWithSeed) {
     BucketStorageBackend backend(config_, bucket_config_);
     ASSERT_TRUE(backend.Init().has_value());

@@ -13,13 +13,24 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     ObjectMetadata& metadata = hold.metadata();
     // A local-disk replica whose removal awaits durability no longer keeps
     // the data, so it does not spare the object its offload.
-    if (metadata.HasReplica([](const Replica& replica) {
-            return replica.is_local_disk_replica() && replica.is_completed();
-        })) {
+    const Replica* disk = metadata.GetFirstReplica([](const Replica& replica) {
+        return replica.is_local_disk_replica() && replica.is_completed();
+    });
+    if (disk != nullptr) {
+        if (options_.refresh_disk &&
+            metadata.EvictionDeadline() >
+                metadata.put_start_time + options_.read_gap) {
+            if (const auto owner = disk->get_local_disk_client_id()) {
+                queue_.Refresh(ns.id(), hold.key(), *owner);
+            }
+        }
         return inner_.Apply(ns, hold, plan, so_far);
     }
     // The replica an offload in flight pinned keeps the data until it lands.
     if (hold.state().offloading_task.has_value()) {
+        return inner_.Apply(ns, hold, plan, so_far);
+    }
+    if (!options_.offload_missing) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
     if (options_.force_evict && static_cast<long>(so_far.Count(

@@ -185,6 +185,8 @@ struct MasterConfig {
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_on_evict_if_missing = false;
+    bool refresh_disk_on_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
 
@@ -303,6 +305,8 @@ class MasterServiceSupervisorConfig {
     bool enable_cxl = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_on_evict_if_missing = false;
+    bool refresh_disk_on_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool promotion_on_hit = false;
@@ -365,6 +369,8 @@ class MasterServiceSupervisorConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_on_evict_if_missing = config.offload_on_evict_if_missing;
+        refresh_disk_on_evict = config.refresh_disk_on_evict;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
@@ -564,6 +570,8 @@ class WrappedMasterServiceConfig {
     bool enable_offload = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_on_evict_if_missing = false;
+    bool refresh_disk_on_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool promotion_on_hit = false;
@@ -658,6 +666,8 @@ class WrappedMasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_on_evict_if_missing = config.offload_on_evict_if_missing;
+        refresh_disk_on_evict = config.refresh_disk_on_evict;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
@@ -785,6 +795,8 @@ class WrappedMasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_on_evict_if_missing = config.offload_on_evict_if_missing;
+        refresh_disk_on_evict = config.refresh_disk_on_evict;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
@@ -1246,6 +1258,8 @@ class MasterServiceConfig {
     bool enable_offload = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_on_evict_if_missing = false;
+    bool refresh_disk_on_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool promotion_on_hit = false;
@@ -1338,6 +1352,8 @@ class MasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_on_evict_if_missing = config.offload_on_evict_if_missing;
+        refresh_disk_on_evict = config.refresh_disk_on_evict;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
