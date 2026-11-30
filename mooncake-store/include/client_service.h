@@ -227,6 +227,11 @@ class Client {
     // a failed read; see MasterService::BatchGetBackupReplicaList.
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQueryBackup(
         const std::vector<std::string>& object_keys);
+    // Leased source query for the SSD backup worker: does not count as a user
+    // read on the master; see MasterService::BatchGetReplicaListForBackup.
+    std::vector<tl::expected<QueryResult, ErrorCode>> BatchQueryForBackup(
+        const std::vector<std::string>& object_keys,
+        const std::string& tenant_id);
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
         const std::vector<std::string>& object_keys,
         const std::string& tenant_id);

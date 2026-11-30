@@ -465,6 +465,12 @@ class FileStorage {
         std::chrono::milliseconds staging_wait{60000};
         static BackupConfig FromEnvironment(int64_t ssd_total_size_limit,
                                             int64_t dram_segment_bytes);
+        // The SSD size the backup capacity is derived from: the smaller of
+        // the file storage limit (MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES)
+        // and the bucket quota eviction enforces
+        // (MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE), each only when > 0.
+        static int64_t SsdLimitFor(int64_t total_size_limit,
+                                   int64_t bucket_quota);
     };
     tl::expected<void, ErrorCode> StartBackupWorker();
     void BackupTick();

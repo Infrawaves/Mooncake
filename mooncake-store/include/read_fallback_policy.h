@@ -30,7 +30,7 @@ struct ReadFallbackPlan {
 // How long a failed primary endpoint is bypassed
 // (MC_SSD_BACKUP_SUSPECT_TTL_MS). 0 disables the bypass. Bounded so `now + ttl`
 // cannot overflow the clock.
-inline constexpr std::chrono::milliseconds kDefaultSuspectTtl{30000};
+inline constexpr std::chrono::milliseconds kDefaultSuspectTtl{15000};
 inline constexpr std::chrono::milliseconds kMaxSuspectTtl{24LL * 3600 * 1000};
 
 // Unset or empty: the default. A sign, garbage, out-of-range or > 24 h value

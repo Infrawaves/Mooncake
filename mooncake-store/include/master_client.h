@@ -552,6 +552,9 @@ class MasterClient {
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetBackupReplicaList(const std::vector<std::string>& object_keys,
                               const std::string& tenant_id);
+    [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForBackup(const std::vector<std::string>& object_keys,
+                                 const std::string& tenant_id);
     [[nodiscard]] tl::expected<BackupHeartbeatResponse, ErrorCode>
     BackupObjectHeartbeat(const UUID& client_id, const std::string& endpoint,
                           int64_t backup_used_bytes,

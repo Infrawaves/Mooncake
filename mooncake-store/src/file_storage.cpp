@@ -1867,9 +1867,27 @@ FileStorage::BackupConfig FileStorage::BackupConfig::FromEnvironment(
     return c;
 }
 
+int64_t FileStorage::BackupConfig::SsdLimitFor(int64_t total_size_limit,
+                                               int64_t bucket_quota) {
+    if (bucket_quota <= 0) return total_size_limit;
+    if (total_size_limit <= 0) return bucket_quota;
+    return std::min(total_size_limit, bucket_quota);
+}
+
 tl::expected<void, ErrorCode> FileStorage::StartBackupWorker() {
-    backup_config_ = BackupConfig::FromEnvironment(config_.total_size_limit,
-                                                   config_.dram_segment_bytes);
+    // The bucket backend's Init() (before this) resolved its quota.
+    const auto bucket =
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    const int64_t bucket_quota = bucket ? bucket->EffectiveMaxTotalSize() : 0;
+    const int64_t ssd_limit =
+        BackupConfig::SsdLimitFor(config_.total_size_limit, bucket_quota);
+    backup_config_ =
+        BackupConfig::FromEnvironment(ssd_limit, config_.dram_segment_bytes);
+    if (backup_config_.enabled) {
+        LOG(INFO) << "SSD backup capacity derived from ssd_limit=" << ssd_limit
+                  << " (total_size_limit=" << config_.total_size_limit
+                  << ", bucket max_total_size=" << bucket_quota << ")";
+    }
     if (!backup_config_.enabled) {
         return {};
     }
@@ -2504,9 +2522,10 @@ FileStorage::PreparedBackup FileStorage::ReadBackupBatch(
             const std::vector<std::string> window(keys.begin() + next,
                                                   keys.begin() + wend);
             // Leased query: the source cannot be evicted and reused while we
-            // read it.
+            // read it. Uses the backup-only RPC so backup reads do not bump
+            // user read metrics or trigger read-path side effects.
             const auto queried_at = std::chrono::steady_clock::now();
-            auto queries = client_->BatchQuery(window, tenant_id);
+            auto queries = client_->BatchQueryForBackup(window, tenant_id);
             BackupStage("after_query", window.size());
             if (BackupStopRequested()) {  // no transfer after the query either
                 group_failed += keys.size() - next;
@@ -2657,7 +2676,8 @@ FileStorage::PreparedBackup FileStorage::ReadBackupBatch(
                 if (!expired.empty() && !BackupStopRequested()) {
                     std::vector<std::string> again_keys;
                     for (size_t i : expired) again_keys.push_back(read_keys[i]);
-                    auto again_q = client_->BatchQuery(again_keys, tenant_id);
+                    auto again_q =
+                        client_->BatchQueryForBackup(again_keys, tenant_id);
                     BackupStage("after_query", again_keys.size());
                     std::vector<size_t> again_idx;
                     std::vector<std::string> again_read;

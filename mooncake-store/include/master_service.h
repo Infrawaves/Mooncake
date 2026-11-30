@@ -837,6 +837,15 @@ class MasterService {
     BatchGetBackupReplicaList(const std::vector<std::string>& keys,
                               const TenantId& tenant_id);
 
+    // Backup source query: returns readable primary replicas and grants a read
+    // lease like BatchGetReplicaList, without bumping user read metrics
+    // (total_get_nums, valid_get_nums, mem/file_cache_hit_*) or triggering
+    // read-path side effects (promotion-on-hit, backup refresh, dynamic
+    // replication access tracking).
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForBackup(const std::vector<std::string>& keys,
+                                 const TenantId& tenant_id);
+
     // Admin: SSD backup coverage, computed by one scan of all metadata (call
     // on demand, not on every metrics scrape). A "domain" is a host_id; an
     // object's domains are the hosts of its readable DRAM and SSD copies.
@@ -1671,6 +1680,14 @@ class MasterService {
                                        ObjectMetadata& metadata,
                                        route::ObjectState& state,
                                        Replica& memory_replica);
+    // A promotion served from the primary SSD copy of an object that has no
+    // backup (its backup was evicted on the holder, or never placed): queue
+    // a new backup from the fresh DRAM copy. An existing backup was already
+    // refreshed by the SSD read that triggered the promotion. Requires the
+    // key's lock.
+    void RearmBackupAfterPrimaryPromotion(const ObjectIdentity& object_id,
+                                          const ObjectMetadata& metadata,
+                                          const Replica& memory_replica);
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr);

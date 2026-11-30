@@ -4932,10 +4932,17 @@ void MasterService::ReadFollowUps::Run(MasterService& service) const {
         service.dynamic_replication_.RecordAccess(object_id.tenant_id,
                                                   object_id.user_key);
     }
-    for (const auto& [holder, object_id] : backup_refreshes_) {
-        service.ssd_backup_.EnqueueRefresh(
-            holder, BackupRefreshItem{.tenant_id = object_id.tenant_id.value(),
-                                      .key = object_id.user_key});
+    if (!backup_refreshes_.empty()) {
+        // One coordinator lock for the whole batch of reads.
+        std::vector<std::pair<UUID, BackupRefreshItem>> refreshes;
+        refreshes.reserve(backup_refreshes_.size());
+        for (const auto& [holder, object_id] : backup_refreshes_) {
+            refreshes.emplace_back(
+                holder,
+                BackupRefreshItem{.tenant_id = object_id.tenant_id.value(),
+                                  .key = object_id.user_key});
+        }
+        service.ssd_backup_.EnqueueRefreshes(std::move(refreshes));
     }
 }
 
@@ -8781,6 +8788,42 @@ void MasterService::ReprotectAfterBackupPromotion(
     MasterMetricManager::instance().inc_ssd_backup_reprotected();
 }
 
+void MasterService::RearmBackupAfterPrimaryPromotion(
+    const ObjectIdentity& object_id, const ObjectMetadata& metadata,
+    const Replica& memory_replica) {
+    if (!ssd_backup_.Enabled() || !enable_offload_ || offload_on_evict_ ||
+        !memory_replica.is_memory_replica() || !memory_replica.is_completed() ||
+        metadata.HasReplica(&Replica::fn_is_local_disk_backup_replica)) {
+        return;
+    }
+    // Only a promotion from the primary SSD copy: the new backup must not
+    // share that copy's machine (as RequeueBackupsHeldBy).
+    std::optional<UUID> primary_ssd;
+    for (const auto& r : metadata.GetAllReplicas()) {
+        if (r.is_local_disk_replica() && r.is_completed()) {
+            primary_ssd = r.get_local_disk_client_id();
+            break;
+        }
+    }
+    if (!primary_ssd) return;
+    std::optional<UUID> source;
+    for (const auto& name : memory_replica.get_segment_names()) {
+        if (!name) continue;
+        auto allocator_access = segment_manager_.getAllocatorAccess();
+        source = allocator_access.GetOwnerClientId(*name);
+        break;
+    }
+    if (!source) return;
+    ssd_backup_.OnPut(
+        *source, std::string(),
+        BackupTaskItem{.tenant_id = object_id.tenant_id.value(),
+                       .key = object_id.user_key,
+                       .size = static_cast<int64_t>(metadata.TotalLength()),
+                       .version = BackupVersionOf(metadata)},
+        std::chrono::steady_clock::now(), primary_ssd);
+    MasterMetricManager::instance().inc_ssd_backup_rearmed();
+}
+
 void MasterService::RequeueBackupsHeldBy(const UUID& holder) {
     if (!ssd_backup_.Enabled()) return;
     uint64_t requeued = 0;
@@ -8889,6 +8932,9 @@ void MasterService::PublishSsdBackupMetrics() {
         w.expired = static_cast<int64_t>(st.deferred_expired);
         w.no_candidate = static_cast<int64_t>(st.deferred_no_candidate);
         w.removed = static_cast<int64_t>(st.deferred_removed);
+        w.requeued = static_cast<int64_t>(st.batches_requeued);
+        w.unconfirmed_objects = static_cast<int64_t>(st.objects_unconfirmed);
+        w.inflight_removed = static_cast<int64_t>(st.inflight_removed);
         w.waiting_batches = static_cast<int64_t>(st.waiting_batches);
         w.waiting_tasks = static_cast<int64_t>(st.waiting_tasks);
         w.waiting_bytes = static_cast<int64_t>(st.waiting_bytes);
@@ -9065,6 +9111,44 @@ MasterService::BatchGetBackupReplicaList(const std::vector<std::string>& keys,
         results[i] =
             GetReplicaListResponse(std::move(list), default_kv_lease_ttl_,
                                    metadata.GetPart(0).checksum());
+    }
+    return results;
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterService::BatchGetReplicaListForBackup(
+    const std::vector<std::string>& keys, const TenantId& tenant_id) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> results(
+        keys.size(), tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    if (keys.empty()) {
+        return results;
+    }
+    const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
+        if (!accessor.Exists()) {
+            continue;
+        }
+        const auto& metadata = accessor.Get();
+        auto replica_list = GetReadableReplicaDescriptors(metadata);
+        if (replica_list.empty()) {
+            if (metadata.AllReplicas([](const Replica& replica) {
+                    return replica.status() == ReplicaStatus::REMOVED;
+                })) {
+                results[i] = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+            } else {
+                results[i] =
+                    tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+            }
+            continue;
+        }
+        metadata.GrantReadLease(
+            std::chrono::milliseconds(default_kv_lease_ttl_));
+        results[i] = GetReplicaListResponse(std::move(replica_list),
+                                            default_kv_lease_ttl_,
+                                            metadata.GetPart(0).checksum());
     }
     return results;
 }
@@ -10171,6 +10255,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     if (staged != nullptr) {
         ReprotectAfterBackupPromotion(object_id, metadata, accessor.GetState(),
                                       *staged);
+        RearmBackupAfterPrimaryPromotion(object_id, metadata, *staged);
     }
     SyncKvObjectState(key, metadata, object_id.tenant_id, previous_kv_media);
     if (from_prefetch) {

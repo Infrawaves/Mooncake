@@ -12,8 +12,11 @@ error, the reader retries the same key from its backup in the same call, and
 marks the failed endpoint as suspect for a short time so later reads of its
 keys go to their backups directly.
 
-SSD backup is **off by default**. With both switches unset, the master,
-clients and readers behave exactly as without this feature.
+SSD backup is **off by default**. With both switches unset, no backup
+scheduling, backup I/O, or read fallback runs. A few shared code paths still
+execute lightweight bookkeeping on all clients (tracking registering buckets
+and pending-eviction keys during bucket commit, and routing `batch_get_into*`
+through `ReadWithBackupFallback` before its disabled fast path).
 
 It builds on [SSD Offload](ssd-offload); configure and verify offload first.
 
@@ -50,13 +53,17 @@ against the same disk.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MC_SSD_BACKUP_CAPACITY_BYTES` | 2 × the client's DRAM segment (SSD limit / 8 if unknown) | Pinned backup bytes a client may hold; clamped to half of its SSD limit |
+| `MC_SSD_BACKUP_CAPACITY_BYTES` | 2 × the client's DRAM segment (SSD limit / 8 if unknown) | Pinned backup bytes a client may hold; clamped to half of its SSD limit. The SSD limit is the smaller positive value of `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` (the logical quota eviction enforces, default 90% of the disk) and `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` |
 | `MC_SSD_BACKUP_PIN_HIGH_RATIO` / `MC_SSD_BACKUP_PIN_LOW_RATIO` | 0.95 / 0.90 | When pinned backups reach the high ratio of the capacity, the holder demotes backups until it is below the low ratio |
 
 The capacity limits **pinned** backups only. A demoted backup is unpinned
 and becomes ordinary evictable cache: it still occupies SSD space, and still
 serves reads, until the normal eviction policy removes it. Total SSD use by
 backups can therefore exceed `MC_SSD_BACKUP_CAPACITY_BYTES`.
+
+The separate `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` limit is not used
+to derive this pin cap. If it is lower than the limits above, configure
+`MC_SSD_BACKUP_CAPACITY_BYTES` explicitly to leave room for primary writes.
 
 Backup buckets do not survive a client restart: the master drops a client's
 backups when it goes away, and the client deletes them at startup.
@@ -69,17 +76,33 @@ Defaults are suitable for most deployments.
 |---|---|---|
 | `MC_SSD_BACKUP_BATCH_KEYS` / `MC_SSD_BACKUP_BATCH_BYTES` | 500 / 256 MiB | A backup batch is sent when it reaches either limit |
 | `MC_SSD_BACKUP_BATCH_MAX_AGE_MS` | 10000 | A partial batch is sent after this age |
-| `MC_SSD_BACKUP_TASK_TIMEOUT_MS` | 30000 | A delivered batch not acknowledged within this time is dropped and its reservation released |
+| `MC_SSD_BACKUP_TASK_TIMEOUT_MS` | 30000 | A batch the holder received and did not acknowledge within this time has its reservation released and counts as unconfirmed |
+| `MC_SSD_BACKUP_DEFER_MAX_AGE_MS` | 600000 | Maximum age of a queued or deferred batch, preserved across reassignment; 0 disables deferred waiting |
 | `MC_SSD_BACKUP_MAX_INFLIGHT_BYTES` | 2 GiB | Unacknowledged backup bytes per holder |
 | `MC_SSD_BACKUP_READ_CHUNK_BYTES` | 1 MiB | A holder pulls a batch's source data in chunks of this size, so backup reads do not block foreground transfers on the same connection |
+| `MC_SSD_BACKUP_SUSPECT_TTL_MS` | 15000 | How long each RealClient instance bypasses a suspect endpoint when a readable backup is available; 0 disables the bypass |
+| `MC_SSD_BACKUP_MAX_REFRESHES_PER_HEARTBEAT` | 50000 | Backup LRU refresh hints sent to a holder per heartbeat; queued hints for the same tenant/key coalesce. The rest wait for a later heartbeat, up to 200000 hints per holder; excess hints are dropped and counted |
 | `MC_SSD_BACKUP_MAX_WRITE_BPS` | 0 (unlimited) | Backup write rate limit per holder (see the note below) |
 
-A holder sends its next backup heartbeat only after it has finished the
-batches it received. If a low `MC_SSD_BACKUP_MAX_WRITE_BPS` (or a very slow
-source) makes one round take longer than about 30 seconds, the master treats
-the holder as stale and drops the batches still waiting for it. Keep the
-limit high enough that `4 × MC_SSD_BACKUP_BATCH_BYTES` is written well
-within 30 seconds, or lower `MC_SSD_BACKUP_BATCH_BYTES` together with it.
+A holder takes new batches with a backup heartbeat that it sends between
+rounds of work, so a busy holder can go quiet for a while. When the master
+has not received its backup heartbeat for 30 seconds, it stops assigning
+new batches to that holder and attempts to reassign batches not yet handed
+out. The holder stays registered; a fresh heartbeat makes it eligible again
+subject to capacity, placement and cooldown checks.
+
+Before reassignment, both heartbeat and client-removal paths release expired
+reservations and waiting work. Reassigned batches retain their original age
+and placement constraints. Waiting limits and age limits still apply;
+missing sources, no eligible host, expiry or queue overflow can drop work.
+
+When the client is removed through offboarding or SSD unmount, outstanding
+batches already handed to it count as lost. Delivered batches that exceed
+`MC_SSD_BACKUP_TASK_TIMEOUT_MS` count as unconfirmed instead
+(`master_ssd_backup_unconfirmed_objects_total`): a late completion can still
+register them. Slow reads, writes, staging waits or rate limits can still
+cause these delivered-task timeouts and cooldowns. Checks run on backup
+heartbeats and client removal, rather than on an exact timer.
 
 ## Cost
 
@@ -113,6 +136,28 @@ dropped when their holders restart.
 ## Limitations
 
 - One backup per object.
+- **Master restart / failover without OpLog or snapshot:** clients re-register
+  primary buckets only (`BucketScan` skips backup buckets), so existing backups
+  are not restored after a master restart.
+- **Re-protection coverage:**
+  - *Holder lost:* objects that still have a readable DRAM copy are re-queued
+    for a backup attempt on another host; objects that live only on their
+    primary SSD are not backfilled from SSD.
+  - *Holder restarted:* backup buckets are deleted on startup (`Init()`), so a
+    holder restart behaves like losing that holder (preserving and
+    re-registering backups across restarts is left for a follow-up).
+  - *Object cold (SSD-only):* once a demoted backup is evicted by the holder's
+    LRU, an SSD-only object stays without a backup while it remains cold.
+  - *Object hot again:* promotion from primary SSD back to DRAM queues a new
+    backup when none is registered. Promotion from a backup when the primary
+    is gone queues a primary SSD write and a new backup on another host.
+  - *No eligible holder:* a repair attempt can be dropped if no suitable host
+    exists. A later holder restart does not rescan all unprotected keys;
+    re-protection depends on a later put or qualifying promotion. The DRAM
+    source must remain readable until the backup worker reads it.
+  - *Normal SSD eviction:* deleting a disk replica does not immediately
+    enqueue a replacement. These repair hooks do not guarantee a minimum
+    SSD replica count for every key.
 - Reads fail over to the backup only after the transport reports the failure
   of the primary; the first reads after a host failure can take a few
   seconds.

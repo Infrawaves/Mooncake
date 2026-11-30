@@ -3096,7 +3096,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         std::unique_ptr<void, void (*)(void*)> temp_buffer{nullptr,
                                                            [](void*) {}};
 
-        if (aligned_size <= kAlignedBufferSize && aligned_io_buffer_) {
+        // Held until write_aligned below has returned: the shared buffer is
+        // used by one writer at a time (try_lock, never waits).
+        std::unique_lock<std::mutex> shared_buffer_lock(
+            aligned_io_buffer_mutex_, std::defer_lock);
+        const bool fits_shared =
+            aligned_size <= kAlignedBufferSize && aligned_io_buffer_;
+        if (fits_shared && shared_buffer_lock.try_lock()) {
             // Use the pre-allocated buffer
             write_buffer = aligned_io_buffer_.get();
         } else {
@@ -3113,10 +3119,16 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
             temp_buffer = std::unique_ptr<void, void (*)(void*)>(
                 buf, [](void* p) { free(p); });
             write_buffer = buf;
-            LOG(WARNING) << "WriteBucket: bucket_id=" << bucket_id
-                         << " requires " << aligned_size
-                         << " bytes, exceeds buffer size " << kAlignedBufferSize
-                         << ", using temporary allocation";
+            if (!fits_shared) {
+                LOG(WARNING)
+                    << "WriteBucket: bucket_id=" << bucket_id << " requires "
+                    << aligned_size << " bytes, exceeds buffer size "
+                    << kAlignedBufferSize << ", using temporary allocation";
+            } else {
+                VLOG(1) << "WriteBucket: bucket_id=" << bucket_id
+                        << " shared aligned buffer busy, using temporary "
+                           "allocation";
+            }
         }
 
         // Aggregate all iovs data into the aligned buffer

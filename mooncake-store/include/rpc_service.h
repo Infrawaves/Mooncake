@@ -271,6 +271,10 @@ class WrappedMasterService {
     BatchGetBackupReplicaList(const std::vector<std::string>& keys,
                               const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForBackup(const std::vector<std::string>& keys,
+                                 const std::string& tenant_id = "default");
+
     tl::expected<BackupHeartbeatResponse, ErrorCode> BackupObjectHeartbeat(
         const UUID& client_id, const std::string& endpoint,
         int64_t backup_used_bytes, int64_t backup_capacity_bytes);

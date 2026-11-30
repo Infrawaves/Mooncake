@@ -82,6 +82,12 @@ add_compile_options(-fno-tree-slp-vectorize)
 option(BUILD_EXAMPLES "Build examples" ON)
 
 option(BUILD_UNIT_TESTS "Build unit tests" ON)
+# In-process transfer fault hooks (TransferFaultsForTest) used by unit tests
+# and fault audits. Compiled out of production builds (BUILD_UNIT_TESTS=OFF,
+# MOONCAKE_TEST_FAILPOINTS=OFF).
+if(MOONCAKE_TEST_FAILPOINTS OR BUILD_UNIT_TESTS)
+  add_compile_definitions(MOONCAKE_ENABLE_TRANSFER_FAULTS)
+endif()
 if(BUILD_UNIT_TESTS)
   include(${CMAKE_CURRENT_LIST_DIR}/FindGTest.cmake)
 endif()

@@ -712,6 +712,81 @@ TEST_F(StorageBackendBackupTest, FailedMarkerCleanupReservesItsId) {
     EXPECT_FALSE(fs::exists(dir_ / (h + ".backup")));  // now cleaned up
 }
 
+#ifdef USE_URING
+// Concurrent primary and backup writes with use_uring enabled, verified by
+// reading every byte back. Note: OpenFile currently opens write files as
+// PosixFile (io_uring is used on reads), so this exercises concurrent Posix
+// writes + io_uring reads today and will also cover the aligned_io_buffer_
+// guard in WriteBucket if write-side io_uring is enabled in the future.
+TEST_F(StorageBackendBackupTest, ConcurrentUringWritesKeepTheirBytes) {
+    config_.use_uring = true;
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    constexpr int kRounds = 60;
+    constexpr int kKeys = 4;
+    constexpr size_t kValue = 1
+                              << 20;  // 4 MiB buckets, under the 32 MiB buffer
+    auto handler = [](const std::vector<std::string>&,
+                      std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    auto fill = [](bool backup, int round, int key) {
+        return static_cast<char>((backup ? 0x80 : 0x00) |
+                                 ((round * kKeys + key) & 0x7f));
+    };
+    std::atomic<bool> failed{false};
+    auto writer = [&](bool backup) {
+        for (int r = 0; r < kRounds; ++r) {
+            std::vector<std::string> values;
+            values.reserve(kKeys);
+            std::unordered_map<std::string, std::vector<Slice>> batch;
+            for (int k = 0; k < kKeys; ++k) {
+                values.emplace_back(kValue, fill(backup, r, k));
+            }
+            for (int k = 0; k < kKeys; ++k) {
+                batch[(backup ? "bk_" : "pk_") + std::to_string(r) + "_" +
+                      std::to_string(k)] = {
+                    Slice{values[k].data(), values[k].size()}};
+            }
+            auto res = backup ? backend.BatchOffloadBackup(batch, handler)
+                              : backend.BatchOffload(batch, handler);
+            if (!res.has_value()) failed = true;
+        }
+    };
+    std::thread a([&] { writer(false); });
+    std::thread b([&] { writer(true); });
+    a.join();
+    b.join();
+    ASSERT_FALSE(failed.load());
+    size_t bad = 0;
+    for (bool backup : {false, true}) {
+        for (int r = 0; r < kRounds; ++r) {
+            for (int k = 0; k < kKeys; ++k) {
+                const std::string key = (backup ? "bk_" : "pk_") +
+                                        std::to_string(r) + "_" +
+                                        std::to_string(k);
+                // io_uring reads whole 4 KiB blocks with O_DIRECT into the
+                // destination and points the slice at the value inside it:
+                // the buffer must be aligned and padded.
+                void* buf = nullptr;
+                ASSERT_EQ(posix_memalign(&buf, 4096, kValue + 2 * 4096), 0);
+                std::unordered_map<std::string, Slice> read{
+                    {key, Slice{buf, kValue}}};
+                const bool ok = backend.BatchLoad(read).has_value();
+                const char* p = static_cast<const char*>(read[key].ptr);
+                const char want = fill(backup, r, k);
+                if (!ok || std::any_of(p, p + kValue,
+                                       [want](char c) { return c != want; })) {
+                    ++bad;
+                }
+                std::free(buf);
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0u) << "objects with bytes from another bucket";
+}
+#endif  // USE_URING
+
 // Cost of the per-tick backup bookkeeping at production-like bucket counts.
 // Off by default: MC_SSD_BACKUP_BENCH=1 [MC_SSD_BACKUP_BENCH_BUCKETS=N]
 // [MC_SSD_BACKUP_BENCH_DIR=path].

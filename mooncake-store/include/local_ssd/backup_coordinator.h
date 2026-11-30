@@ -39,10 +39,19 @@ class SsdBackupCoordinator {
         uint32_t batch_keys = 500;
         // A partial batch older than this is dispatched anyway.
         std::chrono::milliseconds batch_max_age{10000};
-        // A dispatched batch not acknowledged within this time is dropped.
+        // A batch delivered to its holder (handed out in a heartbeat
+        // response) and not acknowledged within this time has its
+        // reservation released and counts as a timeout towards the holder's
+        // cooldown. Its objects are counted as unconfirmed, not as lost: a
+        // late acknowledgement can still register them.
         std::chrono::milliseconds task_timeout{30000};
-        // Candidates whose last backup heartbeat is older than this are
-        // excluded from selection.
+        // A client whose last backup heartbeat is older than this gets no new
+        // batches, and its batches not yet handed out are moved back to the
+        // waiting queue for another client (they were never delivered, so
+        // moving them cannot duplicate a backup). It stays registered, and
+        // counts as busy rather than gone, until the master removes it
+        // (RemoveClient). Backup heartbeats come only between a holder's
+        // rounds, so a busy holder can pass this without being down.
         std::chrono::milliseconds candidate_stale_after{30000};
         // Dispatched-but-unacknowledged bytes allowed per backup client.
         uint64_t max_inflight_bytes_per_client = 2ULL << 30;
@@ -56,6 +65,11 @@ class SsdBackupCoordinator {
         // master memory without limit. Overflow drops the newest work.
         size_t max_pending_batches_per_client = 64;
         size_t max_refreshes_per_client = 200000;
+        // Refreshes handed to one client per heartbeat; the rest wait for its
+        // next heartbeat (bounds the response and the client's work per
+        // round). Refreshes past max_refreshes_per_client are dropped and
+        // counted (refreshes_dropped). 0: no per-heartbeat limit.
+        size_t max_refreshes_per_heartbeat = 50000;
         // Batches handed to one client per heartbeat.
         size_t max_batches_per_heartbeat = 4;
         // A batch whose eligible clients are all busy (usage limit, inflight
@@ -63,7 +77,9 @@ class SsdBackupCoordinator {
         // and is placed on a later heartbeat instead of being dropped: in
         // order within a source, oldest first across sources. A write burst
         // faster than the backup clients then delays its backups rather than
-        // losing them. 0 drops busy batches at once.
+        // losing them. 0 drops busy batches at once. The age counts from the
+        // first time a batch had to wait or was queued, and is not reset when
+        // the batch is moved off a stale or removed client.
         std::chrono::milliseconds defer_max_age{600000};
         // Waiting limits, per source client (all its batches, whatever other
         // client they must also avoid) and in total. Tasks bound master
@@ -104,6 +120,19 @@ class SsdBackupCoordinator {
         uint64_t deferred_expired = 0;
         uint64_t deferred_no_candidate = 0;
         uint64_t deferred_removed = 0;
+        // Batches (and their objects) taken back from a client before it
+        // received them, because it went stale or was removed, to be placed
+        // again. Each move counts once.
+        uint64_t batches_requeued = 0;
+        uint64_t objects_requeued = 0;
+        // Objects of delivered batches that timed out (task_timeout): their
+        // outcome is unknown, a late acknowledgement may still register
+        // them. Not part of objects_unplaced.
+        uint64_t objects_unconfirmed = 0;
+        // Delivered batches of a removed client: its acknowledgement cannot
+        // register anything, so their objects are counted in
+        // objects_unplaced.
+        uint64_t inflight_removed = 0;
         // Now (not counters): batches, bytes and tasks waiting, and the age
         // of the oldest waiting batch (0 when none).
         uint64_t waiting_batches = 0;
@@ -173,6 +202,10 @@ class SsdBackupCoordinator {
 
     // Ask the holder of a backup to refresh its LRU time.
     void EnqueueRefresh(const UUID& holder, BackupRefreshItem item);
+    // The same for many (holder, item) pairs under one lock, e.g. all the
+    // refreshes of one batch of reads.
+    void EnqueueRefreshes(
+        std::vector<std::pair<UUID, BackupRefreshItem>> items);
 
     // Physical host of `client`, from its segment mount (host_id). Batches
     // from a source whose host is unknown are not placed (fail closed), and
@@ -181,7 +214,7 @@ class SsdBackupCoordinator {
 
     // Forget a client (unregistered or offboarded): drop its queued work and
     // its pending source batch.
-    void RemoveClient(const UUID& client);
+    void RemoveClient(const UUID& client, Clock::time_point now = Clock::now());
 
     [[nodiscard]] Stats GetStats() const;
 
@@ -220,11 +253,19 @@ class SsdBackupCoordinator {
 
     struct Inflight {
         uint64_t bytes = 0;
+        uint64_t tasks = 0;
         // Enqueue time until delivered, then the delivery time.
         Clock::time_point dispatched_at{};
         // Handed to the holder in a heartbeat response. Only delivered
-        // batches time out (R8-Q2); a queued one waits for its heartbeat.
+        // batches time out (R8-Q2); a queued one waits for its heartbeat, or
+        // is moved to another client if this one goes stale or is removed.
         bool delivered = false;
+        // To place a queued batch again: its source entry (source,
+        // also_avoid), when it first waited or was queued (its age), and
+        // its oldest put (latency measurement).
+        std::pair<UUID, UUID> source_key{};
+        Clock::time_point since{};
+        Clock::time_point oldest_put{};
     };
 
     struct Candidate {
@@ -256,10 +297,22 @@ class SsdBackupCoordinator {
                   const PendingSource& pending, uint64_t batch_bytes,
                   Clock::time_point now, bool* busy = nullptr) const;
     enum class PlaceResult { kPlaced, kBusy, kNoCandidate };
-    // Queues `items` on a picked client (moved from on success).
+    // Queues `items` on a picked client (moved from on success). `since`:
+    // when the batch first waited or was queued (kept when it moves).
     PlaceResult PlaceBatch(PendingSource& pending,
                            std::vector<BackupTaskItem>& items, uint64_t bytes,
-                           Clock::time_point now, Clock::time_point oldest_put);
+                           Clock::time_point now, Clock::time_point oldest_put,
+                           Clock::time_point since);
+    // Takes every batch queued on `c` and not yet handed out back from it,
+    // releasing its reservation and timing, and places it again
+    // (RequeueBatch).
+    void RequeueUndelivered(Candidate& c, Clock::time_point now);
+    // Puts a batch taken back from a client into its source's waiting queue,
+    // in order of `info.since`, or drops it (counted) when its source is
+    // gone, it is past defer_max_age, or the waiting limits are full. With
+    // defer_max_age 0 it is placed at once or dropped.
+    void RequeueBatch(std::vector<BackupTaskItem> items, const Inflight& info,
+                      Clock::time_point now);
     // Whether a batch of `bytes` / `tasks` from `source` fits the waiting
     // limits, and the accounting of a batch entering or leaving the wait.
     bool DeferFits(const UUID& source, uint64_t bytes, uint64_t tasks) const;
@@ -271,6 +324,7 @@ class SsdBackupCoordinator {
     void FlushAgedSources(Clock::time_point now);
     void MaybeLogSummary(Clock::time_point now);
     void ExpireInflight(const UUID& id, Candidate& c, Clock::time_point now);
+    void EnqueueRefreshLocked(Candidate& c, BackupRefreshItem item);
 
     const Config config_;
     mutable Mutex mutex_;
@@ -322,6 +376,13 @@ class SsdBackupCoordinator {
     // in order within a source; a source whose next batch is busy is
     // skipped for the rest of the pass.
     void RetryAllDeferred(Clock::time_point now);
+    // Drop waiting batches whose age has reached defer_max_age across all
+    // sources, updating next_deferred_expiry_.
+    void ExpireDeferredLocked(Clock::time_point now);
+    // Run ExpireInflight across all candidates and ExpireDeferredLocked so
+    // timed-out inflight reservations and expired waiting batches release
+    // capacity before any re-queueing runs.
+    void ExpireAllLocked(Clock::time_point now);
     uint64_t WaitingBytesLocked() const;
 };
 

@@ -1814,6 +1814,26 @@ WrappedMasterService::BatchGetBackupReplicaList(
         });
 }
 
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+WrappedMasterService::BatchGetReplicaListForBackup(
+    const std::vector<std::string>& keys, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchGetReplicaListForBackup");
+    timer.LogRequest("keys_count=", keys.size());
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            auto batch = master_service_.BatchGetReplicaListForBackup(
+                keys, resolved_tenant_id);
+            for (auto& result : batch) {
+                if (result) {
+                    result->resolved_tenant_id = resolved_tenant_id.value();
+                }
+            }
+            return batch;
+        });
+}
+
 tl::expected<BackupHeartbeatResponse, ErrorCode>
 WrappedMasterService::BackupObjectHeartbeat(const UUID& client_id,
                                             const std::string& endpoint,
@@ -2194,6 +2214,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::NotifyOffloadSuccess,
         &WrappedMasterService::BackupObjectHeartbeat,
         &WrappedMasterService::BatchGetBackupReplicaList,
+        &WrappedMasterService::BatchGetReplicaListForBackup,
         &WrappedMasterService::NotifyBackupDone,
         &WrappedMasterService::QueryBackupResidency,
         &WrappedMasterService::PromotionObjectHeartbeat,

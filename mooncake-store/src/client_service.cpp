@@ -1444,6 +1444,30 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQueryBackup(
     return results;
 }
 
+std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQueryForBackup(
+    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const auto start_time = std::chrono::steady_clock::now();
+    auto response =
+        master_client_.BatchGetReplicaListForBackup(object_keys, tenant_id);
+    std::vector<tl::expected<QueryResult, ErrorCode>> results;
+    results.reserve(object_keys.size());
+    for (size_t i = 0; i < object_keys.size(); ++i) {
+        if (i >= response.size()) {
+            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
+        } else if (response[i]) {
+            results.emplace_back(
+                tl::in_place, std::move(response[i].value().replicas),
+                start_time +
+                    std::chrono::milliseconds(response[i].value().lease_ttl_ms),
+                response[i].value().object_checksum,
+                response[i].value().resolved_tenant_id);
+        } else {
+            results.emplace_back(tl::unexpected(response[i].error()));
+        }
+    }
+    return results;
+}
+
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
     std::chrono::steady_clock::time_point start_time =

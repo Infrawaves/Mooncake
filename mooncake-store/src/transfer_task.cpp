@@ -34,6 +34,7 @@ namespace {
 // have stopped accessing its buffers (see UnquiescedTransferFailureCount).
 thread_local uint64_t tl_unquiesced_failures = 0;
 
+#ifdef MOONCAKE_ENABLE_TRANSFER_FAULTS
 std::atomic<bool> g_transfer_faults_set{false};
 std::mutex g_transfer_faults_mutex;
 std::shared_ptr<const TransferFaultsForTest> g_transfer_faults;
@@ -44,6 +45,7 @@ std::shared_ptr<const TransferFaultsForTest> TransferFaults() {
     std::lock_guard<std::mutex> lock(g_transfer_faults_mutex);
     return g_transfer_faults;
 }
+#endif
 }  // namespace
 
 uint64_t UnquiescedTransferFailureCount() { return tl_unquiesced_failures; }
@@ -51,10 +53,14 @@ void NoteUnquiescedTransferFailure() { ++tl_unquiesced_failures; }
 
 void SetTransferFaultsForTest(
     std::shared_ptr<const TransferFaultsForTest> faults) {
+#ifdef MOONCAKE_ENABLE_TRANSFER_FAULTS
     std::lock_guard<std::mutex> lock(g_transfer_faults_mutex);
     g_transfer_faults = std::move(faults);
     g_transfer_faults_set.store(g_transfer_faults != nullptr,
                                 std::memory_order_release);
+#else
+    (void)faults;
+#endif
 }
 
 static int GetPositiveEnvOrDefault(const char* name, int default_value) {
@@ -913,11 +919,13 @@ void TransferEngineOperationState::check_task_status() {
 #endif
         {
             s = engine_.getTransferStatus(batch_id_, i, status);
+#ifdef MOONCAKE_ENABLE_TRANSFER_FAULTS
             if (auto faults = TransferFaults();
                 faults && faults->status_query_fails &&
                 faults->status_query_fails(batch_id_, i)) {
                 s = Status::InvalidArgument("test: injected status failure");
             }
+#endif
             if (!s.ok()) {
                 LOG(ERROR) << "Failed to get transfer status for batch "
                            << batch_id_ << " task " << i << " with error "
@@ -988,6 +996,7 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
 }
 
 void TransferEngineOperationState::wait_for_completion() {
+#ifdef MOONCAKE_ENABLE_TRANSFER_FAULTS
     if (auto faults = TransferFaults(); faults && faults->delay_completion &&
                                         faults->delay_completion(batch_id_)) {
         // As the timeout below: the transfer is left running.
@@ -999,6 +1008,7 @@ void TransferEngineOperationState::wait_for_completion() {
         }
         return;
     }
+#endif
     if (is_completed()) {
         return;
     }
@@ -1106,11 +1116,17 @@ TransferFuture::TransferFuture(std::shared_ptr<OperationState> state)
 bool TransferFuture::isReady() const { return state_->is_completed(); }
 
 ErrorCode TransferFuture::wait() {
+#ifdef MOONCAKE_ENABLE_TRANSFER_FAULTS
     // With test faults installed the wait always runs, so its fault hook is
     // reached also when the transfer finished before the wait.
     if (TransferFaults() || !isReady()) {
         state_->wait_for_completion();
     }
+#else
+    if (!isReady()) {
+        state_->wait_for_completion();
+    }
+#endif
     return state_->get_result();
 }
 
@@ -1866,15 +1882,14 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         // requests and is then reported as a failed submit, i.e. a failure
         // returned while posted transfers may still be writing the
         // destination buffers.
-        static const uint64_t partial_every = [] {
 #ifdef MOONCAKE_TEST_FAILPOINTS
+        static const uint64_t partial_every = [] {
             const char* v = std::getenv("MC_TEST_PARTIAL_SUBMIT_EVERY");
             return v ? std::strtoull(v, nullptr, 10) : 0ULL;
-#else
-            return 0ULL;
-#endif
         }();
         static std::atomic<uint64_t> partial_seq{0};
+#endif
+#ifdef MOONCAKE_ENABLE_TRANSFER_FAULTS
         auto faults = TransferFaults();
         std::optional<uint64_t> posted_bytes;
         if (faults && faults->partial_submit) {
@@ -1897,15 +1912,20 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
                          << " requests=" << head.size() << "/"
                          << requests.size();
             s = Status::InvalidArgument("test: injected partial submit");
-        } else if (partial_every > 0 && !requests.empty() &&
-                   partial_seq.fetch_add(1) % partial_every == 0) {
+        } else
+#endif
+#ifdef MOONCAKE_TEST_FAILPOINTS
+            if (partial_every > 0 && !requests.empty() &&
+                partial_seq.fetch_add(1) % partial_every == 0) {
             std::vector<TransferRequest> head(
                 requests.begin(), requests.begin() + (requests.size() + 1) / 2);
             (void)engine_.submitTransfer(batch_id, head);
             LOG(WARNING) << "test_partial_submit batch=" << batch_id
                          << " posted=" << head.size() << "/" << requests.size();
             s = Status::InvalidArgument("test: injected partial submit");
-        } else {
+        } else
+#endif
+        {
             s = engine_.submitTransfer(batch_id, requests);
         }
         if (!s.ok()) {

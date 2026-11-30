@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <queue>
 #include <string>
@@ -84,6 +85,9 @@ SsdBackupCoordinator::Config SsdBackupCoordinator::Config::FromEnvironment() {
                c.max_deferred_tasks_per_source);
     c.max_deferred_tasks_total =
         EnvU64("MC_SSD_BACKUP_MAX_DEFERRED_TASKS", c.max_deferred_tasks_total);
+    c.max_refreshes_per_heartbeat =
+        EnvU64("MC_SSD_BACKUP_MAX_REFRESHES_PER_HEARTBEAT",
+               c.max_refreshes_per_heartbeat);
     return c;
 }
 
@@ -184,19 +188,27 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
         stats_.objects_unplaced += items.size();
         return;
     }
+    // A batch larger than the per-client inflight budget can never fit any
+    // holder: drop it before checking waiting queues so it never clogs
+    // deferred capacity ahead of valid batches.
+    if (bytes > config_.max_inflight_bytes_per_client) {
+        ++stats_.batches_unplaced;
+        stats_.objects_unplaced += items.size();
+        return;
+    }
     // Room freed since the last pass goes to waiting batches first (oldest
     // first, any source): a new batch must not take it from them. What is
     // still free afterwards (e.g. a client the waiting batches cannot use)
     // the new batch may take.
     if (deferred_batches_ > 0 &&
-        (deferred_room_changed_ ||
+        (deferred_room_changed_ || now >= next_deferred_expiry_ ||
          now - last_deferred_retry_ >= kDeferredRetryFallback)) {
         RetryAllDeferred(now);
     }
     // Later batches wait behind earlier waiting ones (dispatch in put order).
     PlaceResult placed =
         pending.deferred.empty()
-            ? PlaceBatch(pending, items, bytes, now, oldest_put)
+            ? PlaceBatch(pending, items, bytes, now, oldest_put, now)
             : PlaceResult::kBusy;
     if (placed == PlaceResult::kPlaced) return;
     if (placed == PlaceResult::kBusy && config_.defer_max_age.count() > 0) {
@@ -261,7 +273,8 @@ void SsdBackupCoordinator::DropDeferredFront(PendingSource& pending,
 
 SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
     PendingSource& pending, std::vector<BackupTaskItem>& items, uint64_t bytes,
-    Clock::time_point now, Clock::time_point oldest_put) {
+    Clock::time_point now, Clock::time_point oldest_put,
+    Clock::time_point since) {
     const UUID& source = pending.source;
     bool busy = false;
     auto target = PickBackupClient(pending, bytes, now, &busy);
@@ -276,7 +289,14 @@ SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
     // Reserve the bytes now so concurrent selections see this load before
     // the client's next heartbeat reports it.
     c.inflight_bytes += bytes;
-    c.inflight[batch.batch_id] = Inflight{bytes, now};
+    Inflight info;
+    info.bytes = bytes;
+    info.tasks = batch.tasks.size();
+    info.dispatched_at = now;
+    info.source_key = {source, pending.also_avoid.value_or(UUID{})};
+    info.since = since;
+    info.oldest_put = oldest_put;
+    c.inflight[batch.batch_id] = info;
     if (oldest_put != Clock::time_point{}) {
         batch_timing_[batch.batch_id] = BatchTiming{oldest_put, now};
     }
@@ -286,6 +306,32 @@ SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
             << " source=" << source << " target=" << *target
             << " bytes=" << bytes;
     return PlaceResult::kPlaced;
+}
+
+void SsdBackupCoordinator::ExpireDeferredLocked(Clock::time_point now) {
+    if (deferred_batches_ == 0 || config_.defer_max_age.count() <= 0 ||
+        now < next_deferred_expiry_) {
+        return;
+    }
+    next_deferred_expiry_ = Clock::time_point::max();
+    for (auto& [key, pending] : sources_) {
+        while (!pending.deferred.empty() &&
+               now - pending.deferred.front().since >= config_.defer_max_age) {
+            DropDeferredFront(pending, &stats_.deferred_expired);
+        }
+        if (!pending.deferred.empty()) {
+            next_deferred_expiry_ =
+                std::min(next_deferred_expiry_, pending.deferred.front().since +
+                                                    config_.defer_max_age);
+        }
+    }
+}
+
+void SsdBackupCoordinator::ExpireAllLocked(Clock::time_point now) {
+    for (auto& [id, cand] : clients_) {
+        ExpireInflight(id, cand, now);
+    }
+    ExpireDeferredLocked(now);
 }
 
 void SsdBackupCoordinator::RetryAllDeferred(Clock::time_point now) {
@@ -316,7 +362,7 @@ void SsdBackupCoordinator::RetryAllDeferred(Clock::time_point now) {
             const uint64_t bytes = d.bytes;
             const uint64_t tasks = d.items.size();
             const auto r =
-                PlaceBatch(pending, d.items, bytes, now, d.oldest_put);
+                PlaceBatch(pending, d.items, bytes, now, d.oldest_put, d.since);
             if (r == PlaceResult::kBusy) {
                 // Keep the order: this source waits for the next pass.
                 next_deferred_expiry_ = std::min(
@@ -357,10 +403,19 @@ bool SsdBackupCoordinator::Eligible(const UUID& id, const Candidate& c,
             return false;
     }
     if (c.capacity_bytes <= 0) return false;
-    if (now - c.last_heartbeat > config_.candidate_stale_after) return false;
-    if (now < c.cooldown_until) return false;
-    // A batch larger than the whole inflight budget never fits.
+    // A batch larger than the whole inflight budget never fits any client:
+    // check this before temporary busy conditions (stale / cooldown) so an
+    // oversized batch is never deferred into the waiting queue.
     if (batch_bytes > config_.max_inflight_bytes_per_client) return false;
+    // Not heard from lately (a holder heartbeats only between its rounds)
+    // or cooling down after timeouts: still registered, so it may take the
+    // batch later. Busy, not absent: the batch waits instead of being
+    // dropped. A client that is really gone is removed (RemoveClient).
+    if (now - c.last_heartbeat > config_.candidate_stale_after ||
+        now < c.cooldown_until) {
+        if (busy) *busy = true;
+        return false;
+    }
     // Busy: room frees up as dispatched batches complete, and a client at
     // the usage limit demotes pinned backups below it within a heartbeat
     // (its pin high watermark is under max_usage_ratio) and reports less.
@@ -411,37 +466,121 @@ void SsdBackupCoordinator::FlushAgedSources(Clock::time_point now) {
 
 void SsdBackupCoordinator::ExpireInflight(const UUID& id, Candidate& c,
                                           Clock::time_point now) {
-    // A queued batch has not reached the holder yet: it only expires when the
-    // holder itself stopped heartbeating (it would never be delivered), and
-    // that does not count toward the holder's cooldown. A healthy holder with
-    // a backlog gets every batch; its timeout starts at delivery (R8-Q2).
-    const bool holder_silent = now - c.last_heartbeat >= config_.task_timeout;
-    for (auto it = c.inflight.begin(); it != c.inflight.end();) {
-        const bool delivered = it->second.delivered;
-        if (delivered ? now - it->second.dispatched_at >= config_.task_timeout
-                      : holder_silent) {
-            c.inflight_bytes -= std::min(c.inflight_bytes, it->second.bytes);
-            ++stats_.batches_timed_out;
-            if (delivered &&
-                ++c.consecutive_timeouts >= config_.max_consecutive_timeouts) {
-                c.cooldown_until = now + config_.failure_cooldown;
-                c.consecutive_timeouts = 0;
-                ++stats_.candidates_cooling_down;
-                LOG(WARNING) << "ssd_backup_cooldown client=" << id
-                             << " after repeated batch timeouts";
+    // Drop undelivered queued batches that have already passed defer_max_age
+    // since their original queueing time, even when this holder itself
+    // heartbeats first (so total wait age is enforced regardless of heartbeat
+    // order).
+    if (!c.queued.empty() && config_.defer_max_age.count() > 0) {
+        std::deque<BackupBatch> kept;
+        for (auto& batch : c.queued) {
+            auto it = c.inflight.find(batch.batch_id);
+            if (it != c.inflight.end() &&
+                now - it->second.since >= config_.defer_max_age) {
+                c.inflight_bytes -=
+                    std::min(c.inflight_bytes, it->second.bytes);
+                c.inflight.erase(it);
+                batch_timing_.erase(batch.batch_id);
+                ++stats_.batches_unplaced;
+                ++stats_.deferred_expired;
+                stats_.objects_unplaced += batch.tasks.size();
+                deferred_room_changed_ = true;
+            } else {
+                kept.push_back(std::move(batch));
             }
-            const uint64_t batch_id = it->first;
-            it = c.inflight.erase(it);
-            deferred_room_changed_ = true;
-            c.queued.erase(std::remove_if(c.queued.begin(), c.queued.end(),
-                                          [batch_id](const BackupBatch& b) {
-                                              return b.batch_id == batch_id;
-                                          }),
-                           c.queued.end());
-        } else {
-            ++it;
         }
+        c.queued.swap(kept);
     }
+    // Delivered batches time out from delivery (R8-Q2); queued ones are
+    // never timed out here.
+    for (auto it = c.inflight.begin(); it != c.inflight.end();) {
+        if (!it->second.delivered ||
+            now - it->second.dispatched_at < config_.task_timeout) {
+            ++it;
+            continue;
+        }
+        c.inflight_bytes -= std::min(c.inflight_bytes, it->second.bytes);
+        ++stats_.batches_timed_out;
+        stats_.objects_unconfirmed += it->second.tasks;
+        if (++c.consecutive_timeouts >= config_.max_consecutive_timeouts) {
+            c.cooldown_until = now + config_.failure_cooldown;
+            c.consecutive_timeouts = 0;
+            ++stats_.candidates_cooling_down;
+            LOG(WARNING) << "ssd_backup_cooldown client=" << id
+                         << " after repeated batch timeouts";
+        }
+        it = c.inflight.erase(it);
+        deferred_room_changed_ = true;
+    }
+}
+
+void SsdBackupCoordinator::RequeueUndelivered(Candidate& c,
+                                              Clock::time_point now) {
+    std::deque<BackupBatch> queued;
+    queued.swap(c.queued);
+    for (auto& batch : queued) {
+        auto it = c.inflight.find(batch.batch_id);
+        if (it == c.inflight.end()) continue;  // not reserved: nothing owed
+        const Inflight info = it->second;
+        c.inflight_bytes -= std::min(c.inflight_bytes, info.bytes);
+        c.inflight.erase(it);
+        // Re-created with the same oldest put when the batch is placed again.
+        batch_timing_.erase(batch.batch_id);
+        RequeueBatch(std::move(batch.tasks), info, now);
+    }
+    deferred_room_changed_ = true;
+}
+
+void SsdBackupCoordinator::RequeueBatch(std::vector<BackupTaskItem> items,
+                                        const Inflight& info,
+                                        Clock::time_point now) {
+    const uint64_t tasks = items.size();
+    const auto drop = [&](uint64_t* cause) {
+        ++stats_.batches_unplaced;
+        if (cause != nullptr) ++*cause;
+        stats_.objects_unplaced += tasks;
+    };
+    auto sit = sources_.find(info.source_key);
+    if (sit == sources_.end()) {
+        // Source removed: its DRAM copies are gone, nothing left to read.
+        drop(&stats_.deferred_removed);
+        return;
+    }
+    PendingSource& pending = sit->second;
+    ++stats_.batches_requeued;
+    stats_.objects_requeued += tasks;
+    if (config_.defer_max_age.count() == 0) {
+        // No waiting: one placement attempt now, as for a new batch.
+        const auto r = PlaceBatch(pending, items, info.bytes, now,
+                                  info.oldest_put, info.since);
+        if (r == PlaceResult::kNoCandidate) {
+            drop(&stats_.deferred_no_candidate);
+        } else if (r == PlaceResult::kBusy) {
+            drop(nullptr);
+        }
+        return;
+    }
+    if (now - info.since >= config_.defer_max_age) {
+        drop(&stats_.deferred_expired);
+        return;
+    }
+    if (!DeferFits(pending.source, info.bytes, tasks)) {
+        drop(&stats_.deferred_overflow);
+        return;
+    }
+    AccountDeferred(pending.source, info.bytes, tasks, /*add=*/true);
+    // Keep the source's waiting batches in order of age: an older batch
+    // taken back goes before younger ones that waited meanwhile.
+    auto& deferred = pending.deferred;
+    const auto pos = std::upper_bound(
+        deferred.begin(), deferred.end(), info.since,
+        [](Clock::time_point t, const PendingSource::Deferred& d) {
+            return t < d.since;
+        });
+    deferred.insert(pos, PendingSource::Deferred{std::move(items), info.bytes,
+                                                 info.since, info.oldest_put});
+    next_deferred_expiry_ =
+        std::min(next_deferred_expiry_, info.since + config_.defer_max_age);
+    deferred_room_changed_ = true;
 }
 
 BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
@@ -476,10 +615,17 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     c.used_bytes = backup_used_bytes;
     c.capacity_bytes = backup_capacity_bytes;
     c.last_heartbeat = now;
-    // Release timed-out reservations first, so aged batches flushed in this
-    // same heartbeat see the freed capacity instead of being dropped.
+    // Release all timed-out reservations and aged queued/deferred batches
+    // first, then requeue undelivered batches from stale holders: freed
+    // inflight and waiting-queue capacity must be visible to re-queued batches
+    // regardless of clients_ iteration order.
+    ExpireAllLocked(now);
     for (auto& [id, cand] : clients_) {
-        ExpireInflight(id, cand, now);
+        if (!cand.queued.empty() &&
+            cand.last_heartbeat != Clock::time_point{} &&
+            now - cand.last_heartbeat > config_.candidate_stale_after) {
+            RequeueUndelivered(cand, now);
+        }
     }
     PruneBatchTimingLocked(now);
     // Waiting batches before aged partial ones (FlushAgedSources), which
@@ -503,8 +649,21 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
         c.queued.pop_front();
         deferred_room_changed_ = true;  // the queue has room again
     }
-    response.refreshes.swap(c.refreshes);
-    c.refresh_keys.clear();
+    const size_t cap = config_.max_refreshes_per_heartbeat;
+    if (cap == 0 || c.refreshes.size() <= cap) {
+        response.refreshes.swap(c.refreshes);
+        c.refresh_keys.clear();
+    } else {
+        // Oldest first; the rest stay queued (and deduplicated) for the
+        // client's next heartbeat.
+        const auto split = c.refreshes.begin() + static_cast<ptrdiff_t>(cap);
+        response.refreshes.assign(std::make_move_iterator(c.refreshes.begin()),
+                                  std::make_move_iterator(split));
+        c.refreshes.erase(c.refreshes.begin(), split);
+        for (const auto& item : response.refreshes) {
+            c.refresh_keys.erase(ScopedKey(item.tenant_id, item.key));
+        }
+    }
     return response;
 }
 
@@ -583,6 +742,10 @@ void SsdBackupCoordinator::MaybeLogSummary(Clock::time_point now) {
         << " deferred_no_candidate="
         << s.deferred_no_candidate - p.deferred_no_candidate
         << " deferred_removed=" << s.deferred_removed - p.deferred_removed
+        << " requeued=" << s.batches_requeued - p.batches_requeued
+        << " objects_unconfirmed="
+        << s.objects_unconfirmed - p.objects_unconfirmed
+        << " inflight_removed=" << s.inflight_removed - p.inflight_removed
         << " queued_batches=" << queued << " inflight_bytes=" << inflight
         << " waiting_batches=" << deferred_batches_
         << " waiting_tasks=" << deferred_tasks_total_
@@ -602,19 +765,34 @@ void SsdBackupCoordinator::MaybeLogSummary(Clock::time_point now) {
     last_summary_stats_ = stats_;
 }
 
-void SsdBackupCoordinator::EnqueueRefresh(const UUID& holder,
-                                          BackupRefreshItem item) {
-    if (!config_.enabled) return;
-    MutexLocker lock(&mutex_);
-    auto cit = clients_.find(holder);
-    if (cit == clients_.end()) return;
-    auto& c = cit->second;
+void SsdBackupCoordinator::EnqueueRefreshLocked(Candidate& c,
+                                                BackupRefreshItem item) {
     if (c.refreshes.size() >= config_.max_refreshes_per_client) {
         ++stats_.refreshes_dropped;
         return;
     }
     if (c.refresh_keys.insert(ScopedKey(item.tenant_id, item.key)).second) {
         c.refreshes.push_back(std::move(item));
+    }
+}
+
+void SsdBackupCoordinator::EnqueueRefresh(const UUID& holder,
+                                          BackupRefreshItem item) {
+    if (!config_.enabled) return;
+    MutexLocker lock(&mutex_);
+    auto cit = clients_.find(holder);
+    if (cit == clients_.end()) return;
+    EnqueueRefreshLocked(cit->second, std::move(item));
+}
+
+void SsdBackupCoordinator::EnqueueRefreshes(
+    std::vector<std::pair<UUID, BackupRefreshItem>> items) {
+    if (!config_.enabled || items.empty()) return;
+    MutexLocker lock(&mutex_);
+    for (auto& [holder, item] : items) {
+        auto cit = clients_.find(holder);
+        if (cit == clients_.end()) continue;
+        EnqueueRefreshLocked(cit->second, std::move(item));
     }
 }
 
@@ -633,26 +811,62 @@ std::string SsdBackupCoordinator::GetEndpoint(const UUID& client) const {
     return it == clients_.end() ? std::string() : it->second.endpoint;
 }
 
-void SsdBackupCoordinator::RemoveClient(const UUID& client) {
+void SsdBackupCoordinator::RemoveClient(const UUID& client,
+                                        Clock::time_point now) {
     if (!config_.enabled) return;
     MutexLocker lock(&mutex_);
-    clients_.erase(client);
+    // As a holder: batches it received can no longer register (its
+    // acknowledgement is refused), so their objects are lost; the ones it
+    // never received go to another client once it is gone.
+    std::vector<std::pair<std::vector<BackupTaskItem>, Inflight>> undelivered;
+    if (auto cit = clients_.find(client); cit != clients_.end()) {
+        auto& c = cit->second;
+        for (auto& batch : c.queued) {
+            auto it = c.inflight.find(batch.batch_id);
+            if (it == c.inflight.end()) continue;
+            undelivered.emplace_back(std::move(batch.tasks), it->second);
+            batch_timing_.erase(batch.batch_id);
+            c.inflight.erase(it);
+        }
+        for (const auto& [batch_id, info] : c.inflight) {
+            ++stats_.inflight_removed;
+            ++stats_.batches_unplaced;
+            stats_.objects_unplaced += info.tasks;
+            batch_timing_.erase(batch_id);
+        }
+        clients_.erase(cit);
+    }
+    // As a source: its DRAM copies are gone with it, so neither its waiting
+    // batches nor the one it is still forming can be read. Counted as
+    // dropped (removed).
     for (auto it = sources_.begin(); it != sources_.end();) {
         if (it->first.first == client) {
-            // Its DRAM copies are gone with it: the waiting batches can no
-            // longer be read. Counted as dropped (removed).
             while (!it->second.deferred.empty()) {
                 DropDeferredFront(it->second, &stats_.deferred_removed);
+            }
+            if (!it->second.items.empty()) {
+                ++stats_.batches_unplaced;
+                ++stats_.deferred_removed;
+                stats_.objects_unplaced += it->second.items.size();
             }
             it = sources_.erase(it);
         } else {
             ++it;
         }
     }
+    hosts_.erase(client);
+    // Expire timed-out reservations on remaining holders and aged waiting
+    // batches before re-queueing the removed holder's undelivered work, so
+    // stale entries do not block re-placement or cause false overflow.
+    ExpireAllLocked(now);
+    // After both: a batch whose source was this client too is dropped, and
+    // the client cannot be picked again.
+    for (auto& [items, info] : undelivered) {
+        RequeueBatch(std::move(items), info, now);
+    }
     // A waiting batch may have been held back by this client's busy queue
     // or now have no candidate left: let the next heartbeat look again.
     deferred_room_changed_ = true;
-    hosts_.erase(client);
 }
 
 uint64_t SsdBackupCoordinator::WaitingBytesLocked() const {

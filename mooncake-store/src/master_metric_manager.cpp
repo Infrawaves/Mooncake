@@ -409,6 +409,10 @@ MasterMetricManager::MasterMetricManager()
           "master_ssd_backup_requeued_total",
           "Objects queued for a new SSD backup because their backup holder "
           "left"),
+      ssd_backup_rearmed_(
+          "master_ssd_backup_rearmed_total",
+          "Objects promoted from their primary SSD copy without a backup and "
+          "queued for a new backup"),
       ssd_backup_unplaced_objects_(
           "master_ssd_backup_unplaced_objects_total",
           "Objects whose SSD backup (initial or repair) was dropped because "
@@ -434,6 +438,21 @@ MasterMetricManager::MasterMetricManager()
           "master_ssd_backup_wait_removed_total",
           "Waiting SSD backup batches dropped because their source client "
           "was removed; monotonic since master start"),
+      ssd_backup_requeued_batches_(
+          "master_ssd_backup_requeued_batches_total",
+          "SSD backup batches taken back from a stale or removed client "
+          "before it received them, to be placed again; monotonic since "
+          "master start"),
+      ssd_backup_unconfirmed_objects_(
+          "master_ssd_backup_unconfirmed_objects_total",
+          "Objects of delivered SSD backup batches that timed out; a late "
+          "acknowledgement may still register them; monotonic since master "
+          "start"),
+      ssd_backup_inflight_removed_(
+          "master_ssd_backup_inflight_removed_total",
+          "Delivered SSD backup batches lost because their holder was "
+          "removed (objects counted as unplaced); monotonic since master "
+          "start"),
       ssd_backup_waiting_batches_("master_ssd_backup_waiting_batches",
                                   "SSD backup batches waiting now"),
       ssd_backup_waiting_tasks_("master_ssd_backup_waiting_tasks",
@@ -670,6 +689,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     client_offboarding_alerts_.inc(0);
     promotion_completed_.inc(0);
     ssd_backup_reprotected_.inc(0);
+    ssd_backup_rearmed_.inc(0);
     ssd_backup_requeued_.inc(0);
     promotion_completed_bytes_.inc(0);
     promotion_expired_.inc(0);
@@ -1451,6 +1471,10 @@ void MasterMetricManager::inc_ssd_backup_reprotected(int64_t val) {
     ssd_backup_reprotected_.inc(val);
 }
 
+void MasterMetricManager::inc_ssd_backup_rearmed(int64_t val) {
+    ssd_backup_rearmed_.inc(val);
+}
+
 void MasterMetricManager::inc_ssd_backup_requeued(int64_t val) {
     ssd_backup_requeued_.inc(val);
 }
@@ -1465,6 +1489,9 @@ void MasterMetricManager::set_ssd_backup_wait(const SsdBackupWaitMetrics& m) {
     ssd_backup_wait_expired_.update(m.expired);
     ssd_backup_wait_no_candidate_.update(m.no_candidate);
     ssd_backup_wait_removed_.update(m.removed);
+    ssd_backup_requeued_batches_.update(m.requeued);
+    ssd_backup_unconfirmed_objects_.update(m.unconfirmed_objects);
+    ssd_backup_inflight_removed_.update(m.inflight_removed);
     ssd_backup_waiting_batches_.update(m.waiting_batches);
     ssd_backup_waiting_tasks_.update(m.waiting_tasks);
     ssd_backup_waiting_bytes_.update(m.waiting_bytes);
@@ -2413,6 +2440,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(promotion_admitted_);
     serialize_metric(promotion_completed_);
     serialize_metric(ssd_backup_reprotected_);
+    serialize_metric(ssd_backup_rearmed_);
     serialize_metric(ssd_backup_requeued_);
     serialize_metric(ssd_backup_unplaced_objects_);
     serialize_metric(ssd_backup_deferred_batches_);
@@ -2420,6 +2448,9 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(ssd_backup_wait_expired_);
     serialize_metric(ssd_backup_wait_no_candidate_);
     serialize_metric(ssd_backup_wait_removed_);
+    serialize_metric(ssd_backup_requeued_batches_);
+    serialize_metric(ssd_backup_unconfirmed_objects_);
+    serialize_metric(ssd_backup_inflight_removed_);
     serialize_metric(ssd_backup_waiting_batches_);
     serialize_metric(ssd_backup_waiting_tasks_);
     serialize_metric(ssd_backup_waiting_bytes_);

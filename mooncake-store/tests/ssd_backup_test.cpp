@@ -27,6 +27,7 @@
 #include "local_ssd/backup_coordinator.h"
 #include "master_client.h"
 #include "master_config.h"
+#include "master_metric_manager.h"
 #include "master_service.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
@@ -919,6 +920,53 @@ TEST(SsdBackupCoordinatorTest, RefreshDedupAndDrain) {
     coord.EnqueueRefresh(UUID{9, 9}, {"default", "k"});
 }
 
+// PR #6 review: refreshes are handed out at most max_refreshes_per_heartbeat
+// per heartbeat, oldest first; the rest wait (still deduplicated), nothing is
+// lost or repeated, and a batched enqueue matches single enqueues.
+TEST(SsdBackupCoordinatorTest, RefreshesAreCappedPerHeartbeat) {
+    auto cfg = TestConfig();
+    cfg.max_refreshes_per_heartbeat = 10000;
+    cfg.max_refreshes_per_client = 30000;
+    SsdBackupCoordinator coord(cfg);
+    const UUID b{2, 2}, unknown{9, 9};
+    coord.OnHeartbeat(b, "h2", "ep_b", 0, 1 << 30);
+    std::vector<std::pair<UUID, BackupRefreshItem>> batch;
+    for (int i = 0; i < 25000; ++i) {
+        batch.emplace_back(
+            b, BackupRefreshItem{"default", "k" + std::to_string(i)});
+    }
+    batch.emplace_back(b, BackupRefreshItem{"default", "k0"});  // duplicate
+    batch.emplace_back(unknown, BackupRefreshItem{"default", "x"});
+    coord.EnqueueRefreshes(std::move(batch));
+    std::map<std::string, int> seen;
+    std::vector<size_t> sizes;
+    for (int beat = 0; beat < 4; ++beat) {
+        auto resp = coord.OnHeartbeat(b, "h2", "ep_b", 0, 1 << 30);
+        sizes.push_back(resp.refreshes.size());
+        for (const auto& r : resp.refreshes) ++seen[r.key];
+        if (beat == 0) {
+            // Still queued keys stay deduplicated; an already handed out one
+            // can be queued again.
+            coord.EnqueueRefresh(b, {"default", "k24999"});
+            coord.EnqueueRefresh(b, {"default", "k0"});
+        }
+    }
+    EXPECT_EQ(sizes, (std::vector<size_t>{10000, 10000, 5001, 0}));
+    EXPECT_EQ(seen.size(), 25000u);
+    for (const auto& [key, n] : seen) {
+        EXPECT_EQ(n, key == "k0" ? 2 : 1) << key;  // k0 queued again
+    }
+    EXPECT_EQ(coord.GetStats().refreshes_dropped, 0u);
+    // Past max_refreshes_per_client: dropped and counted.
+    std::vector<std::pair<UUID, BackupRefreshItem>> over;
+    for (int i = 0; i < 30005; ++i) {
+        over.emplace_back(
+            b, BackupRefreshItem{"default", "o" + std::to_string(i)});
+    }
+    coord.EnqueueRefreshes(std::move(over));
+    EXPECT_EQ(coord.GetStats().refreshes_dropped, 5u);
+}
+
 TEST(SsdBackupCoordinatorTest, RepeatedTimeoutsCoolDown) {
     auto cfg = TestConfig();
     cfg.task_timeout = std::chrono::milliseconds(1000);
@@ -938,7 +986,11 @@ TEST(SsdBackupCoordinatorTest, RepeatedTimeoutsCoolDown) {
                       t0 + std::chrono::seconds(2));
     EXPECT_EQ(coord.GetStats().batches_timed_out, 3u);
     EXPECT_EQ(coord.GetStats().candidates_cooling_down, 1u);
-    // While cooling down, slow is not chosen even though it is the only one.
+    // Timed-out delivered batches are unconfirmed, not lost.
+    EXPECT_EQ(coord.GetStats().objects_unconfirmed, 6u);
+    EXPECT_EQ(coord.GetStats().objects_unplaced, 0u);
+    // While cooling down, slow is not chosen even though it is the only one
+    // (busy; with waiting off, TestConfig, the batch is dropped at once).
     const auto unplaced = coord.GetStats().batches_unplaced;
     coord.OnPut(a, "", Item("u0"), t0 + std::chrono::seconds(3));
     coord.OnPut(a, "", Item("u1"), t0 + std::chrono::seconds(3));
@@ -1070,17 +1122,517 @@ TEST(SsdBackupCoordinatorTest, QueuedBacklogTimesOutOnlyAfterDelivery) {
         for (int i = 0; i < 13; ++i) {
             coord.OnPut(src, "", Item("s" + std::to_string(i)), t0);
         }
-        // holder is silent; another client's heartbeats drive expiry.
-        coord.OnHeartbeat(other, "h3", "ep3", 0, 1 << 30, t0 + seconds(29));
-        EXPECT_EQ(coord.GetStats().batches_timed_out, 0u);
+        // holder is silent but not stale (candidate_stale_after 1 h) and
+        // still registered: nothing it has not received times out, however
+        // long another client's heartbeats run.
         coord.OnHeartbeat(other, "h3", "ep3", 0, 1 << 30, t0 + seconds(30));
-        EXPECT_EQ(coord.GetStats().batches_timed_out, 13u);
+        coord.OnHeartbeat(other, "h3", "ep3", 0, 1 << 30, t0 + seconds(600));
+        EXPECT_EQ(coord.GetStats().batches_timed_out, 0u);
         EXPECT_EQ(coord.GetStats().candidates_cooling_down, 0u);
+        EXPECT_EQ(coord.GetStats().objects_unplaced, 0u);
         auto snap = coord.SnapshotForTest(holder);
         ASSERT_TRUE(snap.has_value());
-        EXPECT_EQ(snap->inflight_bytes, 0u);
-        EXPECT_EQ(snap->queued_batches, 0u);
+        EXPECT_EQ(snap->queued_batches, 13u);
+        EXPECT_EQ(snap->inflight_bytes, 13u * 100u);
     }
+}
+
+// PR #6 review (holder liveness): a client not heard from for
+// candidate_stale_after is busy, not gone. Batches it has not received move
+// to another client, keep their age and order, and every drop is counted;
+// delivered batches keep their task_timeout and count as unconfirmed.
+namespace {
+using CoordClock = SsdBackupCoordinator::Clock;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+SsdBackupCoordinator::Config LivenessConfig() {
+    auto cfg = TestConfig();
+    cfg.batch_keys = 1;
+    cfg.candidate_stale_after = milliseconds(1000);
+    cfg.task_timeout = seconds(30);
+    cfg.defer_max_age = seconds(600);
+    return cfg;
+}
+
+std::set<std::string> Keys(const std::vector<BackupBatch>& batches) {
+    std::set<std::string> keys;
+    for (const auto& b : batches) {
+        for (const auto& task : b.tasks) keys.insert(task.key);
+    }
+    return keys;
+}
+}  // namespace
+
+// The only candidate is stale: the batch waits and goes to it when it is
+// back, instead of being dropped as having no candidate.
+TEST(SsdBackupCoordinatorTest, OnlyCandidateStaleWaits) {
+    SsdBackupCoordinator coord(LivenessConfig());
+    const UUID src{1, 1}, a{2, 2};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnPut(src, "", Item("w0"), t0 + seconds(2));
+    EXPECT_EQ(coord.GetStats().batches_unplaced, 0u);
+    EXPECT_EQ(coord.GetStats().batches_deferred, 1u);
+    auto got = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0 + seconds(3));
+    EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"w0"}));
+    EXPECT_EQ(coord.GetStats().objects_unplaced, 0u);
+}
+
+// Batches queued on a holder that goes stale move to a healthy one; a late
+// ACK of a moved batch from the old holder changes nothing, and the old
+// holder does not get them again.
+TEST(SsdBackupCoordinatorTest, StaleHolderUndeliveredMoveToHealthy) {
+    SsdBackupCoordinator coord(LivenessConfig());
+    const UUID src{1, 1}, a{2, 2}, b{3, 3};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);  // full: a is picked
+    for (int i = 0; i < 3; ++i) {
+        coord.OnPut(src, "", Item("m" + std::to_string(i)), t0);
+    }
+    auto snap_a = coord.SnapshotForTest(a);
+    ASSERT_TRUE(snap_a.has_value());
+    ASSERT_EQ(snap_a->queued_batches, 3u);
+    std::vector<uint64_t> old_ids = snap_a->inflight_batches;
+    // a stays silent; b frees up and its heartbeat drives the move.
+    auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(2));
+    EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"m0", "m1", "m2"}));
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.batches_requeued, 3u);
+    EXPECT_EQ(st.objects_requeued, 3u);
+    EXPECT_EQ(st.objects_unplaced, 0u);
+    snap_a = coord.SnapshotForTest(a);
+    ASSERT_TRUE(snap_a.has_value());
+    EXPECT_EQ(snap_a->queued_batches, 0u);
+    EXPECT_EQ(snap_a->inflight_bytes, 0u);
+    auto snap_b = coord.SnapshotForTest(b);
+    ASSERT_TRUE(snap_b.has_value());
+    EXPECT_EQ(snap_b->inflight_bytes, 300u);  // reserved once, on b only
+    for (uint64_t id : old_ids) coord.OnBatchDone(a, id);
+    EXPECT_EQ(coord.GetStats().batches_completed, 0u);
+    snap_b = coord.SnapshotForTest(b);
+    EXPECT_EQ(snap_b->inflight_bytes, 300u);
+    EXPECT_TRUE(coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0 + seconds(3))
+                    .batches.empty());
+    for (const auto& batch : got.batches) coord.OnBatchDone(b, batch.batch_id);
+    EXPECT_EQ(coord.GetStats().batches_completed, 3u);
+}
+
+// The source goes away while its batches sit on a stale holder: they are
+// dropped as removed, not moved.
+TEST(SsdBackupCoordinatorTest, SourceRemovedBeforeMoveDropsCounted) {
+    SsdBackupCoordinator coord(LivenessConfig());
+    const UUID src{1, 1}, a{2, 2}, b{3, 3};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);
+    for (int i = 0; i < 3; ++i) {
+        coord.OnPut(src, "", Item("s" + std::to_string(i)), t0);
+    }
+    coord.RemoveClient(src);
+    auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(2));
+    EXPECT_TRUE(got.batches.empty());
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.deferred_removed, 3u);
+    EXPECT_EQ(st.objects_unplaced, 3u);
+    EXPECT_EQ(st.batches_requeued, 0u);
+}
+
+// A removed holder: what it received is lost (counted unplaced), what it
+// did not receive goes to another client.
+TEST(SsdBackupCoordinatorTest, RemovedHolderDeliveredLostUndeliveredMoved) {
+    auto cfg = LivenessConfig();
+    cfg.max_batches_per_heartbeat = 1;
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2}, b{3, 3};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);
+    coord.OnPut(src, "", Item("d0"), t0);
+    coord.OnPut(src, "", Item("u0"), t0);
+    auto first = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    ASSERT_EQ(Keys(first.batches), (std::set<std::string>{"d0"}));
+    coord.RemoveClient(a);
+    auto st = coord.GetStats();
+    EXPECT_EQ(st.inflight_removed, 1u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
+    EXPECT_EQ(st.batches_requeued, 1u);
+    auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(1));
+    EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"u0"}));
+    EXPECT_FALSE(coord.SnapshotForTest(a).has_value());
+}
+
+// Moving a batch does not reset its age: it expires defer_max_age after it
+// was first queued.
+TEST(SsdBackupCoordinatorTest, MovedBatchKeepsItsAge) {
+    auto cfg = LivenessConfig();
+    cfg.defer_max_age = seconds(10);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2}, b{3, 3}, c{4, 4};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);
+    coord.OnHeartbeat(c, "h4", "ep_c", 99, 100, t0);
+    coord.OnPut(src, "", Item("g0"), t0);
+    // c (still full) drives the move at t0+1.5 s: a and b are stale, so the
+    // batch waits instead of being placed.
+    coord.OnHeartbeat(c, "h4", "ep_c", 99, 100, t0 + milliseconds(1500));
+    auto st = coord.GetStats();
+    EXPECT_EQ(st.batches_requeued, 1u);
+    EXPECT_EQ(st.waiting_batches, 1u);
+    // 11 s after the first queueing (9.5 s after the move): expired.
+    auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(11));
+    EXPECT_TRUE(got.batches.empty());
+    st = coord.GetStats();
+    EXPECT_EQ(st.deferred_expired, 1u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
+}
+
+// Re-review P2 #1: a queued batch on a holder also respects defer_max_age when
+// that holder itself heartbeats first (not only when a third party drives
+// RequeueUndelivered first).
+TEST(SsdBackupCoordinatorTest, QueuedBatchExpiresOnOwnHolderHeartbeat) {
+    auto cfg = LivenessConfig();
+    cfg.defer_max_age = seconds(10);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnPut(src, "", Item("q0", 100), t0);
+    // Holder `a` itself heartbeats at t0 + 11 s (past defer_max_age = 10 s):
+    // must expire instead of being delivered, and release its reservation.
+    auto got = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0 + seconds(11));
+    EXPECT_TRUE(got.batches.empty());
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.deferred_expired, 1u);
+    EXPECT_EQ(st.batches_unplaced, 1u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
+    auto snap = coord.SnapshotForTest(a);
+    ASSERT_TRUE(snap.has_value());
+    EXPECT_EQ(snap->inflight_bytes, 0u);
+    EXPECT_EQ(snap->queued_batches, 0u);
+}
+
+// Re-review P2 #2: a batch exceeding max_inflight_bytes_per_client can never
+// fit any client and must not be deferred as busy when candidates are stale or
+// cooling down (otherwise it clogs the waiting queue and causes valid batches
+// to overflow).
+TEST(SsdBackupCoordinatorTest, OversizedBatchNotDeferredWhenCandidateStale) {
+    auto cfg = LivenessConfig();
+    cfg.max_inflight_bytes_per_client = 100;
+    cfg.max_deferred_tasks_total = 1;
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    // At t0 + 2 s, `a` is stale (> 1 s). A 101 B batch exceeds the 100 B
+    // inflight cap and must be dropped immediately, leaving the waiting slot
+    // free for a valid 100 B batch.
+    coord.OnPut(src, "", Item("too_big", 101), t0 + seconds(2));
+    coord.OnPut(src, "", Item("fits", 100), t0 + seconds(2));
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.batches_unplaced, 1u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
+    EXPECT_EQ(st.deferred_overflow, 0u);
+    EXPECT_EQ(st.waiting_batches, 1u);
+    auto got = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0 + seconds(3));
+    EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"fits"}));
+}
+
+// Re-review P2 #1 (round 2): an oversized batch arriving while its source
+// already has a waiting batch must still be dropped immediately rather than
+// entering the deferred queue and causing subsequent valid batches to overflow.
+TEST(SsdBackupCoordinatorTest, OversizedBatchNotDeferredBehindWaitingBatch) {
+    auto cfg = LivenessConfig();
+    cfg.max_inflight_bytes_per_client = 100;
+    cfg.max_deferred_tasks_total = 2;
+    cfg.max_batches_per_heartbeat = 10;
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    // Fill a's inflight budget (100 B), then queue one valid waiting batch.
+    coord.OnPut(src, "", Item("in0", 100), t0);
+    coord.OnPut(src, "", Item("w0", 100), t0);
+    // Source now has a waiting batch; an oversized 101 B batch must be dropped
+    // immediately so the second waiting slot stays free for valid batch w1.
+    coord.OnPut(src, "", Item("too_big", 101), t0);
+    coord.OnPut(src, "", Item("w1", 100), t0);
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.batches_unplaced, 1u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
+    EXPECT_EQ(st.deferred_overflow, 0u);
+    EXPECT_EQ(st.waiting_batches, 2u);
+}
+
+// Re-review P2 #2 (round 2): with defer_max_age == 0, requeuing a stale
+// holder's undelivered batch must see inflight capacity freed by another
+// holder's timed-out delivered batch in the same heartbeat, regardless of
+// holder registration order.
+TEST(SsdBackupCoordinatorTest,
+     ZeroDeferRequeueSeesExpiredCapacityRegardlessOfOrder) {
+    for (bool flip : {false, true}) {
+        auto cfg = LivenessConfig();
+        cfg.defer_max_age = milliseconds(0);
+        cfg.candidate_stale_after = seconds(1);
+        cfg.task_timeout = seconds(2);
+        cfg.max_inflight_bytes_per_client = 100;
+        cfg.max_consecutive_timeouts = 10;
+        SsdBackupCoordinator coord(cfg);
+        const UUID src{1, 1};
+        const UUID a = flip ? UUID{200, 200} : UUID{2, 2};
+        const UUID b = flip ? UUID{2, 2} : UUID{200, 200};
+        const auto t0 = CoordClock::now();
+        coord.SetClientHost(src, "h1");
+        // Register b first (or a first when flipped) and deliver a 100 B batch
+        // to b so b's inflight budget is full until task_timeout (t0 + 2 s).
+        if (!flip) {
+            coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        } else {
+            coord.OnHeartbeat(a, "h2", "ep_a", 99, 100, t0);
+            coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        }
+        coord.OnPut(src, "", Item("on_b", 100), t0);
+        auto b_deliv = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        ASSERT_EQ(Keys(b_deliv.batches), (std::set<std::string>{"on_b"}));
+        // Now a is free while b is full; queue one undelivered batch on a.
+        coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        coord.OnPut(src, "", Item("on_a", 100), t0);
+        // At t0 + 2 s: b's delivered batch times out AND a is stale (> 1 s).
+        // b's heartbeat must expire b's timed-out batch before requeuing a's
+        // undelivered batch, so "on_a" moves to b cleanly in both orders.
+        auto got =
+            coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(2));
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"on_a"}))
+            << "flip=" << flip;
+        EXPECT_EQ(coord.GetStats().objects_unplaced, 0u) << "flip=" << flip;
+    }
+}
+
+// Re-review P2 (round 3): expired deferred batches must be purged before
+// RequeueUndelivered puts a live batch back into the deferred queue, so an
+// already-expired waiting batch does not occupy the slot and cause the live
+// batch to overflow.
+TEST(SsdBackupCoordinatorTest, ExpiredDeferredFreedBeforeStaleRequeue) {
+    auto cfg = LivenessConfig();
+    cfg.defer_max_age = seconds(10);
+    cfg.candidate_stale_after = seconds(1);
+    cfg.max_inflight_bytes_per_client = 100;
+    cfg.max_deferred_tasks_total = 1;
+    SsdBackupCoordinator coord(cfg);
+    const UUID src1{1, 1}, src2{2, 2}, a{3, 3}, b{4, 4};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src1, "h1");
+    coord.SetClientHost(src2, "h2");
+    coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0);
+    // Fill a's inflight with src1's first batch, deliver it to a at t0 (still
+    // un-ACKed so a's inflight stays full), then put a second batch from src1
+    // into the 1-slot deferred queue at t0.
+    coord.OnPut(src1, "", Item("in_a", 100), t0);
+    auto a_deliv = coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0);
+    ASSERT_EQ(Keys(a_deliv.batches), (std::set<std::string>{"in_a"}));
+    coord.OnPut(src1, "", Item("old_wait", 100), t0);
+    ASSERT_EQ(coord.GetStats().waiting_batches, 1u);
+    // At t0 + 2 s, b joins on h1 (same host as src1, so old_wait cannot move
+    // to b) and takes a live batch from src2 (on h2, since = t0 + 2 s).
+    coord.OnHeartbeat(b, "h1", "ep_b", 0, 1 << 30, t0 + seconds(2));
+    coord.OnPut(src2, "", Item("live_on_b", 100), t0 + seconds(2));
+    ASSERT_EQ(coord.GetStats().waiting_batches, 1u);  // old_wait still waiting
+    // Release a's inflight right before t0 + 11 s (OnBatchDone does not run
+    // RetryAllDeferred). At t0 + 11 s:
+    // - old_wait is 11 s old (expired >= 10 s), occupying the 1 deferred slot;
+    // - live_on_b is 9 s old (valid), queued on stale b (9 s > 1 s);
+    // - a heartbeats free.
+    // old_wait must expire BEFORE live_on_b is requeued so live_on_b does not
+    // hit deferred_overflow and is delivered to a.
+    coord.OnBatchDone(a, a_deliv.batches[0].batch_id);
+    auto got = coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0 + seconds(11));
+    EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"live_on_b"}));
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.deferred_expired, 1u);
+    EXPECT_EQ(st.deferred_overflow, 0u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
+}
+
+// Re-review P2 (round 4): RemoveClient must also expire aged deferred batches
+// and timed-out inflight reservations on remaining holders before re-queueing
+// the removed holder's undelivered work (both with defer_max_age > 0 and == 0).
+TEST(SsdBackupCoordinatorTest, RemoveClientExpiresBeforeRequeue) {
+    // Case 1: defer_max_age > 0 — an expired deferred batch occupying the only
+    // waiting slot must be purged before the removed holder's live batch is
+    // re-queued, preventing false deferred_overflow.
+    {
+        auto cfg = LivenessConfig();
+        cfg.defer_max_age = seconds(10);
+        cfg.candidate_stale_after = seconds(60);
+        cfg.max_inflight_bytes_per_client = 100;
+        cfg.max_deferred_tasks_total = 1;
+        SsdBackupCoordinator coord(cfg);
+        const UUID src1{1, 1}, src2{2, 2}, a{3, 3}, b{4, 4};
+        const auto t0 = CoordClock::now();
+        coord.SetClientHost(src1, "h1");
+        coord.SetClientHost(src2, "h2");
+        coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0);
+        coord.OnPut(src1, "", Item("in_a", 100), t0);
+        auto a_deliv = coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0);
+        ASSERT_EQ(Keys(a_deliv.batches), (std::set<std::string>{"in_a"}));
+        coord.OnPut(src1, "", Item("old_wait", 100), t0);
+        ASSERT_EQ(coord.GetStats().waiting_batches, 1u);
+        coord.OnHeartbeat(b, "h1", "ep_b", 0, 1 << 30, t0 + seconds(2));
+        coord.OnPut(src2, "", Item("live_on_b", 100), t0 + seconds(2));
+        // At t0 + 11 s: old_wait is expired (11 s >= 10 s), live_on_b is 9 s
+        // old. Removing b must expire old_wait first so live_on_b enters the
+        // waiting queue cleanly instead of overflowing.
+        coord.RemoveClient(b, t0 + seconds(11));
+        const auto st = coord.GetStats();
+        EXPECT_EQ(st.deferred_expired, 1u);
+        EXPECT_EQ(st.deferred_overflow, 0u);
+        EXPECT_EQ(st.waiting_batches, 1u);
+        coord.OnBatchDone(a, a_deliv.batches[0].batch_id);
+        auto got =
+            coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0 + seconds(11));
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"live_on_b"}));
+    }
+    // Case 2: defer_max_age == 0 — another holder's timed-out delivered batch
+    // must be expired before RemoveClient immediately re-places the removed
+    // holder's undelivered batch onto it.
+    {
+        auto cfg = LivenessConfig();
+        cfg.defer_max_age = milliseconds(0);
+        cfg.candidate_stale_after = seconds(60);
+        cfg.task_timeout = seconds(2);
+        cfg.max_inflight_bytes_per_client = 100;
+        cfg.max_consecutive_timeouts = 10;
+        SsdBackupCoordinator coord(cfg);
+        const UUID src{1, 1}, a{2, 2}, b{3, 3};
+        const auto t0 = CoordClock::now();
+        coord.SetClientHost(src, "h1");
+        coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        coord.OnPut(src, "", Item("on_b", 100), t0);
+        auto b_deliv = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        ASSERT_EQ(Keys(b_deliv.batches), (std::set<std::string>{"on_b"}));
+        coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        coord.OnPut(src, "", Item("on_a", 100), t0);
+        // At t0 + 2 s: b's delivered batch has timed out, and a is removed.
+        // RemoveClient must expire b's timed-out reservation before re-placing
+        // on_a onto b.
+        coord.RemoveClient(a, t0 + seconds(2));
+        EXPECT_EQ(coord.GetStats().objects_unplaced, 0u);
+        auto got =
+            coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(2));
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"on_a"}));
+    }
+}
+
+// A moved batch is ordered by its age among the source's waiting batches,
+// and the waiting limits apply to it (overflow is counted).
+TEST(SsdBackupCoordinatorTest, MovedBatchesKeepOrderAndRespectLimits) {
+    auto cfg = LivenessConfig();
+    cfg.max_deferred_tasks_total = 2;
+    cfg.max_batches_per_heartbeat = 10;
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2}, b{3, 3};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);
+    coord.OnPut(src, "", Item("o0"), t0);  // queued on a
+    coord.OnPut(src, "", Item("o1"), t0);  // queued on a
+    // b drives at t0+2 s while still full: o0, o1 come back (room for two
+    // waiting tasks), and a newer one waits behind them.
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0 + seconds(2));
+    coord.OnPut(src, "", Item("o2"), t0 + seconds(2));
+    auto st = coord.GetStats();
+    EXPECT_EQ(st.batches_requeued, 2u);
+    EXPECT_EQ(st.deferred_overflow, 1u);  // o2: the waiting limit is full
+    EXPECT_EQ(st.objects_unplaced, 1u);
+    auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(3));
+    ASSERT_EQ(got.batches.size(), 2u);
+    EXPECT_EQ(got.batches[0].tasks[0].key, "o0");  // oldest first
+    EXPECT_EQ(got.batches[1].tasks[0].key, "o1");
+}
+
+// defer_max_age 0: normal dispatch is unaffected; a moved batch is placed at
+// once if it can be, else dropped and counted.
+TEST(SsdBackupCoordinatorTest, MoveWithoutWaitingQueue) {
+    auto cfg = LivenessConfig();
+    cfg.defer_max_age = milliseconds(0);
+    const UUID src{1, 1}, a{2, 2}, b{3, 3};
+    const auto t0 = CoordClock::now();
+    {
+        SsdBackupCoordinator coord(cfg);
+        coord.SetClientHost(src, "h1");
+        coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        coord.OnPut(src, "", Item("n0"), t0);
+        auto got = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"n0"}));
+    }
+    {
+        SsdBackupCoordinator coord(cfg);
+        coord.SetClientHost(src, "h1");
+        coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);
+        coord.OnPut(src, "", Item("n1"), t0);
+        auto got =
+            coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(2));
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"n1"}));
+        EXPECT_EQ(coord.GetStats().objects_unplaced, 0u);
+    }
+    {
+        SsdBackupCoordinator coord(cfg);
+        coord.SetClientHost(src, "h1");
+        coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);
+        coord.OnPut(src, "", Item("n2"), t0);
+        // b still full: nowhere to go and no waiting allowed.
+        coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0 + seconds(2));
+        const auto st = coord.GetStats();
+        EXPECT_EQ(st.batches_requeued, 1u);
+        EXPECT_EQ(st.objects_unplaced, 1u);
+        EXPECT_EQ(st.waiting_batches, 0u);
+    }
+}
+
+// One holder whose rounds take 45 s (> 30 s stale and timeout): delivered
+// batches time out (unconfirmed, the documented boundary), but nothing
+// queued on it is dropped and every batch is delivered.
+TEST(SsdBackupCoordinatorTest, SlowRoundsLoseNoQueuedBatch) {
+    auto cfg = LivenessConfig();
+    cfg.candidate_stale_after = seconds(30);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, a{2, 2};
+    const auto t0 = CoordClock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+    for (int i = 0; i < 13; ++i) {
+        coord.OnPut(src, "", Item("r" + std::to_string(i)), t0);
+    }
+    std::set<std::string> delivered;
+    std::vector<uint64_t> previous;
+    for (int round = 1; round <= 6; ++round) {
+        auto resp = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30,
+                                      t0 + seconds(45 * round));
+        for (uint64_t id : previous) coord.OnBatchDone(a, id);  // late
+        previous.clear();
+        for (const auto& b : resp.batches) {
+            previous.push_back(b.batch_id);
+            for (const auto& task : b.tasks) delivered.insert(task.key);
+        }
+    }
+    EXPECT_EQ(delivered.size(), 13u);
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.objects_unplaced, 0u);
+    EXPECT_GT(st.objects_unconfirmed, 0u);
+    EXPECT_EQ(st.objects_unconfirmed, st.batches_timed_out);
 }
 
 // R1-F07: a timed-out reservation is released before aged batches are
@@ -1833,7 +2385,12 @@ TEST(SsdBackupCoordinatorTest, WaitingBatchGoesToNewClient) {
             .batches;
     ASSERT_EQ(b.size(), 1u);
     EXPECT_EQ(b[0].tasks[0].key, "n1");
-    EXPECT_EQ(coord.GetStats().batches_unplaced, 0u);
+    // n0 was delivered to the removed client: its ACK can no longer
+    // register, so it is counted as lost instead of vanishing silently.
+    const auto st = coord.GetStats();
+    EXPECT_EQ(st.inflight_removed, 1u);
+    EXPECT_EQ(st.batches_unplaced, 1u);
+    EXPECT_EQ(st.objects_unplaced, 1u);
 }
 
 // A waiting batch older than defer_max_age is dropped (counted unplaced);
@@ -2056,25 +2613,25 @@ TEST(SsdBackupSuspectTtl, DeadlineCreationAndExpiry) {
 // R2-PARSER-END
 
 // R3-NEW-BEGIN (uses the explicit-time suspect overloads added in round 3)
-// CFG-07: the real suspect map with a controlled clock (default 30 s TTL):
-// suspect at 29,999 ms, gone at 30,000 ms (entry removed), and a later
-// failure renews the same endpoint from that time.
+// CFG-07: the real suspect map with a controlled clock (default 15 s TTL,
+// PR #6 review: was 30 s): suspect at 14,999 ms, gone at 15,000 ms (entry
+// removed), and a later failure renews the same endpoint from that time.
 TEST(SsdBackupSuspectTtl, SuspectMapExpiryAndRenewal) {
     using std::chrono::milliseconds;
     RealClient client;
     const auto t0 = std::chrono::steady_clock::now();
     client.MarkSuspectEndpoint("ep", t0);
     EXPECT_EQ(client.SuspectEndpointCountForTest(), 1u);
-    EXPECT_TRUE(client.IsSuspectEndpoint("ep", t0 + milliseconds(29999)));
-    EXPECT_FALSE(client.IsSuspectEndpoint("ep", t0 + milliseconds(30000)));
+    EXPECT_TRUE(client.IsSuspectEndpoint("ep", t0 + milliseconds(14999)));
+    EXPECT_FALSE(client.IsSuspectEndpoint("ep", t0 + milliseconds(15000)));
     EXPECT_EQ(client.SuspectEndpointCountForTest(), 0u);  // removed
-    EXPECT_FALSE(client.IsSuspectEndpoint("ep", t0 + milliseconds(29999)));
-    // Renewal: marked again at 20 s, still suspect at 49.999 s.
+    EXPECT_FALSE(client.IsSuspectEndpoint("ep", t0 + milliseconds(14999)));
+    // Renewal: marked again at 10 s, still suspect at 24.999 s.
     client.MarkSuspectEndpoint("ep", t0);
-    client.MarkSuspectEndpoint("ep", t0 + milliseconds(20000));
+    client.MarkSuspectEndpoint("ep", t0 + milliseconds(10000));
     EXPECT_EQ(client.SuspectEndpointCountForTest(), 1u);
-    EXPECT_TRUE(client.IsSuspectEndpoint("ep", t0 + milliseconds(49999)));
-    EXPECT_FALSE(client.IsSuspectEndpoint("ep", t0 + milliseconds(50000)));
+    EXPECT_TRUE(client.IsSuspectEndpoint("ep", t0 + milliseconds(24999)));
+    EXPECT_FALSE(client.IsSuspectEndpoint("ep", t0 + milliseconds(25000)));
     // Endpoints are independent.
     client.MarkSuspectEndpoint("a", t0);
     EXPECT_FALSE(client.IsSuspectEndpoint("b", t0));
@@ -2983,6 +3540,99 @@ TEST_F(SsdBackupPromotionTest, PromotionFromBackupReprotects) {
     EXPECT_EQ(off->at(0).key, "kr");
     // The old backup on `holder` stays valid meanwhile.
     EXPECT_EQ(ResidencyFor(holder, "kr"), BackupResidency::kInDram);
+}
+
+// PR #6 review: an object promoted from its primary SSD copy while it has no
+// backup (never placed, or evicted on the holder) gets a backup queued from
+// the new DRAM copy, on a host other than the DRAM owner and the primary SSD.
+// An object that still has its backup gets no second one.
+class SsdBackupRearmTest : public SsdBackupPromotionTest {
+   protected:
+    std::string SegName(const UUID& c) const {
+        return c == a_ ? "seg_a" : (c == b_ ? "seg_b" : "seg_c");
+    }
+    // Every backup batch the clients other than `except` receive now.
+    std::vector<std::pair<UUID, BackupBatch>> Drain(const UUID& except) {
+        std::vector<std::pair<UUID, BackupBatch>> out;
+        for (const UUID& c : {a_, b_, c_}) {
+            if (c == except) continue;
+            auto r = service_->BackupObjectHeartbeat(c, SegName(c), 0, 1 << 30);
+            if (!r.has_value()) continue;
+            for (auto& b : r->batches) out.emplace_back(c, std::move(b));
+        }
+        return out;
+    }
+    // Drop the DRAM copy of `key` on `src`, then promote it back from the
+    // primary SSD copy on `src`; returns the new DRAM owner.
+    UUID PromoteFromPrimary(const UUID& src, const std::string& key) {
+        EXPECT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
+        EXPECT_TRUE(
+            service_->GetReplicaList(key, TenantId::Default()).has_value());
+        auto tasks = service_->PromotionObjectHeartbeat(src);
+        EXPECT_TRUE(tasks.has_value() && tasks->size() == 1);
+        if (!tasks.has_value() || tasks->size() != 1) return UUID{};
+        EXPECT_TRUE(service_
+                        ->PromotionAllocStart(src, key, TenantId::Default(),
+                                              tasks->at(0).size, {})
+                        .has_value());
+        EXPECT_TRUE(
+            service_->NotifyPromotionSuccess(src, key, TenantId::Default())
+                .has_value());
+        auto list = service_->GetReplicaList(key, TenantId::Default());
+        EXPECT_TRUE(list.has_value());
+        for (const auto& d : list->replicas) {
+            if (!d.is_memory_replica()) continue;
+            const auto& ep =
+                d.get_memory_descriptor().buffer_descriptor.transport_endpoint_;
+            return ep == "seg_a" ? a_ : (ep == "seg_b" ? b_ : c_);
+        }
+        ADD_FAILURE() << "no DRAM copy after promotion";
+        return UUID{};
+    }
+};
+
+TEST_F(SsdBackupRearmTest, PromotionFromPrimaryWithoutBackupQueuesOne) {
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(c_);
+    const UUID src = Put("kb");
+    PrimaryOffload(src, "kb");
+    // The put-time backup is never placed: acknowledge it empty.
+    auto first = Drain(src);
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_TRUE(
+        service_
+            ->NotifyBackupDone(first[0].first, first[0].second.batch_id, {}, {})
+            .has_value());
+    auto list = service_->GetReplicaList("kb", TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    ASSERT_EQ(CountBackups(*list), 0u);
+
+    const UUID dram = PromoteFromPrimary(src, "kb");
+    ASSERT_NE(dram, UUID{});
+    ASSERT_NE(dram, src);
+    auto again = Drain(UUID{});
+    ASSERT_EQ(again.size(), 1u) << "no backup queued after the promotion";
+    const auto& [holder, batch] = again[0];
+    EXPECT_NE(holder, src);   // not the primary SSD's host
+    EXPECT_NE(holder, dram);  // not the DRAM source's host
+    EXPECT_EQ(batch.source_client_id, dram);
+    ASSERT_EQ(batch.tasks.size(), 1u);
+    EXPECT_EQ(batch.tasks[0].key, "kb");
+}
+
+TEST_F(SsdBackupRearmTest, PromotionFromPrimaryWithBackupQueuesNothing) {
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(c_);
+    const UUID src = Put("kk");
+    PrimaryOffload(src, "kk");
+    const UUID holder = BackupDoneAnyHolder(src);
+    ASSERT_NE(holder, UUID{});
+    const UUID dram = PromoteFromPrimary(src, "kk");
+    ASSERT_NE(dram, UUID{});
+    EXPECT_TRUE(Drain(UUID{}).empty()) << "a second backup was queued";
+    auto list = service_->GetReplicaList("kk", TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    EXPECT_EQ(CountBackups(*list), 0u);  // DRAM is readable: backup unlisted
 }
 
 // F7/R4: promotion lands DRAM on the backup's own holder. The holder gets a
@@ -4159,6 +4809,65 @@ TEST_F(SsdBackupTenantRpcAccountingTest, LiveBatchAccountingAcrossRequests) {
     }
     EXPECT_EQ(h2_backups, 1u);
     EXPECT_EQ(Record("ep"), recorded) << "registered a second time";
+}
+
+// PR #6 review inline 3: backup source queries go through
+// BatchGetReplicaListForBackup, which returns readable replicas and grants a
+// read lease without bumping user read metrics (total_get_nums_,
+// valid_get_nums_, mem_cache_hit_*, master_batch_get_replica_list_*).
+TEST_F(SsdBackupTenantRpcTest, BackupSourceQuerySkipsUserReadMetrics) {
+    PutIn(std::string(TenantId::kDefaultValue), "bm1", 4096);
+    auto& metrics = MasterMetricManager::instance();
+    const auto parse_counter = [&](const std::string& name) -> int64_t {
+        const std::string text = metrics.serialize_metrics();
+        const std::string prefix = name + " ";
+        size_t pos = 0;
+        while ((pos = text.find(prefix, pos)) != std::string::npos) {
+            if (pos == 0 || text[pos - 1] == '\n') {
+                return std::stoll(text.substr(pos + prefix.size()));
+            }
+            pos += prefix.size();
+        }
+        return -1;
+    };
+
+    const int64_t reqs_before = metrics.get_batch_get_replica_list_requests();
+    const int64_t items_before = metrics.get_batch_get_replica_list_items();
+    const int64_t mem_bytes_before = metrics.get_mem_cache_hit_bytes();
+    const int64_t total_get_before = parse_counter("total_get_nums_");
+    const int64_t valid_get_before = parse_counter("valid_get_nums_");
+    const int64_t mem_hit_before = parse_counter("mem_cache_hit_nums_");
+
+    auto res = holder_rpc_->BatchGetReplicaListForBackup(
+        {"bm1", "bm_missing"}, std::string(TenantId::kDefaultValue));
+    ASSERT_EQ(res.size(), 2u);
+    ASSERT_TRUE(res[0].has_value()) << toString(res[0].error());
+    ASSERT_FALSE(res[0]->replicas.empty());
+    EXPECT_TRUE(res[0]->replicas[0].is_memory_replica());
+    EXPECT_TRUE(res[0]->resolved_tenant_id.has_value());
+    EXPECT_EQ(*res[0]->resolved_tenant_id, TenantId::kDefaultValue);
+    ASSERT_FALSE(res[1].has_value());
+    EXPECT_EQ(res[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests(), reqs_before);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items(), items_before);
+    EXPECT_EQ(metrics.get_mem_cache_hit_bytes(), mem_bytes_before);
+    EXPECT_EQ(parse_counter("total_get_nums_"), total_get_before);
+    EXPECT_EQ(parse_counter("valid_get_nums_"), valid_get_before);
+    EXPECT_EQ(parse_counter("mem_cache_hit_nums_"), mem_hit_before);
+
+    // Control: a regular BatchGetReplicaList still increments user read
+    // metrics.
+    auto user_res = holder_rpc_->BatchGetReplicaList(
+        {"bm1"}, std::string(TenantId::kDefaultValue));
+    ASSERT_EQ(user_res.size(), 1u);
+    ASSERT_TRUE(user_res[0].has_value()) << toString(user_res[0].error());
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests(), reqs_before + 1);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items(), items_before + 1);
+    EXPECT_EQ(metrics.get_mem_cache_hit_bytes(), mem_bytes_before + 4096);
+    EXPECT_EQ(parse_counter("total_get_nums_"), total_get_before + 1);
+    EXPECT_EQ(parse_counter("valid_get_nums_"), valid_get_before + 1);
+    EXPECT_EQ(parse_counter("mem_cache_hit_nums_"), mem_hit_before + 1);
 }
 // R12-GREEN-ONLY-END
 

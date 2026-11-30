@@ -840,6 +840,14 @@ class BucketStorageBackend : public StorageBackendInterface {
         size_t pinned_buckets = 0;
     };
     [[nodiscard]] BackupUsage GetBackupUsage() const;
+    // The bucket quota that eviction enforces (max_total_size), after Init()
+    // has resolved an unset value to its default (90% of the disk). 0 before
+    // Init() or when unlimited.
+    [[nodiscard]] int64_t EffectiveMaxTotalSize() const {
+        return bucket_backend_config_.max_total_size > 0
+                   ? bucket_backend_config_.max_total_size
+                   : 0;
+    }
     [[nodiscard]] int64_t GetBackupUsedBytes() const {
         return GetBackupUsage().total_bytes;
     }
@@ -1281,6 +1289,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     static constexpr size_t kAlignedBufferSize = 32 * 1024 * 1024;  // 16MB
     std::unique_ptr<void, void (*)(void*)> aligned_io_buffer_{nullptr,
                                                               [](void*) {}};
+    // Owned by the one WriteBucket that is using aligned_io_buffer_. Bucket
+    // writes can run concurrently (offload heartbeat and SSD backup worker);
+    // a writer that finds it taken uses a temporary buffer instead of
+    // waiting, so writers never block each other on it.
+    std::mutex aligned_io_buffer_mutex_;
     /**
      * @brief A shared mutex to protect concurrent access to metadata.
      *

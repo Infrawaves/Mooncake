@@ -263,6 +263,11 @@ struct RpcNameTraits<&WrappedMasterService::BatchGetBackupReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListForBackup> {
+    static constexpr const char* value = "BatchGetReplicaListForBackup";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::BackupObjectHeartbeat> {
     static constexpr const char* value = "BackupObjectHeartbeat";
 };
@@ -765,6 +770,16 @@ MasterClient::BatchGetBackupReplicaList(
     ScopedVLogTimer timer(1, "MasterClient::BatchGetBackupReplicaList");
     timer.LogRequest("keys_count=", object_keys.size());
     return invoke_batch_rpc<&WrappedMasterService::BatchGetBackupReplicaList,
+                            GetReplicaListResponse>(object_keys.size(),
+                                                    object_keys, tenant_id);
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterClient::BatchGetReplicaListForBackup(
+    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchGetReplicaListForBackup");
+    timer.LogRequest("keys_count=", object_keys.size());
+    return invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaListForBackup,
                             GetReplicaListResponse>(object_keys.size(),
                                                     object_keys, tenant_id);
 }

@@ -350,6 +350,7 @@ class MasterMetricManager {
     void inc_promotion_completed(int64_t val = 1);
     void inc_ssd_backup_reprotected(int64_t val = 1);
     void inc_ssd_backup_requeued(int64_t val = 1);
+    void inc_ssd_backup_rearmed(int64_t val = 1);
     void set_ssd_backup_unplaced_objects(int64_t total);
     // Coordinator waiting-queue state and drop counts (monotonic since
     // master start, mirrored from SsdBackupCoordinator::Stats).
@@ -359,6 +360,12 @@ class MasterMetricManager {
         int64_t expired = 0;
         int64_t no_candidate = 0;
         int64_t removed = 0;
+        // Batches taken back from a stale or removed client to be placed
+        // again; objects of delivered batches that timed out (outcome
+        // unknown); delivered batches lost with a removed client.
+        int64_t requeued = 0;
+        int64_t unconfirmed_objects = 0;
+        int64_t inflight_removed = 0;
         int64_t waiting_batches = 0;
         int64_t waiting_tasks = 0;
         int64_t waiting_bytes = 0;
@@ -792,12 +799,16 @@ class MasterMetricManager {
     ylt::metric::counter_t promotion_completed_;
     ylt::metric::counter_t ssd_backup_reprotected_;
     ylt::metric::counter_t ssd_backup_requeued_;
+    ylt::metric::counter_t ssd_backup_rearmed_;
     ylt::metric::gauge_t ssd_backup_unplaced_objects_;
     ylt::metric::gauge_t ssd_backup_deferred_batches_;
     ylt::metric::gauge_t ssd_backup_wait_overflow_;
     ylt::metric::gauge_t ssd_backup_wait_expired_;
     ylt::metric::gauge_t ssd_backup_wait_no_candidate_;
     ylt::metric::gauge_t ssd_backup_wait_removed_;
+    ylt::metric::gauge_t ssd_backup_requeued_batches_;
+    ylt::metric::gauge_t ssd_backup_unconfirmed_objects_;
+    ylt::metric::gauge_t ssd_backup_inflight_removed_;
     ylt::metric::gauge_t ssd_backup_waiting_batches_;
     ylt::metric::gauge_t ssd_backup_waiting_tasks_;
     ylt::metric::gauge_t ssd_backup_waiting_bytes_;

@@ -319,6 +319,16 @@ class FileStorageBackupTest : public ::testing::Test {
         const auto c = FileStorage::BackupConfig::FromEnvironment(0, 0);
         return {c.pin_high_ratio, c.pin_low_ratio};
     }
+    // PR #6 review: which SSD size the backup capacity is derived from, and
+    // the capacity it yields.
+    static int64_t SsdLimitFor(int64_t total_size_limit, int64_t bucket_quota) {
+        return FileStorage::BackupConfig::SsdLimitFor(total_size_limit,
+                                                      bucket_quota);
+    }
+    static int64_t CapacityFor(int64_t ssd_limit, int64_t dram) {
+        return FileStorage::BackupConfig::FromEnvironment(ssd_limit, dram)
+            .capacity_bytes;
+    }
     static std::chrono::steady_clock::time_point NextScan(FileStorage& fs) {
         return fs.next_backup_scan_;
     }
@@ -7509,6 +7519,30 @@ TEST_F(FileStorageBackupTest, BackupReadBypassesHotCache) {
     (void)(*writer)->UnmountSegment(segment, kSegment);
     free_memory("", segment);
     master.Stop();
+}
+
+// PR #6 review: the backup capacity is derived from the SSD size eviction
+// actually enforces. The bucket quota (MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE,
+// default 90% of the disk) can differ from the file storage limit
+// (MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES, default 2 TiB): the smaller one
+// is used, so the default (/8) and the clamp (/2) never exceed the quota.
+TEST_F(FileStorageBackupTest, BackupCapacityFollowsTheEnforcedQuota) {
+    unsetenv("MC_SSD_BACKUP_CAPACITY_BYTES");
+    constexpr int64_t kGiB = 1LL << 30;
+    constexpr int64_t kTiB = 1LL << 40;
+    // Small disk, nothing set: quota 900 GiB, file limit 2 TiB.
+    EXPECT_EQ(SsdLimitFor(2 * kTiB, 900 * kGiB), 900 * kGiB);
+    // Large disk: the file limit is the smaller one.
+    EXPECT_EQ(SsdLimitFor(2 * kTiB, 7 * kTiB), 2 * kTiB);
+    // Only one of them known.
+    EXPECT_EQ(SsdLimitFor(0, 900 * kGiB), 900 * kGiB);
+    EXPECT_EQ(SsdLimitFor(2 * kTiB, 0), 2 * kTiB);
+    EXPECT_EQ(SsdLimitFor(0, 0), 0);
+    // The derived capacity: default 2 x DRAM clamped to half the limit, or
+    // limit / 8 without a DRAM size.
+    EXPECT_EQ(CapacityFor(900 * kGiB, 0), 900 * kGiB / 8);
+    EXPECT_EQ(CapacityFor(900 * kGiB, kTiB), 450 * kGiB);
+    EXPECT_EQ(CapacityFor(900 * kGiB, 16 * kGiB), 32 * kGiB);
 }
 
 }  // namespace mooncake
