@@ -2737,6 +2737,73 @@ TEST_F(StorageBackendTest, BucketEvictionDoesNotReportSkippedDuplicateKeys) {
     EXPECT_FALSE(existB.value());
 }
 
+TEST_F(StorageBackendTest, BucketRefreshKeysProtectsOlderBucketUnderLru) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 30 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::LRU;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+
+    auto offload = [&](const std::string& key, char fill) {
+        auto buf = std::make_unique<char[]>(6 * 1024);
+        std::memset(buf.get(), fill, 6 * 1024);
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key, std::vector<Slice>{Slice{buf.get(), 6 * 1024}});
+        ASSERT_TRUE(storage_backend
+                        .BatchOffload(batch,
+                                      [](const std::vector<std::string>&,
+                                         std::vector<StorageObjectMetadata>&) {
+                                          return ErrorCode::OK;
+                                      })
+                        .has_value());
+    };
+    // keyA lands in the older bucket, keyB in the newer one.
+    offload("keyA", 'A');
+    offload("keyB", 'B');
+
+    // Refreshing keyA (no read) makes the older bucket the hotter one;
+    // unknown keys are skipped.
+    EXPECT_EQ(storage_backend.RefreshKeys({"keyA", "no_such_key"}), 1u);
+
+    std::vector<std::string> evicted;
+    auto evict_result = storage_backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.30, /*low_watermark_ratio=*/0.30,
+        [&](const std::vector<std::string>& keys) {
+            evicted.insert(evicted.end(), keys.begin(), keys.end());
+            return tl::expected<void, ErrorCode>{};
+        });
+    ASSERT_TRUE(evict_result.has_value());
+    EXPECT_EQ(evicted, std::vector<std::string>{"keyB"});
+    EXPECT_TRUE(storage_backend.IsExist("keyA").value_or(false));
+    EXPECT_FALSE(storage_backend.IsExist("keyB").value_or(true));
+}
+
+TEST_F(StorageBackendTest, BucketRefreshKeysIsNoOpWithoutLru) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    bucket_config.max_total_size = 30 * 1024;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    auto buf = std::make_unique<char[]>(1024);
+    std::memset(buf.get(), 'A', 1024);
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    batch.emplace("keyA", std::vector<Slice>{Slice{buf.get(), 1024}});
+    ASSERT_TRUE(storage_backend
+                    .BatchOffload(batch,
+                                  [](const std::vector<std::string>&,
+                                     std::vector<StorageObjectMetadata>&) {
+                                      return ErrorCode::OK;
+                                  })
+                    .has_value());
+    EXPECT_EQ(storage_backend.RefreshKeys({"keyA"}), 0u);
+}
+
 //-----------------------------------------------------------------------------
 // BucketReadGuard RAII Behavior Tests (Phase 1 - D2)
 //-----------------------------------------------------------------------------

@@ -348,6 +348,12 @@ struct MasterService::MemoryEviction {
                 .has_value();
         }
 
+        void Refresh(const TenantId& tenant_id, const std::string& key,
+                     const UUID& disk_client) override {
+            service_.PushLocalDiskRefresh(ObjectIdentity{tenant_id, key},
+                                          disk_client);
+        }
+
        private:
         MasterService& service_;
     };
@@ -379,6 +385,8 @@ struct MasterService::MemoryEviction {
         uint32_t worker_threads = 0;
         bool through_oplog = false;
         bool allow_evict_soft_pinned = false;
+        // Reclaim through the offloading reclaimer (offload_on_evict,
+        // offload_on_evict_if_missing or refresh_disk_on_evict).
         bool offload_on_evict = false;
         eviction::OffloadingReclaimer::Options offload;
     };
@@ -688,6 +696,22 @@ MasterService::MasterService(const MasterServiceConfig& config)
                          "cap will be evicted without disk offload";
         }
     }
+    // Keep the PutEnd offload, and at eviction offload what lost its disk
+    // replica and refresh the disk replica of what was read since its put.
+    const bool offload_if_missing =
+        enable_offload_ && config.offload_on_evict_if_missing;
+    const bool refresh_disk_on_evict =
+        enable_offload_ && config.refresh_disk_on_evict;
+    if (offload_if_missing || refresh_disk_on_evict) {
+        LOG(INFO) << "Eviction offloads objects without a LOCAL_DISK replica: "
+                  << (offload_on_evict_ || offload_if_missing)
+                  << ", refreshes LOCAL_DISK replicas read since put: "
+                  << refresh_disk_on_evict;
+    }
+    if (enable_oplog_ && (offload_if_missing || refresh_disk_on_evict)) {
+        LOG(WARNING) << "offload_on_evict_if_missing / refresh_disk_on_evict "
+                        "have no effect with the OpLog on";
+    }
     // With offload-on-evict and offload_force_evict, a round that has queued
     // offload_cap_ratio of the offloading queue limit lets the rest of the
     // memory it takes go without an offload.
@@ -697,10 +721,21 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .worker_threads = config.eviction_worker_threads,
             .through_oplog = enable_oplog_,
             .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
-            .offload_on_evict = offload_on_evict_,
-            .offload = {.cap = static_cast<long>(offloading_queue_limit_ *
-                                                 config.offload_cap_ratio),
-                        .force_evict = config.offload_force_evict}});
+            .offload_on_evict = offload_on_evict_ || offload_if_missing ||
+                                refresh_disk_on_evict,
+            .offload = {
+                .cap = static_cast<long>(offloading_queue_limit_ *
+                                         config.offload_cap_ratio),
+                .force_evict = config.offload_force_evict,
+                .offload_missing = offload_on_evict_ || offload_if_missing,
+                .refresh_disk = refresh_disk_on_evict,
+                // Background copies lease the source too: the
+                // primary offload at the next store heartbeat, the
+                // SSD backup within ~11 min (batch_max_age 10 s +
+                // defer_max_age 600 s + task_timeout 30 s). Only a
+                // lease granted after that counts as a read.
+                .read_gap = std::chrono::milliseconds(default_kv_lease_ttl_) +
+                            std::chrono::minutes(11)}});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -3062,6 +3097,10 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
     const TenantId& tenant_id) {
     if (keys.empty()) return {};
+    if (policy.lease_mode == ProbeLeaseMode::RefreshDisk) {
+        return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true,
+                                 /*refresh_disk=*/true);
+    }
     std::string_view invalid_reason;
     if (policy.lease_mode != ProbeLeaseMode::None &&
         policy.lease_mode != ProbeLeaseMode::LastHitOnly) {
@@ -3112,7 +3151,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
     const std::vector<std::string>& keys, const TenantId& tenant_id,
-    bool grant_lease) {
+    bool grant_lease, bool refresh_disk) {
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     std::vector<tl::expected<bool, ErrorCode>> results(keys.size());
     if (keys.empty()) {
@@ -3128,7 +3167,24 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
             results[i] = false;
             continue;
         }
-        results[i] = ReadExistence(accessor.Get(), grant_lease);
+        const auto& metadata = accessor.Get();
+        const bool exists = ReadExistence(metadata, grant_lease);
+        results[i] = exists;
+        if (refresh_disk && exists) {
+            // Keep the same publication locked through enqueue. The mailbox
+            // deduplicates refreshes; a full or absent mailbox does not change
+            // the existence result. Backups have a separate refresh policy.
+            for (const auto& replica : metadata.GetAllReplicas()) {
+                if (!replica.is_local_disk_replica() ||
+                    !replica.is_completed()) {
+                    continue;
+                }
+                if (const auto owner = replica.get_local_disk_client_id()) {
+                    LockOrderHook("probe_refresh_key_locked");
+                    PushLocalDiskRefresh({normalized_tenant, keys[i]}, *owner);
+                }
+            }
+        }
     }
     return results;
 }
@@ -8502,6 +8558,9 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
     // source replica refcounts to avoid resource leaks and blocked writes
     // (OBJECT_HAS_REPLICATION_TASK).
     for (auto& task : *pending) {
+        if (task.size == kLocalDiskRefreshTaskSize) {
+            continue;  // A refresh pins nothing.
+        }
         const auto object_id =
             MakeObjectIdentity(task.key, TenantId(task.tenant_id));
         MetadataAccessorRW accessor(this, object_id);
@@ -9381,6 +9440,18 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     }
     MasterMetricManager::instance().inc_offload_enqueued(client_id_str);
     return {};
+}
+
+void MasterService::PushLocalDiskRefresh(const ObjectIdentity& object_id,
+                                         const UUID& disk_client) {
+    // Refreshes are deduplicated per key and never replace a real offload;
+    // a real offload replaces a queued refresh (LocalSsdTaskMailbox).
+    (void)local_ssd_manager_.EnqueueOffload(
+        disk_client,
+        OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
+                        .key = object_id.user_key,
+                        .size = kLocalDiskRefreshTaskSize},
+        offloading_queue_limit_ / 2);
 }
 
 bool MasterService::CancelQueuedOffloadTask(ObjectMetadata& metadata,

@@ -327,6 +327,16 @@ class StorageBackendInterface {
         return std::nullopt;
     }
 
+    /**
+     * @brief Marks the objects `keys` name as just used, for eviction
+     * policies that rank by use. Keys not on this backend are skipped.
+     * @return How many keys were found.
+     */
+    virtual size_t RefreshKeys(const std::vector<std::string>& keys) {
+        (void)keys;
+        return 0;
+    }
+
     virtual tl::expected<bool, ErrorCode> IsEnableOffloading() = 0;
 
     virtual tl::expected<void, ErrorCode> ScanMeta(
@@ -941,6 +951,12 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     std::optional<int64_t> GetObjectDataSize(
         const std::string& key) const override;
+
+    /**
+     * @brief Under LRU, sets the access time of the buckets holding `keys` to
+     * now, as BatchLoad does for the buckets it reads.
+     */
+    size_t RefreshKeys(const std::vector<std::string>& keys) override;
 
     /**
      * @brief Scan existing object metadata from storage and report via handler.

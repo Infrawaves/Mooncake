@@ -2,7 +2,10 @@
 #include "rpc_service.h"
 
 #include <barrier>
+#include <cstdlib>
+#include <future>
 #include <limits>
+#include <set>
 #include <thread>
 
 namespace mooncake::test {
@@ -10,6 +13,41 @@ namespace mooncake::test {
 class BatchProbePolicyTest : public MasterServiceTest {
    protected:
     static constexpr GrantLeasePolicy kLastPair{ProbeLeaseMode::LastHitOnly, 2};
+
+    MasterServiceConfig RefreshConfig(size_t queue_limit = 50000) {
+        MasterServiceConfig config;
+        config.enable_offload = true;
+        config.offload_on_evict = true;  // PutEnd does not fill the mailbox.
+        config.default_kv_lease_ttl = 60000;
+        config.offloading_queue_limit = queue_limit;
+        return config;
+    }
+
+    void AddDisk(MasterService& service, const UUID& owner,
+                 const std::string& key, bool backup = false,
+                 const TenantId& tenant = TenantId::Default()) {
+        Replica replica(owner, 1024, "disk-endpoint", ReplicaStatus::COMPLETE);
+        replica.set_local_disk_backup(backup);
+        ASSERT_TRUE(
+            service.AddReplica(owner, key, tenant, replica).has_value());
+    }
+
+    std::set<std::string> TakeRefreshes(MasterService& service,
+                                        const UUID& owner) {
+        auto tasks = service.OffloadObjectHeartbeat(owner, true);
+        EXPECT_TRUE(tasks.has_value());
+        std::set<std::string> keys;
+        if (tasks) {
+            for (const auto& task : *tasks) {
+                EXPECT_EQ(task.size, kLocalDiskRefreshTaskSize);
+                EXPECT_TRUE(
+                    keys.insert(
+                            TenantId(task.tenant_id).MakeScopedKey(task.key))
+                        .second);
+            }
+        }
+        return keys;
+    }
 
     std::chrono::system_clock::time_point Deadline(MasterService& service,
                                                    const std::string& key) {
@@ -31,6 +69,208 @@ class BatchProbePolicyTest : public MasterServiceTest {
         }
     }
 };
+
+TEST_F(BatchProbePolicyTest,
+       RefreshDiskLeasesAllHitsAndOnlyRefreshesPrimaries) {
+    MasterService service(RefreshConfig());
+    const auto ctx = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    PutCompletedObject(service, ctx.client_id, "memory", {.replica_num = 1});
+    PutCompletedObject(service, ctx.client_id, "both", {.replica_num = 1});
+    AddDisk(service, ctx.client_id, "disk");
+    AddDisk(service, ctx.client_id, "both");
+    AddDisk(service, ctx.client_id, "backup", true);
+    ASSERT_TRUE(service.PutStart(ctx.client_id, "writing", TenantId::Default(),
+                                 1024, {.replica_num = 1}));
+    const auto writing_deadline = Deadline(service, "writing");
+    const auto disk_deadline = Deadline(service, "disk");
+    const auto memory_deadline = Deadline(service, "memory");
+    const auto soft_pin = GetSoftPinDeadline(service, "memory");
+    const std::vector<std::string> keys = {
+        "disk", "memory", "both", "backup", "writing", "missing", "disk"};
+
+    // The invalid grouping size is ignored, and duplicate keys are deduped.
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 0}, keys,
+                                        TenantId::Default()),
+                  {true, true, true, true, false, false, true});
+    EXPECT_GT(Deadline(service, "disk"), disk_deadline);
+    EXPECT_GT(Deadline(service, "memory"), memory_deadline);
+    EXPECT_EQ(Deadline(service, "writing"), writing_deadline);
+    EXPECT_EQ(GetSoftPinDeadline(service, "memory"), soft_pin);
+    EXPECT_EQ(
+        TakeRefreshes(service, ctx.client_id),
+        (std::set<std::string>{TenantId::Default().MakeScopedKey("disk"),
+                               TenantId::Default().MakeScopedKey("both")}));
+    ExpectResults(service.BatchExistKey(keys, TenantId::Default()),
+                  {true, true, true, true, false, false, true});
+    ExpectResults(service.BatchProbeKey({}, {"disk"}, TenantId::Default()),
+                  {true});
+    ExpectResults(
+        service.BatchProbeKey(kLastPair, {"disk", "both"}, TenantId::Default()),
+        {true, true});
+    EXPECT_TRUE(TakeRefreshes(service, ctx.client_id).empty());
+    EXPECT_TRUE(service
+                    .BatchProbeKey({ProbeLeaseMode::RefreshDisk, 0}, {},
+                                   TenantId::Default())
+                    .empty());
+}
+
+TEST_F(BatchProbePolicyTest, RefreshDiskRejectsUnreadableAndIncompleteCopies) {
+    MasterService service(RefreshConfig());
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true));
+    AddDisk(service, owner, "disk");
+    const auto deadline = Deadline(service, "disk");
+    const auto liveness = FindClientLivenessForTest(service, owner);
+    ASSERT_TRUE(liveness);
+    ASSERT_EQ(
+        liveness->Evaluate(ClientLivenessRecord::Clock::now(),
+                           std::chrono::seconds::zero(), std::chrono::hours(1)),
+        ClientLivenessTransition::BECAME_SUSPECTED);
+    MasterMetricManager::instance().client_liveness_became_suspected();
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 3},
+                                        {"disk"}, TenantId::Default()),
+                  {false});
+    EXPECT_EQ(Deadline(service, "disk"), deadline);
+    ASSERT_TRUE(service.Ping(owner));  // Restore ACTIVE before draining.
+    EXPECT_TRUE(TakeRefreshes(service, owner).empty());
+    {
+        MasterServiceTestPeer::MetadataAccessorRW accessor(
+            &service, {TenantId::Default(), "disk"});
+        ASSERT_TRUE(accessor.Exists());
+        accessor.Get().VisitReplicas(&Replica::fn_is_local_disk_replica,
+                                     [](Replica& r) { r.mark_processing(); });
+    }
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1},
+                                        {"disk"}, TenantId::Default()),
+                  {false});
+    EXPECT_EQ(Deadline(service, "disk"), deadline);
+    EXPECT_TRUE(TakeRefreshes(service, owner).empty());
+}
+
+TEST_F(BatchProbePolicyTest, RefreshDiskQueueRejectionDoesNotChangeHits) {
+    MasterService service(
+        RefreshConfig(2));  // Refresh limit is half: one slot.
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true));
+    for (const auto& key : {"first", "second"}) AddDisk(service, owner, key);
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1},
+                                        {"first", "first", "second"},
+                                        TenantId::Default()),
+                  {true, true, true});
+    EXPECT_EQ(
+        TakeRefreshes(service, owner),
+        (std::set<std::string>{TenantId::Default().MakeScopedKey("first")}));
+    // Isolate the missing-mailbox case without sweeping the live disk record.
+    ASSERT_TRUE(MasterServiceTestPeer::LocalSsdManager(service)
+                    .UnregisterClient(owner)
+                    .has_value());
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1},
+                                        {"second"}, TenantId::Default()),
+                  {true});
+}
+
+TEST_F(BatchProbePolicyTest,
+       RefreshDiskPreservesTenantAndSharedLeaseSemantics) {
+    auto config = MakeStrictWrappedConfig({"left", "right"});
+    config.enable_offload = true;
+    config.offload_on_evict = true;
+    WrappedMasterService wrapped(config);
+    auto& service = wrapped.GetMasterServiceForTest();
+    const auto ctx = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    for (const auto& tenant : {TenantId("left"), TenantId("right")}) {
+        AddDisk(service, ctx.client_id, "same", false, tenant);
+    }
+    ExpectResults(wrapped.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 0},
+                                        {"same"}, "left"),
+                  {true});
+    EXPECT_EQ(TakeRefreshes(service, ctx.client_id),
+              (std::set<std::string>{TenantId("left").MakeScopedKey("same")}));
+    ExpectResults(wrapped.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1},
+                                        {"same"}, "unregistered"),
+                  {false});
+    auto invalid = wrapped.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1},
+                                         {"same"}, "_invalid-tenant");
+    ASSERT_EQ(invalid.size(), 1u);
+    ASSERT_FALSE(invalid[0]);
+    EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(TakeRefreshes(service, ctx.client_id).empty());
+
+    MasterService grouped(RefreshConfig());
+    const auto mem = PrepareSimpleSegment(grouped);
+    ReplicateConfig rc;
+    rc.replica_num = 1;
+    rc.group_ids = std::vector<std::string>{"group"};
+    rc.soft_pin_action = SoftPinAction::ENABLE;
+    for (const auto& key : {"selected", "sibling"}) {
+        PutCompletedObject(grouped, mem.client_id, key, rc);
+    }
+    const auto before = Deadline(grouped, "sibling");
+    const auto soft_pin = GetSoftPinDeadline(grouped, "selected");
+    ExpectResults(grouped.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 0},
+                                        {"selected"}, TenantId::Default()),
+                  {true});
+    EXPECT_GT(Deadline(grouped, "sibling"), before);
+    EXPECT_EQ(Deadline(grouped, "sibling"), Deadline(grouped, "selected"));
+    EXPECT_EQ(GetSoftPinDeadline(grouped, "selected"), soft_pin);
+}
+
+TEST_F(BatchProbePolicyTest, RefreshDiskOrdersBeforeConcurrentDiskUnmount) {
+    using namespace std::chrono_literals;
+    MasterService service(RefreshConfig());
+    const auto ctx = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    PutCompletedObject(service, ctx.client_id, "both", {.replica_num = 1});
+    AddDisk(service, ctx.client_id, "both");
+    std::promise<void> key_locked, release, contender_started;
+    auto locked = key_locked.get_future();
+    auto go = release.get_future();
+    auto started = contender_started.get_future();
+    const auto bounded_wait = [](auto& future) {
+        if (future.wait_for(10s) != std::future_status::ready) {
+            ADD_FAILURE() << "RefreshDisk / unmount lock test timed out";
+            std::_Exit(1);  // Do not hang CTest while destroying async futures.
+        }
+    };
+    service.SetLockOrderHookForTest([&](const char* stage) {
+        if (std::string_view(stage) != "probe_refresh_key_locked") return;
+        key_locked.set_value();
+        bounded_wait(go);
+    });
+    auto probe = std::async(std::launch::async, [&] {
+        return service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1}, {"both"},
+                                     TenantId::Default());
+    });
+    bounded_wait(locked);
+    auto unmount = std::async(std::launch::async, [&] {
+        // Prove the probe holds the state lock before racing deregistration.
+        std::unique_lock state(MasterServiceTestPeer::MasterStateMutex(service),
+                               std::try_to_lock);
+        EXPECT_FALSE(state.owns_lock());
+        if (state.owns_lock()) state.unlock();
+        contender_started.set_value();
+        return service.UnmountLocalDiskSegment(ctx.client_id);
+    });
+    bounded_wait(started);
+    release.set_value();
+    bounded_wait(probe);
+    bounded_wait(unmount);
+    ExpectResults(probe.get(), {true});
+    EXPECT_TRUE(unmount.get());
+    service.SetLockOrderHookForTest(nullptr);
+    // Unmount leaves the leased DRAM copy available to replacement writes.
+    // The unmounted mailbox cannot leak a refresh on remount.
+    auto upsert = service.UpsertStart(
+        ctx.client_id, "both", TenantId::Default(), 1024, {.replica_num = 1});
+    ASSERT_TRUE(upsert.has_value());  // Leased memory uses a fresh allocation.
+    ASSERT_TRUE(service.UpsertEnd(ctx.client_id, "both", TenantId::Default(),
+                                  ReplicaType::MEMORY));
+    MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
+    ExpectResults(service.BatchExistKey({"both"}, TenantId::Default()), {true});
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    EXPECT_TRUE(TakeRefreshes(service, ctx.client_id).empty());
+}
 
 TEST_F(BatchProbePolicyTest, NonePreservesReadAndSoftPinDeadlines) {
     MasterService service(

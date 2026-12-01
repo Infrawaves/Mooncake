@@ -675,6 +675,72 @@ class FileStorageTest : public ::testing::Test {
                                          *fileStorage.client_buffer_allocator_);
     }
 
+    void RunOrdinaryRestoreCapacityRecovery(bool refresh) {
+        constexpr size_t kValueSize = 16 * 1024;
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + (refresh ? "/refresh" : "/plain");
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.local_buffer_size = 4 * kValueSize;
+        config.use_uring = false;
+        config.client_buffer_gc_ttl_ms = 60000;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, nullptr, "localhost:9003");
+        BucketBackendConfig bucket_config;
+        bucket_config.eviction_policy = BucketEvictionPolicy::LRU;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());  // No background workers or automatic GC.
+
+        const std::vector<std::string> keys = {"a", "b", "c", "d"};
+        std::vector<std::string> values(keys.size(),
+                                        std::string(kValueSize, '\0'));
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            for (size_t j = 0; j < kValueSize; ++j) {
+                values[i][j] = static_cast<char>((i + j) % 251);
+            }
+            batch.emplace(keys[i],
+                          std::vector<Slice>{{values[i].data(), kValueSize}});
+        }
+        ASSERT_TRUE(backend->BatchOffload(batch, nullptr));
+
+        // A live restore retains three quarters of the ordinary arena.
+        auto held = storage.BatchGet({"a", "b", "c"},
+                                     {kValueSize, kValueSize, kValueSize});
+        ASSERT_TRUE(held);
+        ASSERT_EQ(held->pointers.size(), 3u);
+        if (refresh) EXPECT_EQ(backend->RefreshKeys(keys), keys.size());
+
+        // One allocation fits, the second does not. Failure must give back
+        // that partial allocation without reclaiming the live restore.
+        auto failed = storage.BatchGet({"a", "d"}, {kValueSize, kValueSize});
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error(), ErrorCode::BUFFER_OVERFLOW);
+        for (size_t i = 0; i < held->pointers.size(); ++i) {
+            EXPECT_EQ(std::string(reinterpret_cast<char*>(held->pointers[i]),
+                                  kValueSize),
+                      values[i]);
+        }
+        EXPECT_TRUE(storage.ReleaseBuffer(held->batch_id));
+        EXPECT_FALSE(storage.ReleaseBuffer(held->batch_id));
+        if (refresh) EXPECT_EQ(backend->RefreshKeys(keys), keys.size());
+
+        // Filling the whole arena proves both the failed partial allocation
+        // and the released live batch were reclaimed, with or without refresh.
+        auto recovered = storage.BatchGet(
+            keys, std::vector<int64_t>(keys.size(), kValueSize));
+        ASSERT_TRUE(recovered);
+        ASSERT_EQ(recovered->pointers.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(
+                std::string(reinterpret_cast<char*>(recovered->pointers[i]),
+                            kValueSize),
+                values[i]);
+        }
+        EXPECT_TRUE(storage.ReleaseBuffer(recovered->batch_id));
+    }
+
     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
                                size_t size) {
         fileStorage.pinned_restore_arena_allocator_ =
@@ -1296,6 +1362,14 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     for (const auto& handle : allocate_result.value()->handles) {
         EXPECT_EQ(handle.size(), 4 * 1024);
     }
+}
+
+TEST_F(FileStorageTest, OrdinaryRestoreCapacityRecoversAfterRelease) {
+    RunOrdinaryRestoreCapacityRecovery(false);
+}
+
+TEST_F(FileStorageTest, PrimaryRefreshDoesNotRetainOrdinaryRestoreCapacity) {
+    RunOrdinaryRestoreCapacityRecovery(true);
 }
 
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
