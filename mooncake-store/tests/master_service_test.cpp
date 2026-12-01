@@ -4017,6 +4017,11 @@ TEST_F(MasterServiceTest, DrainJobSchedulesMoveTaskAndConvergesToDrained) {
     const std::string key =
         PutObjectOnSegment(*service_, put_client_id, "segment_0");
 
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(service_->GetStorageUsageSnapshot());
+    EXPECT_GT(metrics.get_segment_allocated_mem_size("segment_0"), 0);
+    EXPECT_EQ(metrics.get_segment_allocated_mem_size("segment_1"), 0);
+
     CreateDrainJobRequest request;
     request.segments = {"segment_0"};
     request.target_segments = {"segment_1"};
@@ -4052,6 +4057,14 @@ TEST_F(MasterServiceTest, DrainJobSchedulesMoveTaskAndConvergesToDrained) {
     }
     EXPECT_TRUE(segment_names.contains("segment_1"));
     EXPECT_FALSE(segment_names.contains("segment_0"));
+    // DRAINED means the metadata moved; MoveEnd can still retain the old
+    // buffer for the 600 s deferred-release window. After unmount, the source
+    // allocator is no longer part of the mounted-storage projection.
+    ASSERT_TRUE(
+        service_->UnmountSegment(ctx0.segment_id, ctx0.client_id).has_value());
+    metrics.project_storage_usage(service_->GetStorageUsageSnapshot());
+    EXPECT_EQ(metrics.get_segment_allocated_mem_size("segment_0"), 0);
+    EXPECT_GT(metrics.get_segment_allocated_mem_size("segment_1"), 0);
 }
 
 // Drain plans and completes one tenant at a time: the segment counts as

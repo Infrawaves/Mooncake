@@ -231,6 +231,15 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     }
 
+    // Allocation gauges are an observability projection, so refresh them from
+    // the in-process master before reading them in assertions.
+    void ProjectStorageMetrics() {
+        auto service = master_.service();
+        ASSERT_NE(service, nullptr);
+        MasterMetricManager::instance().project_storage_usage(
+            service->GetStorageUsageSnapshot());
+    }
+
     // Wait for task to complete by polling task status
     bool WaitForTaskCompletion(
         const UUID& task_id,
@@ -587,6 +596,11 @@ TEST_F(TaskExecutorIntegrationTest, DrainJobCompleteFlow) {
         expected_migrated_bytes += value.size();
     }
 
+    ProjectStorageMetrics();
+    EXPECT_GE(MasterMetricManager::instance().get_segment_allocated_mem_size(
+                  source_segment),
+              static_cast<int64_t>(expected_migrated_bytes));
+
     CreateDrainJobRequest request;
     request.segments = {source_segment};
     request.target_segments = {target_segment};
@@ -630,6 +644,8 @@ TEST_F(TaskExecutorIntegrationTest, DrainJobCompleteFlow) {
         << drained_status.error();
     EXPECT_TRUE(drained_status->success);
     EXPECT_EQ(drained_status->status_name, "DRAINED");
+    // Logical drain completion does not expire MoveEnd's retained source
+    // buffers (600 s by default); check projected usage after source unmount.
 
     for (const auto& [key, value] : preload_items) {
         wait_for_segments(key, target_segment, source_segment);
@@ -646,6 +662,13 @@ TEST_F(TaskExecutorIntegrationTest, DrainJobCompleteFlow) {
         client1_segment_ptr_ = nullptr;
     }
     std::this_thread::sleep_for(std::chrono::seconds(1));
+
+    // Client destruction synchronously unmounts its segments. The source is
+    // now absent from the mounted-storage projection, including retained data.
+    ProjectStorageMetrics();
+    EXPECT_EQ(MasterMetricManager::instance().get_segment_allocated_mem_size(
+                  source_segment),
+              0);
 
     for (const auto& [key, value] : preload_items) {
         wait_for_segments(key, target_segment, source_segment);
