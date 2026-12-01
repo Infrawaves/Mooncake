@@ -80,13 +80,13 @@ struct ObjectMetadata {
                    std::string residency_affinity_id_ = "")
         : client_id(client_id_),
           put_start_time(put_start_time_),
-          data_type(data_type_),
           group_id(std::move(group_id_)),
           residency_affinity_id(std::move(residency_affinity_id_)),
           tenant_id(std::move(tenant_id_)),
           user_key(std::move(user_key_)),
-          soft_pin_timeout(std::move(committed_soft_pin_timeout)),
-          hard_pinned(enable_hard_pin) {
+          data_type(data_type_),
+          hard_pinned(enable_hard_pin),
+          soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
         parts_.emplace_back(value_length, std::move(reps));
         MasterMetricManager::instance().inc_key_count(1);
         if (soft_pin_timeout) {
@@ -104,11 +104,47 @@ struct ObjectMetadata {
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
-    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
     const std::string group_id;
     const std::string residency_affinity_id;
     const TenantId tenant_id;
     const std::string user_key;
+    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
+
+    bool memory_cache_total_accounted{false};
+    bool disk_cache_total_accounted{false};
+
+    const bool hard_pinned{false};  // immutable, set at creation
+
+    // Whether a foreground read (get, exist, put of an existing object,
+    // backup read fallback) saw this version since it was written. A
+    // runtime hint for refresh_disk_on_evict only: it is not in the OpLog,
+    // snapshots or any RPC, so a restored object starts out false. Kept on
+    // the object, not the shared Lease, so a read of one group member does
+    // not mark the others.
+    mutable std::atomic<bool> user_read_since_put{false};
+
+    void MarkUserReadSincePut() const {
+        user_read_since_put.store(true, std::memory_order_relaxed);
+    }
+    void ClearUserReadSincePut() {
+        user_read_since_put.store(false, std::memory_order_relaxed);
+    }
+    bool WasUserReadSincePut() const {
+        return user_read_since_put.load(std::memory_order_relaxed);
+    }
+
+    mutable SpinLock lock;
+    // Authoritative lease: ungrouped objects own one; grouped objects share
+    // the group's. Never null after construction.
+    mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =
+        std::make_shared<Lease>();
+    mutable std::optional<std::chrono::system_clock::time_point>
+        soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
+                                            // deadline
+    // Replica IDs scope this action to the current write. PutEnd does not
+    // carry a generation token, so a stale End from the same client cannot
+    // otherwise be distinguished from the current write.
+    HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
 
     // Committed attribution only; protected by the key's lock.
     std::string session_id;
@@ -144,39 +180,6 @@ struct ObjectMetadata {
             })) {
             pending_session_tag.reset();
         }
-    }
-
-    mutable SpinLock lock;
-    // Authoritative lease: ungrouped objects own one; grouped objects share
-    // the group's. Never null after construction.
-    mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =
-        std::make_shared<Lease>();
-    mutable std::optional<std::chrono::system_clock::time_point>
-        soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
-                                            // deadline
-    // Replica IDs scope this action to the current write. PutEnd does not
-    // carry a generation token, so a stale End from the same client cannot
-    // otherwise be distinguished from the current write.
-    HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
-    const bool hard_pinned{false};  // immutable, set at creation
-    bool memory_cache_total_accounted{false};
-    bool disk_cache_total_accounted{false};
-    // Whether a foreground read (get, exist, put of an existing object,
-    // backup read fallback) saw this version since it was written. A
-    // runtime hint for refresh_disk_on_evict only: it is not in the OpLog,
-    // snapshots or any RPC, so a restored object starts out false. Kept on
-    // the object, not the shared Lease, so a read of one group member does
-    // not mark the others.
-    mutable std::atomic<bool> user_read_since_put{false};
-
-    void MarkUserReadSincePut() const {
-        user_read_since_put.store(true, std::memory_order_relaxed);
-    }
-    void ClearUserReadSincePut() {
-        user_read_since_put.store(false, std::memory_order_relaxed);
-    }
-    bool WasUserReadSincePut() const {
-        return user_read_since_put.load(std::memory_order_relaxed);
     }
 
     struct DynamicReplicaRecord {
