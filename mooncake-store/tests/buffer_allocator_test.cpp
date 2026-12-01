@@ -2,13 +2,17 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <cstring>
 #include <chrono>
 #include <functional>
 #include <limits>
+#include <latch>
 #include <memory>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -595,6 +599,244 @@ TEST_F(SimpleAllocatorTest, StressTest) {
         allocator.deallocate(ptr, size);
         allocations.pop_back();
     }
+}
+
+TEST_F(BufferAllocatorTest, StorageUsageTrackerCrossThreadAccounting) {
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    constexpr uintptr_t kBase = 0x200000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    constexpr size_t kAllocSize = 4096;
+
+    // Allocate on one thread and release on another so per-thread stripes
+    // receive asymmetric increments and decrements that must sum to zero.
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "cross-thread-seg", kBase, kCapacity, "127.0.0.1:50051");
+        allocator->AttachUsageTracker(tracker);
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers(64);
+        std::thread producer([&]() {
+            for (auto& buf : buffers) {
+                buf = allocator->allocate(kAllocSize);
+                ASSERT_NE(buf, nullptr);
+            }
+        });
+        producer.join();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, buffers.size() * kAllocSize);
+
+        std::thread consumer([&]() { buffers.clear(); });
+        consumer.join();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+
+    // Concurrent multi-segment allocations across many threads must sum
+    // accurately across stripes while live and settle to zero when released
+    // from different threads.
+    constexpr size_t kThreads = 16;
+    constexpr size_t kBlocksPerThread = 128;
+    {
+        std::vector<std::shared_ptr<OffsetBufferAllocator>> allocators;
+        allocators.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            auto a = std::make_shared<OffsetBufferAllocator>(
+                "sharded-seg-" + std::to_string(i),
+                kBase + (i + 1) * (64ULL * 1024 * 1024), kCapacity,
+                "127.0.0.1:50051");
+            a->AttachUsageTracker(tracker);
+            allocators.push_back(std::move(a));
+        }
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kThreads * kCapacity);
+
+        std::vector<std::vector<std::unique_ptr<AllocatedBuffer>>> held(
+            kThreads);
+        std::vector<std::thread> producers;
+        producers.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            producers.emplace_back([&, i]() {
+                held[i].reserve(kBlocksPerThread);
+                for (size_t k = 0; k < kBlocksPerThread; ++k) {
+                    auto buf = allocators[i]->allocate(kAllocSize);
+                    ASSERT_NE(buf, nullptr);
+                    held[i].push_back(std::move(buf));
+                }
+            });
+        }
+        for (auto& w : producers) {
+            w.join();
+        }
+        EXPECT_EQ(tracker->GetUsage().used_bytes,
+                  kThreads * kBlocksPerThread * kAllocSize);
+
+        // Release each batch from a fresh set of threads so decrements land on
+        // different per-thread stripes than the producers.
+        std::vector<std::thread> consumers;
+        consumers.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            consumers.emplace_back(
+                [&, idx = (i + 1) % kThreads]() { held[idx].clear(); });
+        }
+        for (auto& w : consumers) {
+            w.join();
+        }
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+}
+
+TEST_F(BufferAllocatorTest, StorageUsageSurvivesThreadWavesAndCrossThreadFree) {
+    constexpr size_t kThreads = 96;
+    constexpr size_t kWaves = 2;
+    constexpr size_t kBlocks = 8;
+    constexpr size_t kBlockSize = 4096;
+    constexpr size_t kCapacity = 256 * 1024;
+    constexpr size_t kLiveBytes = kThreads * kBlocks * kBlockSize;
+    // A relaxed concurrent scan need not equal any one instant's live bytes.
+    // Its conservative bound here is all bytes ever allocated by this test,
+    // not the current live set or a watermark threshold.
+    constexpr size_t kIssuedBytes = kWaves * kLiveBytes;
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    std::vector<std::shared_ptr<OffsetBufferAllocator>> allocators;
+    std::vector<std::array<std::unique_ptr<AllocatedBuffer>, kBlocks>> held(
+        kThreads);
+    for (size_t i = 0; i < kThreads; ++i) {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "thread-wave-" + std::to_string(i), 0x300000000ULL + i * kCapacity,
+            kCapacity, "127.0.0.1:50051");
+        allocator->AttachUsageTracker(tracker);
+        allocators.push_back(std::move(allocator));
+    }
+    ASSERT_EQ(tracker->GetUsage().capacity_bytes, kThreads * kCapacity);
+
+    std::atomic<size_t> samples{0}, invalid_samples{0}, allocation_failures{0};
+    std::latch observer_ready(1);
+    std::jthread observer([&](std::stop_token stop) {
+        do {
+            const auto usage = tracker->GetUsage();
+            if (usage.capacity_bytes != kThreads * kCapacity ||
+                usage.used_bytes > kIssuedBytes ||
+                usage.used_bytes % kBlockSize != 0) {
+                invalid_samples.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (samples.fetch_add(1, std::memory_order_relaxed) == 0) {
+                observer_ready.count_down();
+            }
+            std::this_thread::yield();
+        } while (!stop.stop_requested());
+    });
+    observer_ready.wait();
+
+    for (size_t wave = 0; wave < kWaves; ++wave) {
+        SCOPED_TRACE(wave);
+        std::barrier phase(static_cast<std::ptrdiff_t>(kThreads + 1));
+        std::latch launch(1);
+        std::atomic<bool> cancelled{false};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        try {
+            for (size_t i = 0; i < kThreads; ++i) {
+                workers.emplace_back([&, i] {
+                    launch.wait();
+                    if (cancelled.load()) return;
+                    for (auto& buffer : held[i]) {
+                        buffer = allocators[i]->allocate(kBlockSize);
+                        if (!buffer) {
+                            allocation_failures.fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
+                    }
+                    phase.arrive_and_wait();  // All allocations completed.
+                    phase.arrive_and_wait();  // Main thread checked the sum.
+                    // A different worker releases every owner's buffers.
+                    for (auto& buffer : held[(i + 1) % kThreads]) {
+                        buffer.reset();
+                    }
+                    phase.arrive_and_wait();
+                });
+            }
+        } catch (const std::system_error& error) {
+            // No worker enters a barrier until all threads were created.
+            cancelled.store(true);
+            launch.count_down();
+            for (auto& worker : workers) worker.join();
+            FAIL() << "Could not create the controlled thread wave: "
+                   << error.what();
+        }
+        launch.count_down();
+        phase.arrive_and_wait();
+        EXPECT_EQ(allocation_failures.load(), 0u);
+        EXPECT_EQ(tracker->GetUsage().used_bytes, kLiveBytes);
+        for (const auto& allocator : allocators) {
+            EXPECT_EQ(allocator->size(), kBlocks * kBlockSize);
+        }
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        for (auto& worker : workers) worker.join();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kThreads * kCapacity);
+    }
+
+    observer.request_stop();
+    observer.join();
+    EXPECT_GT(samples.load(), 0u);
+    EXPECT_EQ(invalid_samples.load(), 0u);
+    allocators.clear();
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+}
+
+TEST_F(BufferAllocatorTest, UsageRegistrationDetachesWithOutstandingBuffers) {
+    constexpr size_t kCapacity = 256 * 1024;
+    constexpr size_t kBlockSize = 4096;
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    auto other_tracker = std::make_shared<StorageUsageTracker>();
+    auto allocator = std::make_shared<OffsetBufferAllocator>(
+        "late-attach", 0x400000000ULL, kCapacity, "127.0.0.1:50051");
+    auto first = allocator->allocate(kBlockSize);
+    auto last = allocator->allocate(kBlockSize);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(last);
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    allocator->AttachUsageTracker(nullptr);
+    allocator->AttachUsageTracker(tracker);
+    // Attachment accounts existing allocations once and cannot be redirected.
+    allocator->AttachUsageTracker(tracker);
+    allocator->AttachUsageTracker(other_tracker);
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 2 * kBlockSize);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+    EXPECT_EQ(other_tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(other_tracker->GetUsage().capacity_bytes, 0u);
+
+    std::weak_ptr<OffsetBufferAllocator> retained = allocator;
+    std::thread release_first(
+        [buffer = std::move(first)]() mutable { buffer.reset(); });
+    release_first.join();
+    EXPECT_FALSE(retained.expired());
+    EXPECT_TRUE(last->isAllocatorValid());
+    EXPECT_EQ(last->size(), kBlockSize);
+    EXPECT_EQ(last->getSegmentName(), "late-attach");
+    EXPECT_EQ(tracker->GetUsage().used_bytes, kBlockSize);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+
+    // Buffers hold weak allocator references. Destroying the allocator must
+    // detach its remaining bytes and capacity, even before all handles die.
+    std::thread detach(
+        [owner = std::move(allocator)]() mutable { owner.reset(); });
+    detach.join();
+    EXPECT_TRUE(retained.expired());
+    EXPECT_FALSE(last->isAllocatorValid());
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+
+    // The stale handle cannot debit the already-detached tracker again.
+    std::thread release_last(
+        [buffer = std::move(last)]() mutable { buffer.reset(); });
+    release_last.join();
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
 }
 
 }  // namespace mooncake
