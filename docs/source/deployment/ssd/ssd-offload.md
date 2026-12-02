@@ -396,3 +396,5 @@ After a fence, the client stops reading from and offloading to that disk, hands 
 Only `bucket_storage_backend` (the default) reports disk errors; with the other backends the fence never triggers.
 
 Fencing also wakes the SSD backup worker: it stops accepting new batches and cancels paced writes. An operation already in progress must still finish before its buffers can be released. Failed unmount requests are retried by the heartbeat; the disk tier stays drained and is not remounted during those retries.
+
+With `MC_SSD_BACKUP_READ_FALLBACK=1`, a primary `LOCAL_DISK` restore that returns `FILE_OPEN_FAIL` or `FILE_READ_FAIL` can use an available backup while the master is still removing the fenced replicas. These file errors do not mark the whole endpoint suspect, so a missing bucket does not bypass healthy DRAM reads on the same client. Without a readable backup the read can still fail. A disk that hangs without returning an error is not detected by this mechanism; fencing and unmount completion have no fixed latency bound.
