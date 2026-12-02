@@ -586,6 +586,10 @@ TEST(SsdBackupReadFallbackPolicy, UnquiescedMarkerIsPerThread) {
 
 namespace {
 
+constexpr ErrorCode kPrimaryDiskRestoreErrors[] = {
+    ErrorCode::FILE_OPEN_FAIL, ErrorCode::FILE_READ_FAIL,
+    ErrorCode::INVALID_KEY, ErrorCode::BUFFER_OVERFLOW};
+
 // A fake per-key query: which endpoint it points at and which address
 // (generation of the answer) it carries.
 struct FakeQ {
@@ -674,9 +678,8 @@ tl::expected<int64_t, ErrorCode> Fail(ErrorCode e) {
 
 }  // namespace
 
-TEST(SsdBackupReadFallback, PrimaryDiskFileErrorsUseBackupWithoutSuspect) {
-    for (ErrorCode error :
-         {ErrorCode::FILE_OPEN_FAIL, ErrorCode::FILE_READ_FAIL}) {
+TEST(SsdBackupReadFallback, PrimaryDiskRestoreErrorsUseBackupWithoutSuspect) {
+    for (ErrorCode error : kPrimaryDiskRestoreErrors) {
         SCOPED_TRACE(static_cast<int>(error));
         FakeWorld w;
         w.backup_addr = {{"disk", "backup"}};
@@ -702,9 +705,8 @@ TEST(SsdBackupReadFallback, PrimaryDiskFileErrorsUseBackupWithoutSuspect) {
     }
 }
 
-TEST(SsdBackupReadFallback, FileErrorsOnOtherReplicaTypesDoNotUseBackup) {
-    for (ErrorCode error :
-         {ErrorCode::FILE_OPEN_FAIL, ErrorCode::FILE_READ_FAIL}) {
+TEST(SsdBackupReadFallback, RestoreErrorsOnOtherReplicaTypesDoNotUseBackup) {
+    for (ErrorCode error : kPrimaryDiskRestoreErrors) {
         SCOPED_TRACE(static_cast<int>(error));
         FakeWorld w;
         w.backup_addr = {{"memory", "b0"}, {"dfs", "b1"}, {"backup", "b2"}};
@@ -730,65 +732,96 @@ TEST(SsdBackupReadFallback, FileErrorsOnOtherReplicaTypesDoNotUseBackup) {
     }
 }
 
-TEST(SsdBackupReadFallback, PrimaryDiskFileErrorWithoutBackupOrRetryLoop) {
-    for (bool backup_available : {false, true}) {
-        SCOPED_TRACE(backup_available);
+TEST(SsdBackupReadFallback, PrimaryDiskRestoreErrorWithoutBackupOrRetryLoop) {
+    for (ErrorCode error : kPrimaryDiskRestoreErrors) {
+        SCOPED_TRACE(static_cast<int>(error));
+        for (bool backup_available : {false, true}) {
+            SCOPED_TRACE(backup_available);
+            FakeWorld w;
+            if (backup_available) w.backup_addr = {{"k", "backup"}};
+            w.read_result = {{"primary", Fail(error)},
+                             {"backup", Fail(ErrorCode::FILE_READ_FAIL)}};
+            FakeWorld::QV queries;
+            queries.emplace_back(
+                FakeQ{"A", "primary", ReplicaType::LOCAL_DISK});
+            auto results = RunReadWithBackupFallback<FakeQ>(
+                {"k"}, std::move(queries), w.Hooks());
+            ASSERT_FALSE(results[0]);
+            EXPECT_EQ(results[0].error(),
+                      backup_available ? ErrorCode::FILE_READ_FAIL : error);
+            EXPECT_EQ(w.reads.size(), backup_available ? 2u : 1u);
+            EXPECT_EQ(w.backup_queried, (std::vector<std::string>{"k"}));
+            EXPECT_TRUE(w.re_queried.empty());
+            EXPECT_TRUE(w.marked.empty());
+        }
+    }
+}
+
+TEST(SsdBackupReadFallback, UnknownReplicaTypeKeepsRestoreError) {
+    for (ErrorCode error : kPrimaryDiskRestoreErrors) {
+        SCOPED_TRACE(static_cast<int>(error));
         FakeWorld w;
-        if (backup_available) w.backup_addr = {{"k", "backup"}};
-        w.read_result = {{"primary", Fail(ErrorCode::FILE_OPEN_FAIL)},
-                         {"backup", Fail(ErrorCode::FILE_READ_FAIL)}};
+        w.backup_addr = {{"k", "backup"}};
+        w.read_result = {{"primary", Fail(error)}};
+        FakeWorld::QV queries;
+        queries.emplace_back(FakeQ{"A", "primary", ReplicaType::LOCAL_DISK});
+        auto hooks = w.Hooks();
+        hooks.is_primary_local_disk = nullptr;
+        auto results =
+            RunReadWithBackupFallback<FakeQ>({"k"}, std::move(queries), hooks);
+        ASSERT_FALSE(results[0]);
+        EXPECT_EQ(results[0].error(), error);
+        EXPECT_EQ(w.reads.size(), 1u);
+        EXPECT_TRUE(w.backup_queried.empty());
+        EXPECT_TRUE(w.marked.empty());
+    }
+}
+
+TEST(SsdBackupReadFallback, PrimaryDiskOtherErrorsDoNotUseBackup) {
+    for (ErrorCode error :
+         {ErrorCode::INVALID_PARAMS, ErrorCode::INTERNAL_ERROR,
+          ErrorCode::CHECKSUM_MISMATCH}) {
+        SCOPED_TRACE(static_cast<int>(error));
+        FakeWorld w;
+        w.backup_addr = {{"k", "backup"}};
+        w.read_result = {{"primary", Fail(error)}};
         FakeWorld::QV queries;
         queries.emplace_back(FakeQ{"A", "primary", ReplicaType::LOCAL_DISK});
         auto results = RunReadWithBackupFallback<FakeQ>(
             {"k"}, std::move(queries), w.Hooks());
         ASSERT_FALSE(results[0]);
-        EXPECT_EQ(results[0].error(), backup_available
-                                          ? ErrorCode::FILE_READ_FAIL
-                                          : ErrorCode::FILE_OPEN_FAIL);
-        EXPECT_EQ(w.reads.size(), backup_available ? 2u : 1u);
-        EXPECT_EQ(w.backup_queried, (std::vector<std::string>{"k"}));
+        EXPECT_EQ(results[0].error(), error);
+        EXPECT_EQ(w.reads.size(), 1u);
+        EXPECT_TRUE(w.backup_queried.empty());
         EXPECT_TRUE(w.re_queried.empty());
         EXPECT_TRUE(w.marked.empty());
     }
 }
 
-TEST(SsdBackupReadFallback, UnknownReplicaTypeKeepsFileError) {
-    FakeWorld w;
-    w.backup_addr = {{"k", "backup"}};
-    w.read_result = {{"primary", Fail(ErrorCode::FILE_OPEN_FAIL)}};
-    FakeWorld::QV queries;
-    queries.emplace_back(FakeQ{"A", "primary", ReplicaType::LOCAL_DISK});
-    auto hooks = w.Hooks();
-    hooks.is_primary_local_disk = nullptr;
-    auto results =
-        RunReadWithBackupFallback<FakeQ>({"k"}, std::move(queries), hooks);
-    ASSERT_FALSE(results[0]);
-    EXPECT_EQ(results[0].error(), ErrorCode::FILE_OPEN_FAIL);
-    EXPECT_EQ(w.reads.size(), 1u);
-    EXPECT_TRUE(w.backup_queried.empty());
-    EXPECT_TRUE(w.marked.empty());
-}
-
 TEST(SsdBackupReadFallback, DiskRestoreErrorDoesNotRelaxTransferSafety) {
-    FakeWorld w;
-    w.bump_unquiesced_on_read = true;
-    w.backup_addr = {{"restore", "safe-backup"}, {"transfer", "unsafe-backup"}};
-    w.read_result = {{"restore", Fail(ErrorCode::FILE_READ_FAIL)},
-                     {"transfer", Fail(ErrorCode::TRANSFER_FAIL)},
-                     {"safe-backup", 11}};
-    FakeWorld::QV queries;
-    queries.emplace_back(FakeQ{"A", "restore", ReplicaType::LOCAL_DISK});
-    queries.emplace_back(FakeQ{"A", "transfer", ReplicaType::LOCAL_DISK});
-    auto results = RunReadWithBackupFallback<FakeQ>(
-        {"restore", "transfer"}, std::move(queries), w.Hooks());
-    ASSERT_TRUE(results[0]);
-    EXPECT_EQ(*results[0], 11);
-    ASSERT_FALSE(results[1]);
-    EXPECT_EQ(results[1].error(), ErrorCode::TRANSFER_FAIL);
-    EXPECT_EQ(w.backup_queried, (std::vector<std::string>{"restore"}));
-    ASSERT_EQ(w.reads.size(), 2u);
-    EXPECT_EQ(w.reads[1], (std::vector<std::string>{"safe-backup"}));
-    EXPECT_TRUE(w.marked.empty());
+    for (ErrorCode error : kPrimaryDiskRestoreErrors) {
+        SCOPED_TRACE(static_cast<int>(error));
+        FakeWorld w;
+        w.bump_unquiesced_on_read = true;
+        w.backup_addr = {{"restore", "safe-backup"},
+                         {"transfer", "unsafe-backup"}};
+        w.read_result = {{"restore", Fail(error)},
+                         {"transfer", Fail(ErrorCode::TRANSFER_FAIL)},
+                         {"safe-backup", 11}};
+        FakeWorld::QV queries;
+        queries.emplace_back(FakeQ{"A", "restore", ReplicaType::LOCAL_DISK});
+        queries.emplace_back(FakeQ{"A", "transfer", ReplicaType::LOCAL_DISK});
+        auto results = RunReadWithBackupFallback<FakeQ>(
+            {"restore", "transfer"}, std::move(queries), w.Hooks());
+        ASSERT_TRUE(results[0]);
+        EXPECT_EQ(*results[0], 11);
+        ASSERT_FALSE(results[1]);
+        EXPECT_EQ(results[1].error(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(w.backup_queried, (std::vector<std::string>{"restore"}));
+        ASSERT_EQ(w.reads.size(), 2u);
+        EXPECT_EQ(w.reads[1], (std::vector<std::string>{"safe-backup"}));
+        EXPECT_TRUE(w.marked.empty());
+    }
 }
 
 // T3: A was marked suspect but has recovered; the backup on B cannot serve
@@ -3189,10 +3222,9 @@ TEST(SsdBackupReadFallback, DisabledWrapperReadsOnce) {
     EXPECT_EQ(client.IsSuspectEndpoint("anything"), false);
 }
 
-TEST(SsdBackupReadFallback, DisabledWrapperPreservesPrimaryDiskFileErrors) {
+TEST(SsdBackupReadFallback, DisabledWrapperPreservesPrimaryDiskRestoreErrors) {
     ASSERT_EQ(std::getenv("MC_SSD_BACKUP_READ_FALLBACK"), nullptr);
-    for (ErrorCode error :
-         {ErrorCode::FILE_OPEN_FAIL, ErrorCode::FILE_READ_FAIL}) {
+    for (ErrorCode error : kPrimaryDiskRestoreErrors) {
         SCOPED_TRACE(static_cast<int>(error));
         RealClient
             client;  // No underlying client: any fallback query is invalid.
