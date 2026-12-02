@@ -76,6 +76,14 @@ inline bool IsBackupStorageError(ErrorCode e) {
            e == ErrorCode::OBJECT_NOT_FOUND || e == ErrorCode::BUFFER_OVERFLOW;
 }
 
+// These primary LOCAL_DISK errors occur before returning source addresses:
+// the holder cannot read the value, no longer has it, or cannot stage it.
+// They do not establish that other data on the endpoint is unavailable.
+inline bool IsPrimaryDiskRestoreError(ErrorCode e) {
+    return e == ErrorCode::FILE_OPEN_FAIL || e == ErrorCode::FILE_READ_FAIL ||
+           e == ErrorCode::INVALID_KEY || e == ErrorCode::BUFFER_OVERFLOW;
+}
+
 // Retrying into the same destination buffer is only safe once the failed
 // transfer has ended. A transfer-engine wait that hit its timeout can leave
 // the old write in flight, so it is never retried. An RPC timeout is safe:
@@ -90,10 +98,12 @@ inline bool IsFallbackRetrySafe(ErrorCode e, bool may_be_in_flight) {
 // error[i]: nullopt when key i succeeded (or has no query result).
 // had_primary[i]: key i was sent to its backup but has a primary to fall
 // back to.
+// primary_local_disk[i]: the selected replica is a primary LOCAL_DISK copy.
+// Empty means unknown; restore errors must not enable fallback for other media.
 inline ReadFallbackPlan PlanReadFallback(
     const std::vector<std::optional<ErrorCode>>& error,
     const std::vector<bool>& via_backup, const std::vector<bool>& had_primary,
-    bool may_be_in_flight) {
+    bool may_be_in_flight, const std::vector<bool>& primary_local_disk = {}) {
     ReadFallbackPlan plan;
     for (size_t i = 0; i < error.size(); ++i) {
         if (!error[i]) continue;
@@ -108,6 +118,14 @@ inline ReadFallbackPlan PlanReadFallback(
             const bool safe = IsBackupStorageError(e) ||
                               IsFallbackRetrySafe(e, may_be_in_flight);
             if (safe && had_primary[i]) plan.requery.push_back(i);
+            continue;
+        }
+        // The primary SSD restore failed before returning source addresses,
+        // so no transfer into this key's destination has begun. The failure
+        // says nothing about other data on the endpoint.
+        if (i < primary_local_disk.size() && primary_local_disk[i] &&
+            IsPrimaryDiskRestoreError(e)) {
+            plan.to_backup.push_back(i);
             continue;
         }
         if (!IsEndpointReadError(e)) continue;
@@ -125,6 +143,10 @@ struct ReadFallbackHooks {
     using QueryVec = std::vector<tl::expected<Q, ErrorCode>>;
     // Endpoint the reader would use for this query result ("" if none).
     std::function<std::string(const Q&)> endpoint_of;
+    // Classify the selected replica, not merely any replica in the query.
+    // Backup-role LOCAL_DISK, MEMORY, DFS and other media return false.
+    // Unset: restore errors retain their existing no-fallback behavior.
+    std::function<bool(const Q&)> is_primary_local_disk;
     std::function<bool(const std::string&)> is_suspect;
     std::function<void(const std::string&)> mark_suspect;
     // Backup-only query (master BatchGetBackupReplicaList).
@@ -212,11 +234,23 @@ std::vector<tl::expected<int64_t, ErrorCode>> RunReadWithBackupFallback(
     const bool may_be_in_flight =
         unquiesced || read_elapsed >= h.unterminated_after;
     std::vector<std::optional<ErrorCode>> error(n);
+    std::vector<bool> primary_local_disk;
     for (size_t i = 0; i < n && i < results.size(); ++i) {
-        if (!results[i] && query_results[i]) error[i] = results[i].error();
+        if (!results[i] && query_results[i]) {
+            const auto e = results[i].error();
+            error[i] = e;
+            // Only a failed restore needs the additional replica selection;
+            // successful reads and transport failures keep their hot path.
+            if (!via_backup[i] && h.is_primary_local_disk &&
+                IsPrimaryDiskRestoreError(e) &&
+                h.is_primary_local_disk(*query_results[i])) {
+                if (primary_local_disk.empty()) primary_local_disk.resize(n);
+                primary_local_disk[i] = true;
+            }
+        }
     }
-    const auto plan =
-        PlanReadFallback(error, via_backup, has_primary, may_be_in_flight);
+    const auto plan = PlanReadFallback(error, via_backup, has_primary,
+                                       may_be_in_flight, primary_local_disk);
     if (!unquiesced) {
         for (size_t i : plan.mark_suspect) {
             if (!endpoint[i].empty()) h.mark_suspect(endpoint[i]);

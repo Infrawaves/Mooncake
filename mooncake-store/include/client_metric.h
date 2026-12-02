@@ -547,6 +547,8 @@ struct SsdMetric {
               "SSD backup tenant groups dropped because no staging could be "
               "allocated, even after waiting for other batches to release it",
               labels),
+          ssd_disk_fenced("mooncake_ssd_disk_fenced",
+                          "1 after a disk failure fenced the SSD tier", labels),
           start_time_(std::chrono::steady_clock::now()) {}
 
     ylt::metric::counter_t ssd_read_bytes;
@@ -565,6 +567,7 @@ struct SsdMetric {
     ylt::metric::gauge_t ssd_backup_staging_quarantined_bytes;
     ylt::metric::counter_t ssd_backup_staging_quarantined_total;
     ylt::metric::counter_t ssd_backup_staging_alloc_failed_total;
+    ylt::metric::gauge_t ssd_disk_fenced;
     std::chrono::steady_clock::time_point start_time_;
 
     // SSD prefetch (SSD->DRAM promotion on exist) observation. Counted on the
@@ -590,6 +593,7 @@ struct SsdMetric {
         ssd_backup_staging_quarantined_bytes.serialize(str);
         ssd_backup_staging_quarantined_total.serialize(str);
         ssd_backup_staging_alloc_failed_total.serialize(str);
+        ssd_disk_fenced.serialize(str);
     }
 
     std::string summary_metrics() {
