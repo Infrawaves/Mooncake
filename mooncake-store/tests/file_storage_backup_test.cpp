@@ -190,6 +190,9 @@ class FileStorageBackupTest : public ::testing::Test {
     static void RunScan(FileStorage& fs) { fs.ScanPinnedBackups(); }
     // Drain latched (as DrainLocalDiskSegment does first).
     static void SetDrainingFlag(FileStorage& fs, bool v) { fs.draining_ = v; }
+    static void FenceDisk(FileStorage& fs) {
+        fs.OnDiskError(ENODEV, "pwritev");
+    }
     // Round-6 test access. The stage hook is added to the red trees too
     // (same lines, same places), so these compile on every tree.
     static void SetStageHook(FileStorage& fs,
@@ -3591,6 +3594,41 @@ TEST_F(FileStorageBackupMasterTest, DrainCancelsPacedWrite) {
     EXPECT_EQ(MasterBackupsOnH("paced2"), 0u);
     EXPECT_EQ(empty_acks, 1);
     EXPECT_EQ(Read("paced1"), one);  // the earlier backup is untouched
+}
+
+// The ordinary offload heartbeat may still be blocked when an I/O thread
+// fences the disk. Cancellation must not wait for ApplyDiskFence to drain.
+TEST_F(FileStorageBackupMasterTest, DiskFenceCancelsPacedWriteBeforeHeartbeat) {
+    const BackupBatch first = Put(a_, "seg_a", "fence_paced_first");
+    const BackupBatch second = Put(a_, "seg_a", "fence_paced_second");
+    ASSERT_EQ(first.tasks.size(), 1u);
+    ASSERT_EQ(second.tasks.size(), 1u);
+    int empty_acks = 0;
+    client_->notify = [&](uint64_t id, const auto& tasks, const auto& metas) {
+        if (tasks.empty()) ++empty_acks;
+        return master_->NotifyBackupDone(h_, id, tasks, metas);
+    };
+    SetWriteRate(*storage_, 1);
+    std::string one(kSize, '1'), two(kSize, '2');
+    WriteBackup(*storage_, first, {{first.tasks[0], &one}});
+    ASSERT_EQ(Read("fence_paced_first"), one);
+    auto writing = std::async(std::launch::async, [&] {
+        WriteBackup(*storage_, second, {{second.tasks[0], &two}});
+    });
+    EXPECT_EQ(writing.wait_for(std::chrono::milliseconds(300)),
+              std::future_status::timeout);
+    FenceDisk(*storage_);
+    EXPECT_FALSE(
+        DrainingFlag(*storage_));  // No heartbeat has applied the fence.
+    const auto status = writing.wait_for(std::chrono::seconds(5));
+    // A regression must fail boundedly rather than waiting thousands of seconds
+    // in the future's destructor. The drain is only a test cleanup fallback.
+    if (status != std::future_status::ready) StartDrainAndWake(*storage_);
+    EXPECT_EQ(status, std::future_status::ready);
+    writing.get();
+    EXPECT_EQ(Read("fence_paced_second"), "");
+    EXPECT_EQ(MasterBackupsOnH("fence_paced_second"), 0u);
+    EXPECT_EQ(empty_acks, 1);
 }
 // R3-NEW-END
 
