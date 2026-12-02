@@ -8772,6 +8772,11 @@ RealClient::ReadWithBackupFallback(
         const auto *best = SelectBestReplica(q.replicas, local_endpoints);
         return best ? ReplicaEndpointForFallback(*best) : std::string();
     };
+    hooks.is_primary_local_disk = [&local_endpoints](const QueryResult &q) {
+        const auto *best = SelectBestReplica(q.replicas, local_endpoints);
+        return best && best->is_local_disk_replica() &&
+               !IsBackupDescriptor(*best);
+    };
     hooks.is_suspect = [this](const std::string &e) {
         return IsSuspectEndpoint(e);
     };
