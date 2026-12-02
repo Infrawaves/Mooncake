@@ -76,6 +76,14 @@ inline bool IsBackupStorageError(ErrorCode e) {
            e == ErrorCode::OBJECT_NOT_FOUND || e == ErrorCode::BUFFER_OVERFLOW;
 }
 
+// These primary LOCAL_DISK errors occur before returning source addresses:
+// the holder cannot read the value, no longer has it, or cannot stage it.
+// They do not establish that other data on the endpoint is unavailable.
+inline bool IsPrimaryDiskRestoreError(ErrorCode e) {
+    return e == ErrorCode::FILE_OPEN_FAIL || e == ErrorCode::FILE_READ_FAIL ||
+           e == ErrorCode::INVALID_KEY || e == ErrorCode::BUFFER_OVERFLOW;
+}
+
 // Retrying into the same destination buffer is only safe once the failed
 // transfer has ended. A transfer-engine wait that hit its timeout can leave
 // the old write in flight, so it is never retried. An RPC timeout is safe:
@@ -91,7 +99,7 @@ inline bool IsFallbackRetrySafe(ErrorCode e, bool may_be_in_flight) {
 // had_primary[i]: key i was sent to its backup but has a primary to fall
 // back to.
 // primary_local_disk[i]: the selected replica is a primary LOCAL_DISK copy.
-// Empty means unknown; file errors must not enable fallback for other media.
+// Empty means unknown; restore errors must not enable fallback for other media.
 inline ReadFallbackPlan PlanReadFallback(
     const std::vector<std::optional<ErrorCode>>& error,
     const std::vector<bool>& via_backup, const std::vector<bool>& had_primary,
@@ -113,11 +121,10 @@ inline ReadFallbackPlan PlanReadFallback(
             continue;
         }
         // The primary SSD restore failed before returning source addresses,
-        // so no transfer into this key's destination has begun. A missing or
-        // unreadable file says nothing about other data on the endpoint.
+        // so no transfer into this key's destination has begun. The failure
+        // says nothing about other data on the endpoint.
         if (i < primary_local_disk.size() && primary_local_disk[i] &&
-            (e == ErrorCode::FILE_OPEN_FAIL ||
-             e == ErrorCode::FILE_READ_FAIL)) {
+            IsPrimaryDiskRestoreError(e)) {
             plan.to_backup.push_back(i);
             continue;
         }
@@ -138,7 +145,7 @@ struct ReadFallbackHooks {
     std::function<std::string(const Q&)> endpoint_of;
     // Classify the selected replica, not merely any replica in the query.
     // Backup-role LOCAL_DISK, MEMORY, DFS and other media return false.
-    // Unset: file errors retain their existing no-fallback behavior.
+    // Unset: restore errors retain their existing no-fallback behavior.
     std::function<bool(const Q&)> is_primary_local_disk;
     std::function<bool(const std::string&)> is_suspect;
     std::function<void(const std::string&)> mark_suspect;
@@ -235,8 +242,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> RunReadWithBackupFallback(
             // Only a failed restore needs the additional replica selection;
             // successful reads and transport failures keep their hot path.
             if (!via_backup[i] && h.is_primary_local_disk &&
-                (e == ErrorCode::FILE_OPEN_FAIL ||
-                 e == ErrorCode::FILE_READ_FAIL) &&
+                IsPrimaryDiskRestoreError(e) &&
                 h.is_primary_local_disk(*query_results[i])) {
                 if (primary_local_disk.empty()) primary_local_disk.resize(n);
                 primary_local_disk[i] = true;
