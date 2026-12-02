@@ -2780,12 +2780,88 @@ TEST_F(PromotionOnHitTest, WatermarkUsesAllocatorStateAfterMetricsReset) {
     EXPECT_TRUE(get_result.has_value());
     EXPECT_EQ(metrics.get_promotion_rejected_watermark() - rejected_before, 1);
 
-    // Restore the observable gauges before normal teardown. The business
-    // assertion above intentionally reset them, but allocator and service
-    // destructors still emit their matching decrements.
-    metrics.inc_allocated_mem_size(segment_name, kAllocationSize);
+    // Restore the capacity gauge before normal teardown. The business
+    // assertion above intentionally reset it, but the service destructor still
+    // releases the mounted segment's capacity. Allocated bytes need no manual
+    // compensation because allocation no longer writes that gauge.
     metrics.inc_total_mem_capacity(segment_name, kSegmentSize);
     allocated.reset();
+    service->RemoveAll();
+}
+
+TEST_F(PromotionOnHitTest,
+       WatermarkRecoversAfterCrossThreadAllocationAndRelease) {
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.promotion_on_hit = true;
+    config.promotion_admission_threshold = 1;
+    config.eviction_high_watermark_ratio = 0.5;
+    auto service = std::make_unique<MasterService>(config);
+
+    constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+    constexpr size_t kAllocationSize = 12 * 1024 * 1024;
+    auto segment = PrepareSegment(*service, "cross_thread_watermark_segment",
+                                  kDefaultSegmentBase, kSegmentSize);
+    const std::string blocked_key = "cross_thread_watermark_blocked";
+    const std::string admitted_key = "cross_thread_watermark_admitted";
+    for (const auto& key : {blocked_key, admitted_key}) {
+        ASSERT_TRUE(InjectLocalDiskReplica(*service, segment.client_id, key,
+                                           1024, segment.segment_name));
+    }
+
+    // This allocation is held outside object metadata, so background object
+    // eviction cannot change the occupancy under test. Join before sampling
+    // the tracker: concurrent stripe scans are deliberately best effort.
+    std::unique_ptr<AllocatedBuffer> allocated;
+    std::thread producer([&] {
+        allocated = AllocateOnSegmentForTesting(
+            service.get(), segment.segment_id, kAllocationSize);
+    });
+    producer.join();
+    ASSERT_NE(allocated, nullptr);
+    const auto full_usage =
+        MasterServiceTestPeer::SegmentManager(*service).GetMemoryUsage();
+    EXPECT_EQ(full_usage.used_bytes, kAllocationSize);
+    EXPECT_EQ(full_usage.capacity_bytes, kSegmentSize);
+
+    // Use the real admission path without recording retry candidates, so no
+    // background retry can consume the recovered capacity or alter counters.
+    const auto admit = [&](const std::string& key) {
+        std::shared_lock lock(
+            MasterServiceTestPeer::MasterStateMutex(*service));
+        return MasterServiceTestPeer(*service).TryPushPromotionQueue(
+            {TenantId::Default(), key}, /*record_candidate=*/false);
+    };
+    auto& metrics = MasterMetricManager::instance();
+    const auto rejected_before = metrics.get_promotion_rejected_watermark();
+    EXPECT_EQ(admit(blocked_key),
+              MasterServiceTestPeer::PromotionQueueResult::kWatermarkRejected);
+    EXPECT_EQ(metrics.get_promotion_rejected_watermark() - rejected_before, 1);
+    EXPECT_FALSE(HasPromotionTaskForTesting(service.get(), TenantId::Default(),
+                                            blocked_key));
+    EXPECT_EQ(
+        CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
+        0u);
+
+    // A different thread releases the bytes; add/remove need not share a
+    // tracker stripe for the joined total to recover.
+    std::thread consumer([&] { allocated.reset(); });
+    consumer.join();
+    const auto empty_usage =
+        MasterServiceTestPeer::SegmentManager(*service).GetMemoryUsage();
+    EXPECT_EQ(empty_usage.used_bytes, 0u);
+    EXPECT_EQ(empty_usage.capacity_bytes, kSegmentSize);
+
+    const auto admitted_before = metrics.get_promotion_admitted();
+    EXPECT_EQ(admit(admitted_key),
+              MasterServiceTestPeer::PromotionQueueResult::kQueued);
+    EXPECT_EQ(metrics.get_promotion_admitted() - admitted_before, 1);
+    EXPECT_EQ(metrics.get_promotion_rejected_watermark() - rejected_before, 1);
+    auto tasks = service->PromotionObjectHeartbeat(segment.client_id);
+    ASSERT_TRUE(tasks.has_value());
+    ASSERT_EQ(tasks->size(), 1u);
+    EXPECT_EQ(CountPromotionTask(*tasks, admitted_key), 1u);
+    EXPECT_EQ(CountPromotionTask(*tasks, blocked_key), 0u);
     service->RemoveAll();
 }
 
