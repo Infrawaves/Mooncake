@@ -31,6 +31,16 @@ endif()
 
 option(ENABLE_ASAN "enable address sanitizer" OFF)
 
+# Environment-variable fault-injection points used by out-of-tree fault
+# audits (MC_SSD_BACKUP_TEST_FAILPOINT, MC_TEST_PARTIAL_SUBMIT_EVERY). Off by
+# default so production binaries cannot be paused or made to fail by an
+# environment variable.
+option(MOONCAKE_TEST_FAILPOINTS "Enable env-driven test fault-injection points"
+       OFF)
+if(MOONCAKE_TEST_FAILPOINTS)
+  add_compile_definitions(MOONCAKE_TEST_FAILPOINTS)
+endif()
+
 if(ENABLE_ASAN)
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=leak")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=leak")
@@ -72,6 +82,12 @@ add_compile_options(-fno-tree-slp-vectorize)
 option(BUILD_EXAMPLES "Build examples" ON)
 
 option(BUILD_UNIT_TESTS "Build unit tests" ON)
+# In-process transfer fault hooks (TransferFaultsForTest) used by unit tests
+# and fault audits. Compiled out of production builds (BUILD_UNIT_TESTS=OFF,
+# MOONCAKE_TEST_FAILPOINTS=OFF).
+if(MOONCAKE_TEST_FAILPOINTS OR BUILD_UNIT_TESTS)
+  add_compile_definitions(MOONCAKE_ENABLE_TRANSFER_FAULTS)
+endif()
 if(BUILD_UNIT_TESTS)
   include(${CMAKE_CURRENT_LIST_DIR}/FindGTest.cmake)
 endif()
