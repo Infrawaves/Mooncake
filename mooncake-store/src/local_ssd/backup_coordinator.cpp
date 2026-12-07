@@ -110,6 +110,166 @@ SsdBackupCoordinator::SsdBackupCoordinator(Config config)
     }
 }
 
+bool SsdBackupCoordinator::RemoveTaskFromWaitingSourceLocked(
+    const std::string& sk, int64_t version, const UUID& source,
+    std::optional<UUID> also_avoid, uint64_t group_id, WaitingTaskMeta* meta) {
+    auto sit = sources_.find({source, also_avoid.value_or(UUID{})});
+    if (sit == sources_.end()) return false;
+    PendingSource& pending = sit->second;
+    // Check forming batch first.
+    if (pending.group_id == group_id) {
+        auto idx_it = pending.index.find(sk);
+        if (idx_it != pending.index.end()) {
+            const size_t pos = idx_it->second;
+            const auto& old = pending.items[pos];
+            if (old.version == version) {
+                if (meta != nullptr) {
+                    meta->since = pending.migrated_since;
+                    meta->oldest_put = pending.first_item_time;
+                }
+                pending.bytes -= static_cast<uint64_t>(old.size);
+                const size_t last = pending.items.size() - 1;
+                if (pos != last) {
+                    pending.items[pos] = std::move(pending.items[last]);
+                    const std::string moved_sk = ScopedKey(
+                        pending.items[pos].tenant_id, pending.items[pos].key);
+                    pending.index[moved_sk] = pos;
+                }
+                pending.items.pop_back();
+                pending.index.erase(idx_it);
+                return true;
+            }
+        }
+    }
+    // Check deferred batches of that source.
+    for (auto dit = pending.deferred.begin(); dit != pending.deferred.end();
+         ++dit) {
+        if (dit->group_id != group_id) continue;
+        for (size_t i = 0; i < dit->items.size(); ++i) {
+            if (ScopedKey(dit->items[i].tenant_id, dit->items[i].key) == sk &&
+                dit->items[i].version == version) {
+                if (meta != nullptr) {
+                    meta->since = dit->since;
+                    meta->oldest_put = dit->oldest_put;
+                }
+                const uint64_t item_bytes =
+                    static_cast<uint64_t>(dit->items[i].size);
+                AccountDeferred(pending.source, item_bytes, 1, /*add=*/false);
+                dit->bytes -= std::min(dit->bytes, item_bytes);
+                dit->items.erase(dit->items.begin() +
+                                 static_cast<ptrdiff_t>(i));
+                if (dit->items.empty()) {
+                    pending.deferred.erase(dit);
+                } else {
+                    ++deferred_batches_;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool SsdBackupCoordinator::RemoveTaskFromQueuedBatchLocked(
+    const std::string& sk, int64_t version, const UUID& holder,
+    uint64_t batch_id, WaitingTaskMeta* meta) {
+    auto cit = clients_.find(holder);
+    if (cit == clients_.end()) return false;
+    auto& c = cit->second;
+    for (auto qit = c.queued.begin(); qit != c.queued.end(); ++qit) {
+        if (qit->batch_id != batch_id) continue;
+        for (size_t i = 0; i < qit->tasks.size(); ++i) {
+            if (ScopedKey(qit->tasks[i].tenant_id, qit->tasks[i].key) == sk &&
+                qit->tasks[i].version == version) {
+                const uint64_t item_bytes =
+                    static_cast<uint64_t>(qit->tasks[i].size);
+                auto iit = c.inflight.find(batch_id);
+                if (iit != c.inflight.end()) {
+                    if (meta != nullptr) {
+                        meta->since = iit->second.since;
+                        meta->oldest_put = iit->second.oldest_put;
+                    }
+                    c.inflight_bytes -= std::min(c.inflight_bytes, item_bytes);
+                    iit->second.bytes -=
+                        std::min(iit->second.bytes, item_bytes);
+                    if (iit->second.tasks > 0) --iit->second.tasks;
+                }
+                qit->tasks.erase(qit->tasks.begin() +
+                                 static_cast<ptrdiff_t>(i));
+                if (auto dmit = dispatched_members_.find(batch_id);
+                    dmit != dispatched_members_.end()) {
+                    auto& mems = dmit->second.members;
+                    mems.erase(std::remove_if(mems.begin(), mems.end(),
+                                              [&](const auto& m) {
+                                                  return m.first == sk &&
+                                                         m.second == version;
+                                              }),
+                               mems.end());
+                    if (mems.empty()) {
+                        dispatched_members_.erase(dmit);
+                    }
+                }
+                if (qit->tasks.empty()) {
+                    if (iit != c.inflight.end()) c.inflight.erase(iit);
+                    batch_timing_.erase(batch_id);
+                    c.queued.erase(qit);
+                }
+                deferred_room_changed_ = true;
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+void SsdBackupCoordinator::ReleaseActiveItemsLocked(
+    const std::vector<BackupTaskItem>& items, uint64_t group_id,
+    uint64_t batch_id) {
+    for (const auto& item : items) {
+        const std::string sk = ScopedKey(item.tenant_id, item.key);
+        auto it = active_tasks_.find(sk);
+        if (it == active_tasks_.end()) continue;
+        if (it->second.version != item.version) continue;
+        if (batch_id != 0 && it->second.batch_id != batch_id) continue;
+        if (group_id != 0 && it->second.group_id != group_id) continue;
+        active_tasks_.erase(it);
+    }
+}
+
+void SsdBackupCoordinator::TrackDispatchedMembersLocked(
+    uint64_t batch_id, const UUID& holder,
+    const std::vector<BackupTaskItem>& items) {
+    DispatchedMembers dm;
+    dm.holder = holder;
+    dm.members.reserve(items.size());
+    for (const auto& item : items) {
+        const std::string sk = ScopedKey(item.tenant_id, item.key);
+        dm.members.emplace_back(sk, item.version);
+        auto it = active_tasks_.find(sk);
+        if (it != active_tasks_.end() && it->second.version == item.version) {
+            it->second.batch_id = batch_id;
+            it->second.group_id = 0;
+            it->second.holder = holder;
+            it->second.delivered = false;
+        }
+    }
+    dispatched_members_[batch_id] = std::move(dm);
+}
+
+void SsdBackupCoordinator::ReleaseDispatchedMembersLocked(uint64_t batch_id) {
+    auto dmit = dispatched_members_.find(batch_id);
+    if (dmit == dispatched_members_.end()) return;
+    for (const auto& [sk, ver] : dmit->second.members) {
+        auto ait = active_tasks_.find(sk);
+        if (ait != active_tasks_.end() && ait->second.batch_id == batch_id &&
+            ait->second.version == ver) {
+            active_tasks_.erase(ait);
+        }
+    }
+    dispatched_members_.erase(dmit);
+}
+
 void SsdBackupCoordinator::OnPut(const UUID& source,
                                  const std::string& source_host,
                                  BackupTaskItem item, Clock::time_point now,
@@ -117,18 +277,104 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
     if (!config_.enabled || item.size <= 0) return;
     if (also_avoid && *also_avoid == source) also_avoid.reset();
     MutexLocker lock(&mutex_);
+    const std::string sk = ScopedKey(item.tenant_id, item.key);
     auto& pending = sources_[{source, also_avoid.value_or(UUID{})}];
+    if (pending.group_id == 0) {
+        pending.group_id = next_group_id_++;
+    }
+    const uint64_t forming_group_id = pending.group_id;
+
+    std::optional<WaitingTaskMeta> migrated_meta;
+    if (auto ait = active_tasks_.find(sk); ait != active_tasks_.end()) {
+        const auto& prev = ait->second;
+        if (prev.version == item.version) {
+            const bool same_source = (prev.source == source);
+            const bool same_avoid = (prev.also_avoid == also_avoid);
+            if (same_source && same_avoid) {
+                ++stats_.dedup_skipped;
+                return;
+            }
+            if (prev.group_id != 0 && prev.batch_id == 0) {
+                // Waiting/forming task whose source or placement constraint
+                // changed: migrate it to the new source while preserving its
+                // original age/oldest_put.
+                WaitingTaskMeta meta;
+                if (RemoveTaskFromWaitingSourceLocked(
+                        sk, prev.version, prev.source, prev.also_avoid,
+                        prev.group_id, &meta)) {
+                    migrated_meta = meta;
+                }
+            } else if (prev.batch_id != 0 && !prev.delivered) {
+                // Queued on a holder but not yet handed out in heartbeat:
+                // pull it back and migrate to the new source/constraints while
+                // preserving its original age/oldest_put.
+                WaitingTaskMeta meta;
+                if (RemoveTaskFromQueuedBatchLocked(
+                        sk, prev.version, prev.holder, prev.batch_id, &meta)) {
+                    migrated_meta = meta;
+                }
+            } else {
+                // Already delivered to a holder: keep deduplicating unless the
+                // old source is gone or the chosen holder violates also_avoid.
+                const bool prev_source_alive =
+                    hosts_.find(prev.source) != hosts_.end() ||
+                    clients_.find(prev.source) != clients_.end();
+                bool holder_violates_avoid = false;
+                if (also_avoid) {
+                    if (prev.holder == *also_avoid) {
+                        holder_violates_avoid = true;
+                    } else if (auto hcit = clients_.find(prev.holder);
+                               hcit != clients_.end()) {
+                        auto ahit = hosts_.find(*also_avoid);
+                        if (ahit != hosts_.end() && !ahit->second.empty() &&
+                            hcit->second.host == ahit->second) {
+                            holder_violates_avoid = true;
+                        }
+                    }
+                }
+                if (prev_source_alive && !holder_violates_avoid) {
+                    ++stats_.dedup_skipped;
+                    return;
+                }
+            }
+        }
+        // Newer version of the same key, or migrated/invalidated same-version
+        // task: do not block the new enqueue.
+    }
+    active_tasks_[sk] = ActiveTask{
+        .version = item.version,
+        .source = source,
+        .also_avoid = also_avoid,
+        .batch_id = 0,
+        .group_id = forming_group_id,
+        .holder = UUID{},
+        .delivered = false,
+    };
+
     pending.source = source;
     pending.also_avoid = also_avoid;
-    if (pending.items.empty()) pending.first_item_time = now;
+    if (pending.items.empty()) {
+        pending.first_item_time =
+            migrated_meta ? migrated_meta->oldest_put : now;
+        pending.migrated_since =
+            migrated_meta ? migrated_meta->since : Clock::time_point{};
+    } else if (migrated_meta) {
+        pending.first_item_time =
+            std::min(pending.first_item_time, migrated_meta->oldest_put);
+        if (migrated_meta->since != Clock::time_point{}) {
+            pending.migrated_since =
+                pending.migrated_since != Clock::time_point{}
+                    ? std::min(pending.migrated_since, migrated_meta->since)
+                    : migrated_meta->since;
+        }
+    }
     if (!source_host.empty()) pending.host = source_host;
     // A later put of a key still pending here (Remove + Put within the batch
     // window) replaces the older task: puts of one key reach OnPut in order,
     // so the last one is the version the source holds now. Two tasks of one
     // key in a batch would have the holder read the new bytes once and ACK
     // them under one of the two versions.
-    auto [slot, fresh] = pending.index.try_emplace(
-        ScopedKey(item.tenant_id, item.key), pending.items.size());
+    auto [slot, fresh] = pending.index.try_emplace(sk, pending.items.size());
     if (!fresh) {
         auto& old = pending.items[slot->second];
         pending.bytes -= static_cast<uint64_t>(old.size);
@@ -150,6 +396,10 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
     const UUID& source = pending.source;
     const uint64_t bytes = pending.bytes;
     const Clock::time_point oldest_put = pending.first_item_time;
+    const Clock::time_point since =
+        pending.migrated_since != Clock::time_point{} ? pending.migrated_since
+                                                      : now;
+    pending.migrated_since = Clock::time_point{};
     // The source's host comes from its own backup heartbeat when the caller
     // did not know it (PutEnd runs under a key lock and does not look it up).
     if (pending.host.empty()) {
@@ -164,9 +414,12 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
     items.swap(pending.items);
     pending.index.clear();
     pending.bytes = 0;
+    const uint64_t group_id = pending.group_id;
+    pending.group_id = next_group_id_++;
     if (pending.host.empty()) {
         // Fail closed: without the source's host we cannot keep the backup
         // off the source's machine.
+        ReleaseActiveItemsLocked(items, group_id, 0);
         ++stats_.batches_unknown_host;
         stats_.objects_unplaced += items.size();
         LOG_EVERY_N(WARNING, 100)
@@ -184,6 +437,7 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
     }
     if (pending.also_avoid && pending.avoid_host.empty()) {
         // Same fail-closed rule as for the source host.
+        ReleaseActiveItemsLocked(items, group_id, 0);
         ++stats_.batches_unknown_host;
         stats_.objects_unplaced += items.size();
         return;
@@ -192,6 +446,7 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
     // holder: drop it before checking waiting queues so it never clogs
     // deferred capacity ahead of valid batches.
     if (bytes > config_.max_inflight_bytes_per_client) {
+        ReleaseActiveItemsLocked(items, group_id, 0);
         ++stats_.batches_unplaced;
         stats_.objects_unplaced += items.size();
         return;
@@ -208,22 +463,37 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
     // Later batches wait behind earlier waiting ones (dispatch in put order).
     PlaceResult placed =
         pending.deferred.empty()
-            ? PlaceBatch(pending, items, bytes, now, oldest_put, now)
+            ? PlaceBatch(pending, items, bytes, now, oldest_put, since)
             : PlaceResult::kBusy;
     if (placed == PlaceResult::kPlaced) return;
     if (placed == PlaceResult::kBusy && config_.defer_max_age.count() > 0) {
+        if (now - since >= config_.defer_max_age) {
+            ReleaseActiveItemsLocked(items, group_id, 0);
+            ++stats_.batches_unplaced;
+            ++stats_.deferred_expired;
+            stats_.objects_unplaced += items.size();
+            return;
+        }
         if (DeferFits(source, bytes, items.size())) {
             AccountDeferred(source, bytes, items.size(), /*add=*/true);
-            pending.deferred.push_back(
-                {std::move(items), bytes, now, oldest_put});
+            auto& deferred = pending.deferred;
+            const auto pos = std::upper_bound(
+                deferred.begin(), deferred.end(), since,
+                [](Clock::time_point t, const PendingSource::Deferred& d) {
+                    return t < d.since;
+                });
+            deferred.insert(
+                pos, PendingSource::Deferred{group_id, std::move(items), bytes,
+                                             since, oldest_put});
             next_deferred_expiry_ =
-                std::min(next_deferred_expiry_, now + config_.defer_max_age);
+                std::min(next_deferred_expiry_, since + config_.defer_max_age);
             ++stats_.batches_deferred;
             return;
         }
         ++stats_.deferred_overflow;  // busy, and no room left to wait
     }
     // Best effort: no eligible backup client right now (or no room to wait).
+    ReleaseActiveItemsLocked(items, group_id, 0);
     ++stats_.batches_unplaced;
     stats_.objects_unplaced += items.size();
 }
@@ -264,6 +534,7 @@ void SsdBackupCoordinator::AccountDeferred(const UUID& source, uint64_t bytes,
 void SsdBackupCoordinator::DropDeferredFront(PendingSource& pending,
                                              uint64_t* cause) {
     auto& d = pending.deferred.front();
+    ReleaseActiveItemsLocked(d.items, d.group_id, 0);
     AccountDeferred(pending.source, d.bytes, d.items.size(), /*add=*/false);
     ++stats_.batches_unplaced;
     ++*cause;
@@ -286,6 +557,7 @@ SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
     batch.batch_id = next_batch_id_++;
     batch.source_client_id = source;
     batch.tasks = std::move(items);
+    TrackDispatchedMembersLocked(batch.batch_id, *target, batch.tasks);
     // Reserve the bytes now so concurrent selections see this load before
     // the client's next heartbeat reports it.
     c.inflight_bytes += bytes;
@@ -480,6 +752,7 @@ void SsdBackupCoordinator::ExpireInflight(const UUID& id, Candidate& c,
                     std::min(c.inflight_bytes, it->second.bytes);
                 c.inflight.erase(it);
                 batch_timing_.erase(batch.batch_id);
+                ReleaseDispatchedMembersLocked(batch.batch_id);
                 ++stats_.batches_unplaced;
                 ++stats_.deferred_expired;
                 stats_.objects_unplaced += batch.tasks.size();
@@ -505,6 +778,7 @@ void SsdBackupCoordinator::ExpireInflight(const UUID& id, Candidate& c,
             tit != batch_timing_.end()) {
             tit->second.timed_out = true;
         }
+        ReleaseDispatchedMembersLocked(it->first);
         if (++c.consecutive_timeouts >= config_.max_consecutive_timeouts) {
             c.cooldown_until = now + config_.failure_cooldown;
             c.consecutive_timeouts = 0;
@@ -529,12 +803,14 @@ void SsdBackupCoordinator::RequeueUndelivered(Candidate& c,
         c.inflight.erase(it);
         // Re-created with the same oldest put when the batch is placed again.
         batch_timing_.erase(batch.batch_id);
-        RequeueBatch(std::move(batch.tasks), info, now);
+        dispatched_members_.erase(batch.batch_id);
+        RequeueBatch(batch.batch_id, std::move(batch.tasks), info, now);
     }
     deferred_room_changed_ = true;
 }
 
-void SsdBackupCoordinator::RequeueBatch(std::vector<BackupTaskItem> items,
+void SsdBackupCoordinator::RequeueBatch(uint64_t old_batch_id,
+                                        std::vector<BackupTaskItem> items,
                                         const Inflight& info,
                                         Clock::time_point now) {
     const uint64_t tasks = items.size();
@@ -546,32 +822,72 @@ void SsdBackupCoordinator::RequeueBatch(std::vector<BackupTaskItem> items,
     auto sit = sources_.find(info.source_key);
     if (sit == sources_.end()) {
         // Source removed: its DRAM copies are gone, nothing left to read.
+        ReleaseActiveItemsLocked(items, 0, old_batch_id);
         drop(&stats_.deferred_removed);
         return;
     }
     PendingSource& pending = sit->second;
+    const uint64_t group_id = next_group_id_++;
+    std::vector<BackupTaskItem> still_owned;
+    still_owned.reserve(items.size());
+    for (auto& item : items) {
+        const std::string sk = ScopedKey(item.tenant_id, item.key);
+        auto ait = active_tasks_.find(sk);
+        if (ait != active_tasks_.end() &&
+            ait->second.batch_id == old_batch_id &&
+            ait->second.version == item.version) {
+            ait->second.source = pending.source;
+            ait->second.also_avoid = pending.also_avoid;
+            ait->second.batch_id = 0;
+            ait->second.group_id = group_id;
+            ait->second.holder = UUID{};
+            ait->second.delivered = false;
+            still_owned.push_back(std::move(item));
+        }
+    }
+    if (still_owned.empty()) {
+        // All items were superseded by newer versions or migrated elsewhere.
+        return;
+    }
+    items = std::move(still_owned);
+    const uint64_t owned_tasks = items.size();
+    uint64_t owned_bytes = 0;
+    for (const auto& item : items) {
+        owned_bytes += static_cast<uint64_t>(item.size);
+    }
     ++stats_.batches_requeued;
-    stats_.objects_requeued += tasks;
+    stats_.objects_requeued += owned_tasks;
     if (config_.defer_max_age.count() == 0) {
         // No waiting: one placement attempt now, as for a new batch.
-        const auto r = PlaceBatch(pending, items, info.bytes, now,
+        const auto r = PlaceBatch(pending, items, owned_bytes, now,
                                   info.oldest_put, info.since);
         if (r == PlaceResult::kNoCandidate) {
-            drop(&stats_.deferred_no_candidate);
+            ReleaseActiveItemsLocked(items, group_id, 0);
+            ++stats_.batches_unplaced;
+            ++stats_.deferred_no_candidate;
+            stats_.objects_unplaced += owned_tasks;
         } else if (r == PlaceResult::kBusy) {
-            drop(nullptr);
+            ReleaseActiveItemsLocked(items, group_id, 0);
+            ++stats_.batches_unplaced;
+            stats_.objects_unplaced += owned_tasks;
         }
         return;
     }
     if (now - info.since >= config_.defer_max_age) {
-        drop(&stats_.deferred_expired);
+        ReleaseActiveItemsLocked(items, group_id, 0);
+        ++stats_.batches_unplaced;
+        ++stats_.deferred_expired;
+        stats_.objects_unplaced += owned_tasks;
         return;
     }
-    if (!DeferFits(pending.source, info.bytes, tasks)) {
-        drop(&stats_.deferred_overflow);
+    if (!DeferFits(pending.source, owned_bytes, owned_tasks)) {
+        ReleaseActiveItemsLocked(items, group_id, 0);
+        ++stats_.batches_unplaced;
+        ++stats_.deferred_overflow;
+        stats_.objects_unplaced += owned_tasks;
         return;
     }
-    AccountDeferred(pending.source, info.bytes, tasks, /*add=*/true);
+    AccountDeferred(pending.source, owned_bytes, owned_tasks, /*add=*/true);
     // Keep the source's waiting batches in order of age: an older batch
     // taken back goes before younger ones that waited meanwhile.
     auto& deferred = pending.deferred;
@@ -580,8 +896,9 @@ void SsdBackupCoordinator::RequeueBatch(std::vector<BackupTaskItem> items,
         [](Clock::time_point t, const PendingSource::Deferred& d) {
             return t < d.since;
         });
-    deferred.insert(pos, PendingSource::Deferred{std::move(items), info.bytes,
-                                                 info.since, info.oldest_put});
+    deferred.insert(
+        pos, PendingSource::Deferred{group_id, std::move(items), owned_bytes,
+                                     info.since, info.oldest_put});
     next_deferred_expiry_ =
         std::min(next_deferred_expiry_, info.since + config_.defer_max_age);
     deferred_room_changed_ = true;
@@ -648,6 +965,17 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
         if (it != c.inflight.end()) {
             it->second.dispatched_at = now;
             it->second.delivered = true;
+            if (auto dmit = dispatched_members_.find(it->first);
+                dmit != dispatched_members_.end()) {
+                for (const auto& [sk, ver] : dmit->second.members) {
+                    auto ait = active_tasks_.find(sk);
+                    if (ait != active_tasks_.end() &&
+                        ait->second.batch_id == it->first &&
+                        ait->second.version == ver) {
+                        ait->second.delivered = true;
+                    }
+                }
+            }
         }
         response.batches.push_back(std::move(c.queued.front()));
         c.queued.pop_front();
@@ -685,6 +1013,41 @@ bool SsdBackupCoordinator::OnBatchDone(const UUID& client, uint64_t batch_id) {
     deferred_room_changed_ = true;
     ++stats_.batches_completed;
     return true;
+}
+
+void SsdBackupCoordinator::CompleteActiveTask(const std::string& tenant_id,
+                                              const std::string& key,
+                                              int64_t version,
+                                              uint64_t batch_id,
+                                              std::optional<UUID> holder) {
+    if (!config_.enabled) return;
+    MutexLocker lock(&mutex_);
+    const std::string sk = ScopedKey(tenant_id, key);
+    auto ait = active_tasks_.find(sk);
+    if (ait == active_tasks_.end()) return;
+    if (ait->second.version != version || ait->second.batch_id != batch_id) {
+        return;
+    }
+    if (holder && ait->second.holder != *holder) return;
+    active_tasks_.erase(ait);
+}
+
+void SsdBackupCoordinator::ReleaseBatchActiveTasks(const UUID& holder,
+                                                   uint64_t batch_id) {
+    if (!config_.enabled) return;
+    MutexLocker lock(&mutex_);
+    auto dmit = dispatched_members_.find(batch_id);
+    if (dmit == dispatched_members_.end() || dmit->second.holder != holder) {
+        return;
+    }
+    for (const auto& [sk, ver] : dmit->second.members) {
+        auto ait = active_tasks_.find(sk);
+        if (ait != active_tasks_.end() && ait->second.batch_id == batch_id &&
+            ait->second.holder == holder && ait->second.version == ver) {
+            active_tasks_.erase(ait);
+        }
+    }
+    dispatched_members_.erase(dmit);
 }
 
 std::optional<double> SsdBackupCoordinator::RecordBackedUp(
@@ -839,14 +1202,17 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
     // As a holder: batches it received can no longer register (its
     // acknowledgement is refused), so their objects are lost; the ones it
     // never received go to another client once it is gone.
-    std::vector<std::pair<std::vector<BackupTaskItem>, Inflight>> undelivered;
+    std::vector<std::tuple<uint64_t, std::vector<BackupTaskItem>, Inflight>>
+        undelivered;
     if (auto cit = clients_.find(client); cit != clients_.end()) {
         auto& c = cit->second;
         for (auto& batch : c.queued) {
             auto it = c.inflight.find(batch.batch_id);
             if (it == c.inflight.end()) continue;
-            undelivered.emplace_back(std::move(batch.tasks), it->second);
+            undelivered.emplace_back(batch.batch_id, std::move(batch.tasks),
+                                     it->second);
             batch_timing_.erase(batch.batch_id);
+            dispatched_members_.erase(batch.batch_id);
             c.inflight.erase(it);
         }
         for (const auto& [batch_id, info] : c.inflight) {
@@ -854,6 +1220,7 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
             ++stats_.batches_unplaced;
             stats_.objects_unplaced += info.tasks;
             batch_timing_.erase(batch_id);
+            ReleaseDispatchedMembersLocked(batch_id);
         }
         clients_.erase(cit);
     }
@@ -866,6 +1233,8 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
                 DropDeferredFront(it->second, &stats_.deferred_removed);
             }
             if (!it->second.items.empty()) {
+                ReleaseActiveItemsLocked(it->second.items, it->second.group_id,
+                                         0);
                 ++stats_.batches_unplaced;
                 ++stats_.deferred_removed;
                 stats_.objects_unplaced += it->second.items.size();
@@ -882,8 +1251,8 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
     ExpireAllLocked(now);
     // After both: a batch whose source was this client too is dropped, and
     // the client cannot be picked again.
-    for (auto& [items, info] : undelivered) {
-        RequeueBatch(std::move(items), info, now);
+    for (auto& [old_batch_id, items, info] : undelivered) {
+        RequeueBatch(old_batch_id, std::move(items), info, now);
     }
     // A waiting batch may have been held back by this client's busy queue
     // or now have no candidate left: let the next heartbeat look again.

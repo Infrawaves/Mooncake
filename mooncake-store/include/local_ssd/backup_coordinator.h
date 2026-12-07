@@ -133,6 +133,9 @@ class SsdBackupCoordinator {
         // register anything, so their objects are counted in
         // objects_unplaced.
         uint64_t inflight_removed = 0;
+        // Objects skipped by OnPut because the same (tenant, key, version)
+        // already has an active queued/waiting/dispatched backup task.
+        uint64_t dedup_skipped = 0;
         // Now (not counters): batches, bytes and tasks waiting, and the age
         // of the oldest waiting batch (0 when none).
         uint64_t waiting_batches = 0;
@@ -191,6 +194,16 @@ class SsdBackupCoordinator {
     // (client, batch_id), giving the caller ownership of batch-level fallback
     // cleanup on early return.
     bool OnBatchDone(const UUID& client, uint64_t batch_id);
+    // Release active-task index entries for one object version if they still
+    // belong to `batch_id` (and `holder` when known). Call under the object
+    // lock right after registering the backup replica.
+    void CompleteActiveTask(const std::string& tenant_id,
+                            const std::string& key, int64_t version,
+                            uint64_t batch_id,
+                            std::optional<UUID> holder = std::nullopt);
+    // Fallback cleanup when the winning NotifyBackupDone call returns early or
+    // skips tasks: releases active entries still owned by `(holder, batch_id)`.
+    void ReleaseBatchActiveTasks(const UUID& holder, uint64_t batch_id);
     // Batch `batch_id` registered backups now (for `client`, if known). The
     // first call for a batch claims its timing (kept from dispatch on, apart
     // from the inflight reservation, so a late ACK after a timeout or the
@@ -238,6 +251,7 @@ class SsdBackupCoordinator {
 
    private:
     struct PendingSource {
+        uint64_t group_id = 0;
         UUID source{};
         std::optional<UUID> also_avoid;
         std::string host;
@@ -248,9 +262,11 @@ class SsdBackupCoordinator {
         std::unordered_map<std::string, size_t> index;
         uint64_t bytes = 0;
         Clock::time_point first_item_time{};
+        Clock::time_point migrated_since{};
         // Formed batches waiting for a client that is not busy, oldest
         // first (see Config::defer_max_age).
         struct Deferred {
+            uint64_t group_id = 0;
             std::vector<BackupTaskItem> items;
             uint64_t bytes = 0;
             Clock::time_point since{};
@@ -258,6 +274,50 @@ class SsdBackupCoordinator {
         };
         std::deque<Deferred> deferred;
     };
+
+    struct ActiveTask {
+        int64_t version = 0;
+        UUID source{};
+        std::optional<UUID> also_avoid;
+        uint64_t batch_id = 0;   // > 0 when placed/dispatched, else 0
+        uint64_t group_id = 0;   // > 0 while forming or deferred, else 0
+        UUID holder{};           // set once placed on a candidate
+        bool delivered = false;  // true once handed out in heartbeat
+    };
+    // Active tasks keyed by ScopedKey(tenant_id, key), tracking tasks from
+    // OnPut through batching, deferred waiting, candidate queue, inflight, and
+    // NotifyBackupDone registration/cleanup.
+    std::unordered_map<std::string, ActiveTask> active_tasks_
+        GUARDED_BY(mutex_);
+    // Authoritative member list of dispatched batches (by batch_id) so
+    // ReleaseBatchActiveTasks does not trust client-supplied tasks and
+    // cleans up only entries still owned by (holder, batch_id).
+    struct DispatchedMembers {
+        UUID holder{};
+        std::vector<std::pair<std::string, int64_t>>
+            members;  // scoped_key, ver
+    };
+    std::unordered_map<uint64_t, DispatchedMembers> dispatched_members_
+        GUARDED_BY(mutex_);
+    uint64_t next_group_id_ GUARDED_BY(mutex_) = 1;
+
+    void ReleaseActiveItemsLocked(const std::vector<BackupTaskItem>& items,
+                                  uint64_t group_id, uint64_t batch_id);
+    struct WaitingTaskMeta {
+        Clock::time_point since{};
+        Clock::time_point oldest_put{};
+    };
+    bool RemoveTaskFromWaitingSourceLocked(const std::string& sk,
+                                           int64_t version, const UUID& source,
+                                           std::optional<UUID> also_avoid,
+                                           uint64_t group_id,
+                                           WaitingTaskMeta* meta = nullptr);
+    bool RemoveTaskFromQueuedBatchLocked(const std::string& sk, int64_t version,
+                                         const UUID& holder, uint64_t batch_id,
+                                         WaitingTaskMeta* meta = nullptr);
+    void ReleaseDispatchedMembersLocked(uint64_t batch_id);
+    void TrackDispatchedMembersLocked(uint64_t batch_id, const UUID& holder,
+                                      const std::vector<BackupTaskItem>& items);
 
     struct Inflight {
         uint64_t bytes = 0;
@@ -275,6 +335,8 @@ class SsdBackupCoordinator {
         Clock::time_point since{};
         Clock::time_point oldest_put{};
     };
+    void RequeueBatch(uint64_t old_batch_id, std::vector<BackupTaskItem> items,
+                      const Inflight& info, Clock::time_point now);
 
     struct Candidate {
         std::string host;
@@ -315,12 +377,6 @@ class SsdBackupCoordinator {
     // releasing its reservation and timing, and places it again
     // (RequeueBatch).
     void RequeueUndelivered(Candidate& c, Clock::time_point now);
-    // Puts a batch taken back from a client into its source's waiting queue,
-    // in order of `info.since`, or drops it (counted) when its source is
-    // gone, it is past defer_max_age, or the waiting limits are full. With
-    // defer_max_age 0 it is placed at once or dropped.
-    void RequeueBatch(std::vector<BackupTaskItem> items, const Inflight& info,
-                      Clock::time_point now);
     // Whether a batch of `bytes` / `tasks` from `source` fits the waiting
     // limits, and the accounting of a batch entering or leaving the wait.
     bool DeferFits(const UUID& source, uint64_t bytes, uint64_t tasks) const;

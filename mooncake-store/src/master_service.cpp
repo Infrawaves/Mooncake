@@ -8961,29 +8961,38 @@ auto MasterService::NotifyBackupDone(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     // Release the reserved bytes first: whatever happens below, the batch is
-    // no longer in flight.
-    ssd_backup_.OnBatchDone(client_id, batch_id);
+    // no longer in flight. Only the call that claims the inflight entry owns
+    // batch-level fallback cleanup of active tasks on exit/early return.
+    const bool owns_batch_cleanup =
+        ssd_backup_.OnBatchDone(client_id, batch_id);
 
     const auto record = FindClientRecord(client_id);
     auto retaining_guard =
         record ? record->TryAcquireRetainingGuard() : std::nullopt;
     if (!retaining_guard) {
+        if (owns_batch_cleanup) {
+            ssd_backup_.ReleaseBatchActiveTasks(client_id, batch_id);
+        }
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
     uint64_t added = 0;
     uint64_t skipped = 0;
     uint64_t stale_count = 0;
-    // Record backup registration stats even if the loop returns early after
-    // registering at least one object.
+    // Record backup registration stats and clean up any remaining active-task
+    // ownership for this batch even if the loop returns early.
     struct DoneSummaryGuard {
         SsdBackupCoordinator& coord;
         const UUID& client_id;
         uint64_t batch_id;
+        bool owns_batch_cleanup;
         uint64_t& added;
         uint64_t& skipped;
         uint64_t& stale_count;
         ~DoneSummaryGuard() {
+            if (owns_batch_cleanup) {
+                coord.ReleaseBatchActiveTasks(client_id, batch_id);
+            }
             VLOG(1) << "ssd_backup_done client=" << client_id
                     << " batch=" << batch_id << " added=" << added
                     << " skipped=" << skipped << " stale=" << stale_count;
@@ -8997,7 +9006,8 @@ auto MasterService::NotifyBackupDone(
                 }
             }
         }
-    } done_guard{ssd_backup_, client_id, batch_id, added, skipped, stale_count};
+    } done_guard{ssd_backup_, client_id, batch_id,   owns_batch_cleanup,
+                 added,       skipped,   stale_count};
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
         const auto& meta = metadatas[i];
@@ -9059,6 +9069,8 @@ auto MasterService::NotifyBackupDone(
         // backup itself across ~1e8 objects.
         obj_metadata.ReserveExtraReplicas(1);
         obj_metadata.AddReplicas(std::move(replicas));
+        ssd_backup_.CompleteActiveTask(task.tenant_id, task.key, task.version,
+                                       batch_id, client_id);
         ++added;
     }
     return stale;

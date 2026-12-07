@@ -3196,6 +3196,289 @@ TEST_F(SsdBackupMasterTest, RealTimedOutBatchLateAckRegistersAndCountsOnce) {
     unsetenv("MC_SSD_BACKUP_TASK_TIMEOUT_MS");
 }
 
+TEST(SsdBackupCoordinatorTest, ActiveTaskDedupAndLifecycleCleanup) {
+    using Clock = SsdBackupCoordinator::Clock;
+    using std::chrono::milliseconds;
+    auto cfg = TestConfig();
+    cfg.batch_keys = 1;
+    cfg.max_inflight_bytes_per_client = 100;
+    cfg.defer_max_age = milliseconds(200);
+    cfg.task_timeout = milliseconds(50);
+    cfg.candidate_stale_after = std::chrono::hours(1);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, holder{2, 2};
+    const auto t0 = Clock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0);
+
+    auto item_v1 = Item("kdup", 100);
+    item_v1.version = 1;
+    coord.OnPut(src, "", item_v1, t0);
+    EXPECT_EQ(coord.GetStats().batches_dispatched, 1u);
+    coord.OnPut(src, "", item_v1, t0 + milliseconds(5));
+    EXPECT_EQ(coord.GetStats().dedup_skipped, 1u);
+    EXPECT_EQ(coord.GetStats().batches_dispatched, 1u);
+
+    auto b1 = coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0).batches;
+    ASSERT_EQ(b1.size(), 1u);
+    coord.OnPut(src, "", item_v1, t0 + milliseconds(10));
+    EXPECT_EQ(coord.GetStats().dedup_skipped, 2u);
+
+    coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0 + milliseconds(100));
+    EXPECT_EQ(coord.GetStats().batches_timed_out, 1u);
+    coord.OnPut(src, "", item_v1, t0 + milliseconds(100));
+    EXPECT_EQ(coord.GetStats().batches_dispatched, 2u);
+
+    auto b2 = coord
+                  .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                               t0 + milliseconds(100))
+                  .batches;
+    ASSERT_EQ(b2.size(), 1u);
+    coord.ReleaseBatchActiveTasks(holder, b1[0].batch_id);
+    coord.OnPut(src, "", item_v1, t0 + milliseconds(105));
+    EXPECT_EQ(coord.GetStats().dedup_skipped, 3u);
+
+    EXPECT_TRUE(coord.OnBatchDone(holder, b2[0].batch_id));
+    EXPECT_FALSE(coord.OnBatchDone(holder, b2[0].batch_id));
+    coord.CompleteActiveTask("", "kdup", 1, b2[0].batch_id, holder);
+    coord.ReleaseBatchActiveTasks(holder, b2[0].batch_id);
+
+    coord.OnPut(src, "", item_v1, t0 + milliseconds(110));
+    EXPECT_EQ(coord.GetStats().batches_dispatched, 3u);
+
+    auto item_v2 = Item("kdup", 100);
+    item_v2.version = 2;
+    coord.OnPut(src, "", item_v2, t0 + milliseconds(115));
+    EXPECT_EQ(coord.GetStats().dedup_skipped, 3u);
+
+    auto item_exp = Item("kexp", 100);
+    item_exp.version = 9;
+    coord.OnPut(src, "", item_exp, t0 + milliseconds(120));
+    coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0 + milliseconds(400));
+    coord.OnPut(src, "", item_exp, t0 + milliseconds(400));
+    EXPECT_EQ(coord.GetStats().dedup_skipped, 3u);
+}
+
+TEST(SsdBackupCoordinatorTest,
+     MigratedWaitingAndQueuedTasksPreserveAgeAndOrder) {
+    using Clock = SsdBackupCoordinator::Clock;
+    using std::chrono::milliseconds;
+    auto cfg = TestConfig();
+    cfg.batch_keys = 1;
+    cfg.max_inflight_bytes_per_client = 100;
+    cfg.defer_max_age = milliseconds(200);
+    cfg.task_timeout = milliseconds(50);
+    cfg.candidate_stale_after = std::chrono::hours(1);
+    const UUID src_a{10, 10}, src_b{11, 11}, holder{2, 2};
+    const auto t0 = Clock::now();
+
+    // Deferred task on A migrated to B preserves oldest_put across A removal.
+    {
+        SsdBackupCoordinator coord(cfg);
+        coord.SetClientHost(src_a, "ha");
+        coord.SetClientHost(src_b, "hb");
+        coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0);
+        coord.OnPut(src_a, "ha", Item("filler", 100), t0);
+        auto bf =
+            coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0).batches;
+        ASSERT_EQ(bf.size(), 1u);
+
+        auto item = Item("kmig", 100);
+        item.version = 77;
+        coord.OnPut(src_a, "ha", item, t0 + milliseconds(5));
+        coord.OnPut(src_b, "hb", item, t0 + milliseconds(10), src_a);
+        coord.RemoveClient(src_a, t0 + milliseconds(15));
+        EXPECT_TRUE(coord.OnBatchDone(holder, bf[0].batch_id));
+        auto bm = coord
+                      .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                                   t0 + milliseconds(20))
+                      .batches;
+        ASSERT_EQ(bm.size(), 1u);
+        EXPECT_EQ(bm[0].source_client_id, src_b);
+        EXPECT_EQ(bm[0].tasks[0].key, "kmig");
+        EXPECT_TRUE(coord.OnBatchDone(holder, bm[0].batch_id));
+        coord.CompleteActiveTask("", "kmig", 77, bm[0].batch_id, holder);
+        coord.ReleaseBatchActiveTasks(holder, bm[0].batch_id);
+        auto lat = coord.RecordBackedUp(bm[0].batch_id, t0 + milliseconds(104),
+                                        holder);
+        ASSERT_TRUE(lat.has_value());
+        EXPECT_NEAR(*lat, 0.099, 1e-6);
+    }
+
+    // Queued (undelivered) task on holder migrates to B before A goes away.
+    {
+        SsdBackupCoordinator coord(cfg);
+        coord.SetClientHost(src_a, "ha");
+        coord.SetClientHost(src_b, "hb");
+        coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0);
+        auto item = Item("kqueued", 100);
+        item.version = 88;
+        coord.OnPut(src_a, "ha", item, t0);
+        coord.OnPut(src_b, "hb", item, t0 + milliseconds(5), src_a);
+        coord.RemoveClient(src_a, t0 + milliseconds(10));
+        auto bq = coord
+                      .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                                   t0 + milliseconds(15))
+                      .batches;
+        ASSERT_EQ(bq.size(), 1u);
+        EXPECT_EQ(bq[0].source_client_id, src_b);
+        EXPECT_EQ(bq[0].tasks[0].key, "kqueued");
+    }
+
+    // Migrated waiting task keeps original `since` and orders ahead of newer
+    // deferred tasks on the destination source (within the same deferred
+    // queue).
+    {
+        SsdBackupCoordinator coord(cfg);
+        coord.SetClientHost(src_a, "ha");
+        coord.SetClientHost(src_b, "hb");
+        coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0);
+        coord.OnPut(src_b, "hb", Item("fill", 100), t0);
+        auto bfill =
+            coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0).batches;
+        ASSERT_EQ(bfill.size(), 1u);
+
+        auto item_old = Item("kold", 100);
+        item_old.version = 55;
+        coord.OnPut(src_a, "ha", item_old, t0);  // since = t0
+        auto item_new = Item("knew", 100);
+        item_new.version = 56;
+        // Same (src_b, also_avoid=src_a) queue as migrated kold.
+        coord.OnPut(src_b, "hb", item_new, t0 + milliseconds(20),
+                    src_a);  // since = +20
+        // Migrate kold onto (src_b, also_avoid=src_a) at +40ms; must sort ahead
+        // of knew inside pending.deferred.
+        coord.OnPut(src_b, "hb", item_old, t0 + milliseconds(40), src_a);
+        EXPECT_TRUE(coord.OnBatchDone(holder, bfill[0].batch_id));
+        auto b1 = coord
+                      .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                                   t0 + milliseconds(45))
+                      .batches;
+        ASSERT_EQ(b1.size(), 1u);
+        EXPECT_EQ(b1[0].tasks[0].key, "kold");
+        EXPECT_TRUE(coord.OnBatchDone(holder, b1[0].batch_id));
+        auto b2 = coord
+                      .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                                   t0 + milliseconds(45))
+                      .batches;
+        ASSERT_EQ(b2.size(), 1u);
+        EXPECT_EQ(b2[0].tasks[0].key, "knew");
+    }
+
+    // Migrated waiting task expires on original `since`, while normal forming
+    // batch keeps defer_max_age measured from FlushSource (`now`).
+    {
+        auto cfg_form = cfg;
+        cfg_form.batch_keys = 2;
+        cfg_form.batch_max_age = milliseconds(150);
+        cfg_form.task_timeout = std::chrono::hours(1);
+        SsdBackupCoordinator coord(cfg_form);
+        coord.SetClientHost(src_a, "ha");
+        coord.SetClientHost(src_b, "hb");
+        coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0);
+        coord.OnPut(src_b, "hb", Item("fill", 50), t0);
+        coord.OnPut(src_b, "hb", Item("fill2", 50), t0);
+        auto bf =
+            coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0).batches;
+        ASSERT_EQ(bf.size(), 1u);
+
+        // First item at t0, flushed at +150ms (while fill is still inflight) ->
+        // deferred at +150ms with since=+150ms, not t0.
+        // At +210ms (60ms after flush < 200ms), norm1+norm2 must NOT expire.
+        coord.OnPut(src_b, "hb", Item("norm1", 50), t0);
+        coord.OnPut(src_b, "hb", Item("norm2", 50), t0 + milliseconds(150));
+        EXPECT_EQ(coord.GetStats().batches_deferred, 1u);
+        coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                          t0 + milliseconds(210));
+        EXPECT_EQ(coord.GetStats().deferred_expired, 0u);
+    }
+}
+
+TEST(SsdBackupCoordinatorTest,
+     OldBatchRequeueDoesNotClobberSameVersionMigration) {
+    using Clock = SsdBackupCoordinator::Clock;
+    using std::chrono::milliseconds;
+    auto cfg = TestConfig();
+    cfg.batch_keys = 1;
+    cfg.max_inflight_bytes_per_client = 100;
+    cfg.defer_max_age = std::chrono::hours(1);
+    cfg.candidate_stale_after = std::chrono::hours(1);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src_a{10, 10}, src_b{11, 11}, holder1{2, 2}, holder2{3, 3};
+    const auto t0 = Clock::now();
+    coord.SetClientHost(src_a, "ha");
+    coord.SetClientHost(src_b, "hb");
+    coord.OnHeartbeat(holder1, "h2", "ep2", 0, 1 << 30, t0);
+
+    // Same-version replacement from src_b after v1 was already queued on
+    // holder1: removing holder1 must requeue nothing stale and must not clobber
+    // src_b's active task on holder2.
+    auto item = Item("ksame", 100);
+    item.version = 42;
+    coord.OnPut(src_a, "ha", item, t0);
+    coord.OnHeartbeat(holder2, "h3", "ep3", 0, 1 << 30, t0 + milliseconds(5));
+    coord.OnPut(src_b, "hb", item, t0 + milliseconds(5), src_a);
+    // Remove holder1 (old holder if any remained) and check holder2/dedup.
+    coord.RemoveClient(holder1, t0 + milliseconds(10));
+    coord.OnPut(src_b, "hb", item, t0 + milliseconds(15), src_a);
+    EXPECT_EQ(coord.GetStats().dedup_skipped, 1u);
+}
+
+TEST_F(SsdBackupMasterTest, PromotionAfterPutDoesNotDuplicateActiveTask) {
+    // Enable promotion on hit on a fresh 3-client master so PromoteFromPrimary
+    // really runs RearmBackupAfterPrimaryPromotion while initial backup batch
+    // is still in flight.
+    service_.reset();
+    promotion_on_hit_ = true;
+    SsdBackupMasterTest::SetUp();
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(c_);
+
+    const UUID src = Put("kprom");
+    PrimaryOffload(src, "kprom");
+    // Drain put-time backup batch onto holder (delivered, not yet ACKed).
+    UUID holder{};
+    BackupBatch inflight_batch;
+    for (const UUID& cand : {a_, b_, c_}) {
+        if (cand == src) continue;
+        auto r = Heartbeat(cand);
+        if (!r.batches.empty()) {
+            holder = cand;
+            inflight_batch = r.batches[0];
+            break;
+        }
+    }
+    ASSERT_NE(holder, UUID{});
+    const auto before = service_->GetSsdBackupStatsForTest();
+
+    // Unmount src's DRAM and promote from src's primary SSD to another host.
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
+    ASSERT_TRUE(
+        service_->GetReplicaList("kprom", TenantId::Default()).has_value());
+    auto ptasks = service_->PromotionObjectHeartbeat(src);
+    ASSERT_TRUE(ptasks.has_value() && ptasks->size() == 1);
+    ASSERT_TRUE(service_
+                    ->PromotionAllocStart(src, "kprom", TenantId::Default(),
+                                          ptasks->at(0).size, {})
+                    .has_value());
+    ASSERT_TRUE(
+        service_->NotifyPromotionSuccess(src, "kprom", TenantId::Default())
+            .has_value());
+
+    // While inflight_batch is active on holder, Rearm must not enqueue a
+    // second batch (or if migrated, must not duplicate).
+    size_t extra_batches = 0;
+    for (const UUID& cand : {a_, b_, c_}) {
+        auto r = Heartbeat(cand);
+        extra_batches += r.batches.size();
+    }
+    // Note: if holder != new DRAM owner, inflight_batch is still valid and
+    // Rearm deduplicates it -> 0 extra batches!
+    EXPECT_EQ(extra_batches, 0u);
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_dispatched,
+              before.batches_dispatched);
+}
+
 // MST-09: ACKs arriving out of order across generations. v2's backup is
 // registered first; the late ACK of v1's batch is refused as stale and does
 // not replace or remove v2's backup.
