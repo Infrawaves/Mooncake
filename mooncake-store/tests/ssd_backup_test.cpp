@@ -2502,6 +2502,69 @@ TEST(SsdBackupCoordinatorTest, CooldownLateAckAndReset) {
     EXPECT_EQ(hb(after + milliseconds(200)).size(), 1u);
 }
 
+TEST(SsdBackupCoordinatorTest,
+     LateConfirmedBatchesCountedOncePerTimedOutBatch) {
+    using Clock = SsdBackupCoordinator::Clock;
+    using std::chrono::milliseconds;
+    auto cfg = TestConfig();
+    cfg.batch_keys = 1;
+    cfg.task_timeout = milliseconds(50);
+    cfg.candidate_stale_after = std::chrono::hours(1);
+    cfg.max_consecutive_timeouts = 2;
+    cfg.failure_cooldown = milliseconds(500);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, holder{2, 2}, other{3, 3};
+    const auto t0 = Clock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0);
+
+    // On-time batch does not increment late_confirmed_batches.
+    coord.OnPut(src, "", Item("ontime"), t0);
+    auto b0 = coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0).batches;
+    ASSERT_EQ(b0.size(), 1u);
+    EXPECT_TRUE(coord.OnBatchDone(holder, b0[0].batch_id));
+    EXPECT_TRUE(
+        coord.RecordBackedUp(b0[0].batch_id, t0 + milliseconds(10), holder)
+            .has_value());
+    EXPECT_EQ(coord.GetStats().late_confirmed_batches, 0u);
+
+    // Timed-out batch: wrong holder, duplicate OnBatchDone, and repeated
+    // RecordBackedUp must not misattribute or double-count.
+    coord.OnPut(src, "", Item("late"), t0 + milliseconds(10));
+    auto b1 =
+        coord
+            .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0 + milliseconds(10))
+            .batches;
+    ASSERT_EQ(b1.size(), 1u);
+    coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0 + milliseconds(100));
+    EXPECT_EQ(coord.GetStats().batches_timed_out, 1u);
+    EXPECT_FALSE(coord.OnBatchDone(holder, b1[0].batch_id));
+    // Wrong holder cannot claim the timing or late confirmation.
+    EXPECT_FALSE(
+        coord.RecordBackedUp(b1[0].batch_id, t0 + milliseconds(110), other)
+            .has_value());
+    EXPECT_EQ(coord.GetStats().late_confirmed_batches, 0u);
+    // Real holder confirms late -> counted once, and does not reset
+    // consecutive_timeouts (next timeout still triggers cooldown).
+    EXPECT_TRUE(
+        coord.RecordBackedUp(b1[0].batch_id, t0 + milliseconds(120), holder)
+            .has_value());
+    EXPECT_FALSE(
+        coord.RecordBackedUp(b1[0].batch_id, t0 + milliseconds(130), holder)
+            .has_value());
+    EXPECT_EQ(coord.GetStats().late_confirmed_batches, 1u);
+
+    // Verify consecutive_timeouts was not reset by late confirmation.
+    coord.OnPut(src, "", Item("second_to"), t0 + milliseconds(130));
+    auto b2 = coord
+                  .OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30,
+                               t0 + milliseconds(130))
+                  .batches;
+    ASSERT_EQ(b2.size(), 1u);
+    coord.OnHeartbeat(holder, "h2", "ep2", 0, 1 << 30, t0 + milliseconds(200));
+    EXPECT_EQ(coord.GetStats().candidates_cooling_down, 1u);
+}
+
 // R1-F08: master and worker parse MC_SSD_BACKUP_ENABLE the same way.
 TEST(SsdBackupConfigTest, EnableParsedLikeWorker) {
     for (const char* v : {"1", "true", "TRUE", "True", "on", "ON", "yes"}) {
@@ -3055,6 +3118,82 @@ TEST_F(SsdBackupMasterTest, EmptyAckIsNotProtection) {
     ASSERT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
     EXPECT_FALSE(
         service_->GetReplicaList("ke", TenantId::Default()).has_value());
+}
+
+TEST_F(SsdBackupMasterTest, LateAckAfterTimeoutRegistersAndCountsOnce) {
+    const UUID src = Put("klate");
+    const UUID dst = src == a_ ? b_ : a_;
+    auto resp = Heartbeat(dst);
+    ASSERT_EQ(resp.batches.size(), 1u);
+    const auto batch_id = resp.batches[0].batch_id;
+    const auto tasks = resp.batches[0].tasks;
+
+    const auto before = service_->GetSsdBackupStatsForTest();
+    auto empty_ack = service_->NotifyBackupDone(dst, batch_id, {}, {});
+    ASSERT_TRUE(empty_ack.has_value());
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().late_confirmed_batches,
+              before.late_confirmed_batches);
+
+    // A stale-version ACK on a fresh batch also does not count, and returns
+    // stale index 0.
+    const UUID src2 = Put("klate2");
+    const UUID dst2 = src2 == a_ ? b_ : a_;
+    auto resp2 = Heartbeat(dst2);
+    ASSERT_EQ(resp2.batches.size(), 1u);
+    auto stale_tasks = resp2.batches[0].tasks;
+    stale_tasks[0].version += 1;
+    StorageObjectMetadata meta;
+    meta.data_size = 1024;
+    meta.transport_endpoint = "x";
+    auto stale_ack = service_->NotifyBackupDone(dst2, resp2.batches[0].batch_id,
+                                                stale_tasks, {meta});
+    ASSERT_TRUE(stale_ack.has_value());
+    EXPECT_EQ(*stale_ack, std::vector<uint32_t>{0});
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().late_confirmed_batches,
+              before.late_confirmed_batches);
+}
+
+TEST_F(SsdBackupMasterTest, RealTimedOutBatchLateAckRegistersAndCountsOnce) {
+    // Reconfigure with a short task timeout (30 ms) so MasterService hits a
+    // real coordinator timeout on BackupObjectHeartbeat, then accepts the late
+    // NotifyBackupDone and increments late_confirmed_batches once.
+    service_.reset();
+    setenv("MC_SSD_BACKUP_TASK_TIMEOUT_MS", "30", 1);
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.default_kv_lease_ttl = lease_ttl_ms_;
+    service_ = std::make_unique<MasterService>(config);
+    Mount(a_, "seg_a", 0x100000000);
+    Mount(b_, "seg_b", 0x200000000);
+    Heartbeat(a_);
+    Heartbeat(b_);
+
+    const UUID src = Put("klate_real");
+    const UUID dst = src == a_ ? b_ : a_;
+    auto resp = Heartbeat(dst);
+    ASSERT_EQ(resp.batches.size(), 1u);
+    const auto batch_id = resp.batches[0].batch_id;
+    const auto tasks = resp.batches[0].tasks;
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Heartbeat(dst);  // triggers ExpireInflight on master
+    const auto after_to = service_->GetSsdBackupStatsForTest();
+    ASSERT_EQ(after_to.batches_timed_out, 1u);
+    EXPECT_EQ(after_to.late_confirmed_batches, 0u);
+
+    StorageObjectMetadata meta;
+    meta.data_size = 1024;
+    meta.transport_endpoint = dst == a_ ? "seg_a" : "seg_b";
+    auto done = service_->NotifyBackupDone(dst, batch_id, tasks, {meta});
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->empty());
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().late_confirmed_batches, 1u);
+
+    // Duplicate late ACK does not double-count.
+    auto dup = service_->NotifyBackupDone(dst, batch_id, tasks, {meta});
+    ASSERT_TRUE(dup.has_value());
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().late_confirmed_batches, 1u);
+    unsetenv("MC_SSD_BACKUP_TASK_TIMEOUT_MS");
 }
 
 // MST-09: ACKs arriving out of order across generations. v2's backup is

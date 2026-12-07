@@ -8942,6 +8942,8 @@ void MasterService::PublishSsdBackupMetrics() {
         w.backed_up = static_cast<int64_t>(st.backed_up_batches);
         w.backed_up_untimed = static_cast<int64_t>(st.backed_up_untimed);
         w.batch_timing_dropped = static_cast<int64_t>(st.batch_timing_dropped);
+        w.late_confirmed_batches =
+            static_cast<int64_t>(st.late_confirmed_batches);
         metrics.set_ssd_backup_wait(w);
     }
 }
@@ -8971,6 +8973,31 @@ auto MasterService::NotifyBackupDone(
 
     uint64_t added = 0;
     uint64_t skipped = 0;
+    uint64_t stale_count = 0;
+    // Record backup registration stats even if the loop returns early after
+    // registering at least one object.
+    struct DoneSummaryGuard {
+        SsdBackupCoordinator& coord;
+        const UUID& client_id;
+        uint64_t batch_id;
+        uint64_t& added;
+        uint64_t& skipped;
+        uint64_t& stale_count;
+        ~DoneSummaryGuard() {
+            VLOG(1) << "ssd_backup_done client=" << client_id
+                    << " batch=" << batch_id << " added=" << added
+                    << " skipped=" << skipped << " stale=" << stale_count;
+            if (added > 0) {
+                if (const auto secs = coord.RecordBackedUp(
+                        batch_id, SsdBackupCoordinator::Clock::now(),
+                        client_id)) {
+                    MasterMetricManager::instance()
+                        .observe_ssd_backup_put_to_backup_ms(
+                            static_cast<int64_t>(*secs * 1000.0));
+                }
+            }
+        }
+    } done_guard{ssd_backup_, client_id, batch_id, added, skipped, stale_count};
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
         const auto& meta = metadatas[i];
@@ -8996,12 +9023,14 @@ auto MasterService::NotifyBackupDone(
         if (!accessor.Exists()) {
             ++skipped;
             stale.push_back(static_cast<uint32_t>(i));
+            ++stale_count;
             continue;
         }
         auto& obj_metadata = accessor.Get();
         if (BackupVersionOf(obj_metadata) != task.version) {
             ++skipped;  // re-put since the batch was formed
             stale.push_back(static_cast<uint32_t>(i));
+            ++stale_count;
             continue;
         }
         const bool conflict =
@@ -9031,17 +9060,6 @@ auto MasterService::NotifyBackupDone(
         obj_metadata.ReserveExtraReplicas(1);
         obj_metadata.AddReplicas(std::move(replicas));
         ++added;
-    }
-    VLOG(1) << "ssd_backup_done client=" << client_id << " batch=" << batch_id
-            << " added=" << added << " skipped=" << skipped
-            << " stale=" << stale.size();
-    if (added > 0) {
-        // Only a batch that registered backups counts as backed up; the
-        // first such registration of a batch takes its latency sample.
-        if (const auto secs = ssd_backup_.RecordBackedUp(batch_id)) {
-            MasterMetricManager::instance().observe_ssd_backup_put_to_backup_ms(
-                static_cast<int64_t>(*secs * 1000.0));
-        }
     }
     return stale;
 }

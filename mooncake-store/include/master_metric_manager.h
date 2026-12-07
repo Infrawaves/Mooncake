@@ -373,6 +373,7 @@ class MasterMetricManager {
         int64_t backed_up = 0;
         int64_t backed_up_untimed = 0;
         int64_t batch_timing_dropped = 0;
+        int64_t late_confirmed_batches = 0;
     };
     void set_ssd_backup_wait(const SsdBackupWaitMetrics& m);
     // One SSD backup batch registered: time from its first put to the
@@ -817,6 +818,7 @@ class MasterMetricManager {
     ylt::metric::gauge_t ssd_backup_backed_up_;
     ylt::metric::gauge_t ssd_backup_backed_up_untimed_;
     ylt::metric::gauge_t ssd_backup_batch_timing_dropped_;
+    ylt::metric::gauge_t ssd_backup_late_confirmed_batches_;
     ylt::metric::counter_t promotion_completed_bytes_;
     ylt::metric::counter_t promotion_expired_;
     ylt::metric::counter_t promotion_failed_;

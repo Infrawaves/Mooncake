@@ -297,9 +297,9 @@ SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
     info.since = since;
     info.oldest_put = oldest_put;
     c.inflight[batch.batch_id] = info;
-    if (oldest_put != Clock::time_point{}) {
-        batch_timing_[batch.batch_id] = BatchTiming{oldest_put, now};
-    }
+    batch_timing_[batch.batch_id] =
+        BatchTiming{oldest_put, now, *target, false};
+    PruneBatchTimingLocked(now);
     c.queued.push_back(std::move(batch));
     ++stats_.batches_dispatched;
     VLOG(1) << "ssd_backup_dispatch batch=" << c.queued.back().batch_id
@@ -501,6 +501,10 @@ void SsdBackupCoordinator::ExpireInflight(const UUID& id, Candidate& c,
         c.inflight_bytes -= std::min(c.inflight_bytes, it->second.bytes);
         ++stats_.batches_timed_out;
         stats_.objects_unconfirmed += it->second.tasks;
+        if (auto tit = batch_timing_.find(it->first);
+            tit != batch_timing_.end()) {
+            tit->second.timed_out = true;
+        }
         if (++c.consecutive_timeouts >= config_.max_consecutive_timeouts) {
             c.cooldown_until = now + config_.failure_cooldown;
             c.consecutive_timeouts = 0;
@@ -667,41 +671,56 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     return response;
 }
 
-void SsdBackupCoordinator::OnBatchDone(const UUID& client, uint64_t batch_id) {
-    if (!config_.enabled) return;
+bool SsdBackupCoordinator::OnBatchDone(const UUID& client, uint64_t batch_id) {
+    if (!config_.enabled) return false;
     MutexLocker lock(&mutex_);
     auto cit = clients_.find(client);
-    if (cit == clients_.end()) return;
+    if (cit == clients_.end()) return false;
     auto& c = cit->second;
     auto it = c.inflight.find(batch_id);
-    if (it == c.inflight.end()) return;
+    if (it == c.inflight.end()) return false;
     c.inflight_bytes -= std::min(c.inflight_bytes, it->second.bytes);
     c.inflight.erase(it);
     c.consecutive_timeouts = 0;
     deferred_room_changed_ = true;
     ++stats_.batches_completed;
+    return true;
 }
 
 std::optional<double> SsdBackupCoordinator::RecordBackedUp(
-    uint64_t batch_id, Clock::time_point now) {
+    uint64_t batch_id, Clock::time_point now, std::optional<UUID> client) {
     if (!config_.enabled) return std::nullopt;
     MutexLocker lock(&mutex_);
+    PruneBatchTimingLocked(now);
     ++stats_.backed_up_batches;
     auto it = batch_timing_.find(batch_id);
     if (it == batch_timing_.end()) {
         ++stats_.backed_up_untimed;
         return std::nullopt;
     }
-    const double s =
-        std::chrono::duration<double>(now - it->second.oldest_put).count();
+    if (client && it->second.holder != *client) {
+        ++stats_.backed_up_untimed;
+        return std::nullopt;
+    }
+    if (it->second.timed_out) {
+        ++stats_.late_confirmed_batches;
+    }
+    std::optional<double> sample;
+    if (it->second.oldest_put != Clock::time_point{}) {
+        const double s =
+            std::chrono::duration<double>(now - it->second.oldest_put).count();
+        ++stats_.put_to_backup_timed;
+        stats_.put_to_backup_seconds_sum += s;
+        stats_.put_to_backup_seconds_max =
+            std::max(stats_.put_to_backup_seconds_max, s);
+        stats_.put_to_backup_seconds_window_max =
+            std::max(stats_.put_to_backup_seconds_window_max, s);
+        sample = s;
+    } else {
+        ++stats_.backed_up_untimed;
+    }
     batch_timing_.erase(it);
-    ++stats_.put_to_backup_timed;
-    stats_.put_to_backup_seconds_sum += s;
-    stats_.put_to_backup_seconds_max =
-        std::max(stats_.put_to_backup_seconds_max, s);
-    stats_.put_to_backup_seconds_window_max =
-        std::max(stats_.put_to_backup_seconds_window_max, s);
-    return s;
+    return sample;
 }
 
 void SsdBackupCoordinator::PruneBatchTimingLocked(Clock::time_point now) {
@@ -752,6 +771,8 @@ void SsdBackupCoordinator::MaybeLogSummary(Clock::time_point now) {
         << " waiting_bytes=" << WaitingBytesLocked()
         << " backed_up=" << s.backed_up_batches - p.backed_up_batches
         << " backed_up_untimed=" << s.backed_up_untimed - p.backed_up_untimed
+        << " late_confirmed="
+        << s.late_confirmed_batches - p.late_confirmed_batches
         << " batch_timing_dropped="
         << s.batch_timing_dropped - p.batch_timing_dropped
         << " put_to_backup_avg_s="

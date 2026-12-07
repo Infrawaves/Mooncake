@@ -155,6 +155,9 @@ class SsdBackupCoordinator {
         uint64_t put_to_backup_timed = 0;
         uint64_t backed_up_untimed = 0;
         uint64_t batch_timing_dropped = 0;
+        // Delivered batches that timed out and later had a late ACK register
+        // at least one backup object (counted once per batch).
+        uint64_t late_confirmed_batches = 0;
         double put_to_backup_seconds_sum = 0;
         double put_to_backup_seconds_max = 0;
         double put_to_backup_seconds_window_max = 0;
@@ -184,15 +187,20 @@ class SsdBackupCoordinator {
                                         Clock::time_point now = Clock::now());
 
     // The backup client finished (successfully or not) a dispatched batch.
-    void OnBatchDone(const UUID& client, uint64_t batch_id);
-    // Batch `batch_id` registered backups now. The first call for a batch
-    // claims its timing (kept from dispatch on, apart from the inflight
-    // reservation, so a late ACK after a timeout or the winner of two
-    // concurrent ACKs still finds it) and returns the seconds since the
-    // batch's first put; later calls, or a batch whose timing is gone,
-    // return none (counted as untimed).
-    std::optional<double> RecordBackedUp(uint64_t batch_id,
-                                         Clock::time_point now = Clock::now());
+    // Returns true if this call claimed an active inflight entry for
+    // (client, batch_id), giving the caller ownership of batch-level fallback
+    // cleanup on early return.
+    bool OnBatchDone(const UUID& client, uint64_t batch_id);
+    // Batch `batch_id` registered backups now (for `client`, if known). The
+    // first call for a batch claims its timing (kept from dispatch on, apart
+    // from the inflight reservation, so a late ACK after a timeout or the
+    // winner of two concurrent ACKs still finds it) and returns the seconds
+    // since the batch's first put; later calls, or a batch whose timing is
+    // gone, return none (counted as untimed). If the batch previously timed
+    // out, its first confirmed registration increments late_confirmed_batches.
+    std::optional<double> RecordBackedUp(
+        uint64_t batch_id, Clock::time_point now = Clock::now(),
+        std::optional<UUID> client = std::nullopt);
 
     // Transport endpoint a reader uses to fetch `client`'s backups. Backup
     // replicas do not store it (saves ~32 B per backup on the master); it is
@@ -353,13 +361,15 @@ class SsdBackupCoordinator {
     };
     std::unordered_map<UUID, DeferredUsage, boost::hash<UUID>> deferred_usage_
         GUARDED_BY(mutex_);
-    // Timing of dispatched batches (first put, dispatch time) by batch id,
-    // until a registration claims it; ids grow with dispatch, so the oldest
-    // are dropped from the front after kBatchTimingHorizon (and beyond
-    // kMaxBatchTimings entries).
+    // Timing of dispatched batches (first put, dispatch time, holder, timeout
+    // marker) by batch id, until a registration claims it; ids grow with
+    // dispatch, so the oldest are dropped from the front after
+    // kBatchTimingHorizon (and beyond kMaxBatchTimings entries).
     struct BatchTiming {
         Clock::time_point oldest_put{};
         Clock::time_point dispatched_at{};
+        UUID holder{};
+        bool timed_out = false;
     };
     std::map<uint64_t, BatchTiming> batch_timing_ GUARDED_BY(mutex_);
     static constexpr std::chrono::minutes kBatchTimingHorizon{30};

@@ -482,6 +482,11 @@ MasterMetricManager::MasterMetricManager()
           "SSD backup batch timing records dropped unclaimed after 30 "
           "minutes (or beyond the record limit); monotonic since master "
           "start"),
+      ssd_backup_late_confirmed_batches_(
+          "master_ssd_backup_late_confirmed_batches_total",
+          "Delivered SSD backup batches that timed out and later had a late "
+          "ACK register at least one backup object; monotonic since master "
+          "start"),
       promotion_completed_bytes_(
           "master_promotion_completed_bytes_total",
           "Total bytes promoted from LOCAL_DISK to MEMORY"),
@@ -1499,6 +1504,7 @@ void MasterMetricManager::set_ssd_backup_wait(const SsdBackupWaitMetrics& m) {
     ssd_backup_backed_up_.update(m.backed_up);
     ssd_backup_backed_up_untimed_.update(m.backed_up_untimed);
     ssd_backup_batch_timing_dropped_.update(m.batch_timing_dropped);
+    ssd_backup_late_confirmed_batches_.update(m.late_confirmed_batches);
 }
 
 void MasterMetricManager::observe_ssd_backup_put_to_backup_ms(int64_t ms) {
@@ -2459,6 +2465,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(ssd_backup_backed_up_);
     serialize_metric(ssd_backup_backed_up_untimed_);
     serialize_metric(ssd_backup_batch_timing_dropped_);
+    serialize_metric(ssd_backup_late_confirmed_batches_);
     serialize_metric(promotion_completed_bytes_);
     serialize_metric(promotion_expired_);
     serialize_metric(promotion_failed_);
