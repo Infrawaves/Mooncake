@@ -22,11 +22,10 @@
 // - Without offload_missing, an object with no local-disk replica goes
 //   through the inner reclaimer as it is: only the PutEnd offload keeps it.
 // - With refresh_disk, an object whose completed local-disk replica it
-//   leaves alone, and that was read since its put, has that replica's owner
-//   asked to refresh its LRU time, so data still in use is not the first the
-//   disk evicts.
+//   leaves alone, and that a foreground read saw since its put, has that
+//   replica's owner asked to refresh its LRU time, so data still in use is
+//   not the first the disk evicts.
 
-#include <chrono>
 #include <string>
 #include <vector>
 
@@ -71,14 +70,9 @@ class OffloadingReclaimer final : public Reclaimer {
         bool force_evict = false;
         // Offload an object that has no local-disk replica.
         bool offload_missing = true;
-        // Refresh the local-disk replica of an object read since its put.
+        // Refresh the local-disk replica of an object a foreground read saw
+        // since its put (ObjectMetadata::WasUserReadSincePut).
         bool refresh_disk = false;
-        // An object counts as read since its put when its lease runs out
-        // later than this after the put started. PutEnd leaves the lease at
-        // the put's end; any read or existence check extends it by the
-        // lease TTL, and so do the queries of the primary offload and of the
-        // SSD backup shortly after the put, which this gap must outlast.
-        std::chrono::milliseconds read_gap{0};
     };
 
     // `inner` and `queue` outlive the reclaimer.
@@ -92,6 +86,12 @@ class OffloadingReclaimer final : public Reclaimer {
     void TearDown(metadata::Namespace& ns,
                   const route::WriteGuard& hold) override {
         inner_.TearDown(ns, hold);
+    }
+    // Offloading counts queued offloads against `cap` across the run, which
+    // range workers do not share, so only a refresh-only reclaimer runs in
+    // parallel. Refresh enqueues go through a locked mailbox.
+    bool SupportsParallel() const override {
+        return !options_.offload_missing && inner_.SupportsParallel();
     }
 
    private:

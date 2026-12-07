@@ -288,8 +288,8 @@ YLT_REFL(OffloadTaskItem, tenant_id, key, size);
 
 // An OffloadTaskItem with this size asks the LOCAL_DISK owner to refresh the
 // object's LRU time instead of writing it: the object already has a disk
-// replica and was read since its put. Sent only with refresh_disk_on_evict,
-// which needs clients that understand it.
+// replica. Sent at DRAM eviction with refresh_disk_on_evict, and on hits of a
+// RefreshDisk probe; both need SSD holders that understand it.
 inline constexpr int64_t kLocalDiskRefreshTaskSize = -1;
 
 struct PromotionTaskItem {

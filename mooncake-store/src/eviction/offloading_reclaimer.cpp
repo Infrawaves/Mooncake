@@ -17,9 +17,7 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         return replica.is_local_disk_replica() && replica.is_completed();
     });
     if (disk != nullptr) {
-        if (options_.refresh_disk &&
-            metadata.EvictionDeadline() >
-                metadata.put_start_time + options_.read_gap) {
+        if (options_.refresh_disk && metadata.WasUserReadSincePut()) {
             if (const auto owner = disk->get_local_disk_client_id()) {
                 queue_.Refresh(ns.id(), hold.key(), *owner);
             }

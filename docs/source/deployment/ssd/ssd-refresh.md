@@ -57,8 +57,24 @@ primary SSD copy when its DRAM copy is reclaimed after qualifying reuse.
 that point. Both flags default off and preserve eager put-time offload;
 they have no effect when HA OpLog selects the logged eviction path.
 
-The eviction reuse heuristic requires the recorded lease deadline to be later
-than the put start plus the read lease TTL and 11 minutes. This filters early
-background offload/backup reads; it is not an eleven-minute delay after
-reclamation. RefreshDisk is an explicit application hint and does not use
-that heuristic. It works independently of those two eviction flags.
+SSD holders from this version look up primary offload sources with the
+`BatchGetReplicaListForBackup` RPC so that the offload does not count as a
+foreground read. Upgrade the master before the holders; an older master
+without that RPC fails those lookups and the primary offloads with them.
+
+Qualifying reuse means a foreground access of the current version since it
+was written: a get or batch get, an existence check that grants a lease
+(including RefreshDisk), a put that finds the object already present, or an
+SSD backup read fallback. The source queries of the primary SSD offload and
+of SSD backups do not count. An in-place upsert of a new version clears the
+mark. The mark lives only in master memory; after a master restart, HA
+failover or snapshot/OpLog restore every object starts unmarked until its
+next foreground access.
+
+With `--eviction_worker_threads` above 1, `--refresh_disk_on_evict` alone
+keeps parallel eviction. `--offload_on_evict` or
+`--offload_on_evict_if_missing` makes eviction run on one thread, and the
+master logs a warning at startup.
+
+RefreshDisk is an explicit application hint and works independently of
+those two eviction flags.

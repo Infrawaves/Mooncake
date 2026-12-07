@@ -1633,7 +1633,9 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-    auto batched_query_results = client_->BatchQuery(keys, tenant_id);
+    // A leased source query that does not count as a user read, so the
+    // primary offload does not mark the object for refresh_disk_on_evict.
+    auto batched_query_results = client_->BatchQueryForBackup(keys, tenant_id);
     if (batched_query_results.empty()) {
         return {};
     }

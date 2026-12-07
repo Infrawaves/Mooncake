@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <utility>
 
 #include "master_service.h"
@@ -121,10 +122,9 @@ class MasterServiceTestPeer {
     void RunBatchEvictForTesting(double evict_ratio_target,
                                  double evict_ratio_lowerbound);
 
-    // Moves the put start of `key` (default tenant) `by` into the past, so a
-    // test can act as if that much time passed since the put.
-    bool BackdatePutStartForTesting(const std::string& key,
-                                    std::chrono::milliseconds by);
+    // Whether a foreground read saw `key` (default tenant) since its put;
+    // nullopt when the key does not exist.
+    std::optional<bool> UserReadSincePutForTesting(const std::string& key);
 
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);

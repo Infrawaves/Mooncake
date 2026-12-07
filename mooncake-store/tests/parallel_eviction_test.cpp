@@ -19,6 +19,7 @@
 
 #include "allocator.h"
 #include "eviction/evictor.h"
+#include "eviction/offloading_reclaimer.h"
 #include "eviction/range_executor.h"
 #include "metadata/lease_eviction_index.h"
 #include "metadata/namespace.h"
@@ -614,6 +615,61 @@ TEST_F(ParallelEvictorNativeTest, ConcurrentRoundHonorsGoalAndKeepsLiveLeases) {
     for (int i = 0; i < 1000; ++i) {
         EXPECT_TRUE(ns.objects.Read(std::to_string(i)));
     }
+}
+
+// refresh_disk_on_evict without offload_on_evict_if_missing: the offloading
+// reclaimer queues no offloads, so the round still fans out, and every object
+// a foreground read marked gets exactly one refresh.
+TEST_F(ParallelEvictorNativeTest,
+       RefreshOnlyOffloadingReclaimerRunsInParallel) {
+    class RecordingQueue final : public eviction::OffloadQueue {
+       public:
+        bool Push(const TenantId&, const std::string&, Replica&,
+                  std::vector<UUID>*) override {
+            pushes.fetch_add(1);
+            return false;
+        }
+        void Refresh(const TenantId&, const std::string& key,
+                     const UUID& disk_client) override {
+            std::lock_guard lock(mutex);
+            refreshed.push_back(key);
+            EXPECT_EQ(disk_client, (UUID{3, 4}));
+        }
+        std::atomic<int> pushes{0};
+        std::mutex mutex;
+        std::vector<std::string> refreshed;
+    };
+
+    constexpr int kKeys = 4000;
+    auto& ns = namespaces_.GetOrCreate(TenantId{});
+    std::multiset<std::string> expected;
+    for (int i = 0; i < kKeys; ++i) {
+        const std::string key = std::to_string(i);
+        Publish(key);
+        auto guard = ns.objects.WriteKey(key);
+        std::vector<Replica> disk;
+        disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE);
+        guard.metadata().AddReplicas(std::move(disk));
+        if (i % 2 == 0) {
+            guard.metadata().MarkUserReadSincePut();
+            expected.insert(key);
+        }
+    }
+
+    RecordingQueue queue;
+    eviction::OffloadingReclaimer reclaimer(
+        reclaimer_, queue, {.offload_missing = false, .refresh_disk = true});
+    eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, 4);
+    const auto report =
+        evictor.Run(eviction::Scope::All(), {.target_ratio = 1.0});
+
+    EXPECT_EQ(report.workers, 4u);
+    EXPECT_EQ(report.evicted_objects, static_cast<uint64_t>(kKeys));
+    EXPECT_EQ(queue.pushes.load(), 0);
+    std::lock_guard lock(queue.mutex);
+    EXPECT_EQ(std::multiset<std::string>(queue.refreshed.begin(),
+                                         queue.refreshed.end()),
+              expected);
 }
 
 TEST_F(ParallelEvictorNativeTest, GroupIsNotSplitByGoal) {

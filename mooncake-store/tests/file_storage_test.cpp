@@ -19,6 +19,7 @@
 #include "client_metric.h"
 #include "common/network.h"
 #include "file_storage.h"
+#include "master_service/master_service_test_peer.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
 #include "test_server_helpers.h"
@@ -410,6 +411,80 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(client->OffloadObjectHeartbeat(true, remaining));
         EXPECT_TRUE(remaining.empty());
         EXPECT_TRUE(client->Upsert("heartbeat-tail", slices, replicate));
+    }
+
+    // The primary SSD offload reads its source through FileStorage's own
+    // query, which must not count as a foreground read on the master
+    // (refresh_disk_on_evict); a later client query does.
+    void RunPrimaryOffloadLeavesUserReadUnmarkedScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        test::MasterServiceTestPeer peer(
+            master.service()->GetMasterServiceForTest());
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = created.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+        void* buffer = allocator.allocate(128);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'u', 128);
+        std::vector<Slice> slices{{buffer, 128}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        const std::string key = "offload-not-user-read";
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        ASSERT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(false));
+
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/offload_not_user_read";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 10;
+        bucket_config.flush_partial_buckets = false;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(storage.RegisterLocalMemory());
+        storage.enable_offloading_ = true;
+        // The first tick defers the lone key; the second writes it.
+        ASSERT_TRUE(storage.Heartbeat());
+        ASSERT_TRUE(storage.Heartbeat());
+        ASSERT_TRUE(storage.deferred_task_by_storage_key_.empty());
+
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(false))
+            << "the primary offload's source query counted as a user read";
+
+        // Control: a client read through the ordinary query marks it.
+        auto query = client->Query(key);
+        ASSERT_TRUE(query);
+        EXPECT_EQ(1u,
+                  std::count_if(query->replicas.begin(), query->replicas.end(),
+                                [](const auto& replica) {
+                                    return replica.is_local_disk_replica();
+                                }))
+            << "the offload did not land";
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(true));
     }
 
     void RunDeferredOffloadFailureScenario(bool capacity_limit) {
@@ -1842,6 +1917,10 @@ TEST_F(FileStorageTest, BusyPrimaryBudgetStartsWhenFoundBusy) {
 
 TEST_F(FileStorageTest, BusyPrimaryBudgetCheckedBeforeEachBucket) {
     RunBusyPrimaryScenario(BusyMode::kDeadlineWithinCall);
+}
+
+TEST_F(FileStorageTest, PrimaryOffloadLeavesUserReadUnmarked) {
+    RunPrimaryOffloadLeavesUserReadUnmarkedScenario();
 }
 
 TEST_F(FileStorageTest, OffloadObjects_capacity_limit_releases_deferred_tasks) {

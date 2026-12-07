@@ -4,8 +4,14 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -200,17 +206,6 @@ class EvictDiskFollowUpTest : public OffloadOnEvictTest {
         return service.GetReplicaList(key, TenantId::Default()).has_value();
     }
 
-    // Acts as if the eviction's read gap (lease TTL + 11 min) had passed
-    // since the puts of `keys`.
-    void AgePuts(MasterService& service, std::vector<std::string> keys) {
-        for (const auto& key : keys) {
-            ASSERT_TRUE(
-                MasterServiceTestPeer(service).BackdatePutStartForTesting(
-                    key, std::chrono::milliseconds(kLeaseTtlMs) +
-                             std::chrono::minutes(12)));
-        }
-    }
-
     MountedSegmentContext ctx_;
 };
 
@@ -253,9 +248,7 @@ TEST_F(EvictDiskFollowUpTest, RefreshQueuedOnlyForObjectsReadSincePut) {
         PutObject(*service, ctx_.client_id, "read", kObjectSize);
         PutObject(*service, ctx_.client_id, "cold", kObjectSize);
         FinishOffloads(*service, /*ack=*/true);
-        // Only "read" is read, as if past the gap; "cold" keeps the lease
-        // its put left (backdating it would make that lease look late too).
-        AgePuts(*service, {"read"});
+        // Only "read" is read; "cold" is only written and offloaded.
         ASSERT_TRUE(Readable(*service, "read"));
         EvictAll(*service);
 
@@ -274,17 +267,199 @@ TEST_F(EvictDiskFollowUpTest, RefreshQueuedOnlyForObjectsReadSincePut) {
     }
 }
 
-// A read soon after the put, as the primary offload's and the SSD backup's
-// source queries are, does not count as a read since the put.
-TEST_F(EvictDiskFollowUpTest, ReadWithinGapAfterPutQueuesNoRefresh) {
+// Every foreground read path marks the object right away: there is no blind
+// window after the put. The reads come before the offload lands, so a later
+// completion step does not clear what they marked.
+TEST_F(EvictDiskFollowUpTest, ForegroundReadsSoonAfterPutQueueRefresh) {
+    auto service = MakeService(/*if_missing=*/false, /*refresh=*/true);
+    const std::vector<std::string> keys = {"get",         "batch_get", "exist",
+                                           "batch_exist", "put_again", "cold"};
+    for (const auto& key : keys) {
+        PutObject(*service, ctx_.client_id, key, kObjectSize);
+    }
+    const TenantId& tenant = TenantId::Default();
+    ASSERT_TRUE(service->GetReplicaList("get", tenant).has_value());
+    auto batch = service->BatchGetReplicaList({"batch_get"}, tenant);
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_TRUE(batch[0].has_value());
+    auto exist = service->ExistKey("exist", tenant);
+    ASSERT_TRUE(exist.has_value() && *exist);
+    auto batch_exist = service->BatchExistKey({"batch_exist"}, tenant);
+    ASSERT_EQ(batch_exist.size(), 1u);
+    ASSERT_TRUE(batch_exist[0].has_value() && *batch_exist[0]);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto again = service->PutStart(ctx_.client_id, "put_again", tenant,
+                                   kObjectSize, config);
+    ASSERT_FALSE(again.has_value());
+    ASSERT_EQ(again.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    FinishOffloads(*service, /*ack=*/true);
+
+    EvictAll(*service);  // past every read lease
+
+    auto queued = DrainOffloadQueue(*service, ctx_.client_id);
+    for (const auto& key : keys) {
+        SCOPED_TRACE(key);
+        if (key == "cold") {
+            EXPECT_EQ(queued.count(key), 0u);
+        } else {
+            ASSERT_EQ(queued.count(key), 1u);
+            EXPECT_EQ(queued[key], kLocalDiskRefreshTaskSize);
+        }
+    }
+    service->RemoveAll();
+}
+
+// The leased source query that background copies use (the primary SSD
+// offload and the SSD backup) does not count as a foreground read.
+TEST_F(EvictDiskFollowUpTest, BackgroundSourceQueryQueuesNoRefresh) {
     auto service = MakeService(/*if_missing=*/false, /*refresh=*/true);
     PutObject(*service, ctx_.client_id, "k", kObjectSize);
+    auto source =
+        service->BatchGetReplicaListForBackup({"k"}, TenantId::Default());
+    ASSERT_EQ(source.size(), 1u);
+    ASSERT_TRUE(source[0].has_value());
     FinishOffloads(*service, /*ack=*/true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(kLeaseTtlMs));
-    ASSERT_TRUE(Readable(*service, "k"));  // leases it, within the gap
+    EXPECT_EQ(MasterServiceTestPeer(*service).UserReadSincePutForTesting("k"),
+              std::optional<bool>(false));
+
     EvictAll(*service);
+
     EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
-    EXPECT_TRUE(Readable(*service, "k")) << "still on disk";
+    service->RemoveAll();
+}
+
+// An in-place upsert writes a new version, so reads of the old one no longer
+// count.
+TEST_F(EvictDiskFollowUpTest, InPlaceUpsertClearsUserRead) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = kLeaseTtlMs;
+    auto service = std::make_unique<MasterService>(config);
+    auto ctx =
+        PrepareSegment(*service, "seg", kDefaultSegmentBase, 16 * kObjectSize);
+    MasterServiceTestPeer peer(*service);
+    PutObject(*service, ctx.client_id, "k", kObjectSize);
+    EXPECT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(false));
+    ASSERT_TRUE(Readable(*service, "k"));
+    EXPECT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(true));
+
+    // In place needs the read lease gone and the size unchanged.
+    std::this_thread::sleep_for(std::chrono::milliseconds(kLeaseTtlMs * 2));
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    ASSERT_TRUE(service
+                    ->UpsertStart(ctx.client_id, "k", TenantId::Default(),
+                                  kObjectSize, replicate)
+                    .has_value());
+    EXPECT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(false));
+    ASSERT_TRUE(service
+                    ->UpsertEnd(ctx.client_id, "k", TenantId::Default(),
+                                ReplicaType::MEMORY)
+                    .has_value());
+    EXPECT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(false))
+        << "the end of the write does not mark it either";
+    service->RemoveAll();
+}
+
+// A put can finish in stages: with root_fs_dir, MEMORY ends first and the
+// DISK replica later. A read between the two stays counted.
+TEST_F(EvictDiskFollowUpTest, StagedPutEndKeepsUserRead) {
+    MasterServiceConfig config;
+    config.root_fs_dir = "/mnt/ssd";
+    config.default_kv_lease_ttl = kLeaseTtlMs;
+    auto service = std::make_unique<MasterService>(config);
+    auto ctx =
+        PrepareSegment(*service, "seg", kDefaultSegmentBase, 16 * kObjectSize);
+    MasterServiceTestPeer peer(*service);
+    const TenantId& tenant = TenantId::Default();
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto start =
+        service->PutStart(ctx.client_id, "k", tenant, kObjectSize, replicate);
+    ASSERT_TRUE(start.has_value());
+    ASSERT_EQ(start->size(), 2u) << "expected a MEMORY and a DISK replica";
+    ASSERT_TRUE(service->PutEnd(ctx.client_id, "k", tenant, ReplicaType::MEMORY)
+                    .has_value());
+    EXPECT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(false));
+
+    ASSERT_TRUE(Readable(*service, "k"));
+    ASSERT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(true));
+
+    ASSERT_TRUE(service->PutEnd(ctx.client_id, "k", tenant, ReplicaType::DISK)
+                    .has_value());
+    EXPECT_EQ(peer.UserReadSincePutForTesting("k"), std::optional<bool>(true))
+        << "the DISK stage must not clear a read of the MEMORY stage";
+    service->RemoveAll();
+}
+
+// With refresh_disk_on_evict alone and eviction_worker_threads=4, the master's
+// memory eviction runs on several threads and every marked object reaches the
+// disk owner's real mailbox exactly once as a refresh task.
+TEST_F(EvictDiskFollowUpTest, ParallelEvictionQueuesRefreshesInRealMailbox) {
+    constexpr size_t kSmall = 4096;
+    constexpr int kKeys = 2000;
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.refresh_disk_on_evict = true;
+    config.default_kv_lease_ttl = kLeaseTtlMs;
+    config.eviction_worker_threads = 4;
+    auto service = std::make_unique<MasterService>(config);
+    auto ctx =
+        PrepareSegment(*service, "seg", kDefaultSegmentBase, 16 * kObjectSize);
+    ASSERT_TRUE(service->MountLocalDiskSegment(ctx.client_id, true));
+
+    std::vector<std::string> keys;
+    for (int i = 0; i < kKeys; ++i) {
+        keys.push_back("p" + std::to_string(i));
+        PutObject(*service, ctx.client_id, keys.back(), kSmall);
+    }
+    auto tasks = service->OffloadObjectHeartbeat(ctx.client_id, true);
+    ASSERT_TRUE(tasks.has_value());
+    ASSERT_EQ(tasks->size(), static_cast<size_t>(kKeys));
+    std::vector<StorageObjectMetadata> metas(tasks->size());
+    for (auto& meta : metas) {
+        meta.bucket_id = 1;
+        meta.data_size = static_cast<int64_t>(kSmall);
+        meta.transport_endpoint = "disk";
+    }
+    ASSERT_TRUE(service->NotifyOffloadSuccess(ctx.client_id, *tasks, metas));
+    for (const auto& result :
+         service->BatchGetReplicaList(keys, TenantId::Default())) {
+        ASSERT_TRUE(result.has_value());
+    }
+
+    // The first refresh waits (bounded) for a second thread to show up, so a
+    // serial round fails instead of passing by luck.
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::set<std::thread::id> threads;
+    std::atomic<int> refreshes{0};
+    service->SetLockOrderHookForTest([&](const char* stage) {
+        if (std::strcmp(stage, "evict_refresh_key_locked") != 0) {
+            return;
+        }
+        refreshes.fetch_add(1);
+        std::unique_lock lock(mutex);
+        const bool first = threads.empty();
+        threads.insert(std::this_thread::get_id());
+        cv.notify_all();
+        if (first) {
+            cv.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return threads.size() >= 2; });
+        }
+    });
+    EvictAll(*service);
+    service->SetLockOrderHookForTest(nullptr);
+
+    EXPECT_GE(threads.size(), 2u) << "eviction ran on one thread";
+    EXPECT_EQ(refreshes.load(), kKeys);
+    auto queued = DrainOffloadQueue(*service, ctx.client_id);
+    EXPECT_EQ(queued.size(), static_cast<size_t>(kKeys));
+    for (const auto& key : keys) {
+        auto it = queued.find(key);
+        ASSERT_NE(it, queued.end()) << key;
+        EXPECT_EQ(it->second, kLocalDiskRefreshTaskSize) << key;
+    }
     service->RemoveAll();
 }
 
@@ -292,7 +467,6 @@ TEST_F(EvictDiskFollowUpTest, DisabledOffloadingIgnoresQueuedRefresh) {
     auto service = MakeService(/*if_missing=*/false, /*refresh=*/true);
     PutObject(*service, ctx_.client_id, "k", kObjectSize);
     FinishOffloads(*service, /*ack=*/true);
-    AgePuts(*service, {"k"});
     ASSERT_TRUE(Readable(*service, "k"));
     EvictAll(*service);
     // Draining with offloading off walks pending tasks to release their pins;

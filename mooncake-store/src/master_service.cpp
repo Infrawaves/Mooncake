@@ -350,6 +350,7 @@ struct MasterService::MemoryEviction {
 
         void Refresh(const TenantId& tenant_id, const std::string& key,
                      const UUID& disk_client) override {
+            service_.LockOrderHook("evict_refresh_key_locked");
             service_.PushLocalDiskRefresh(ObjectIdentity{tenant_id, key},
                                           disk_client);
         }
@@ -728,14 +729,14 @@ MasterService::MasterService(const MasterServiceConfig& config)
                                          config.offload_cap_ratio),
                 .force_evict = config.offload_force_evict,
                 .offload_missing = offload_on_evict_ || offload_if_missing,
-                .refresh_disk = refresh_disk_on_evict,
-                // Background copies lease the source too: the
-                // primary offload at the next store heartbeat, the
-                // SSD backup within ~11 min (batch_max_age 10 s +
-                // defer_max_age 600 s + task_timeout 30 s). Only a
-                // lease granted after that counts as a read.
-                .read_gap = std::chrono::milliseconds(default_kv_lease_ttl_) +
-                            std::chrono::minutes(11)}});
+                .refresh_disk = refresh_disk_on_evict}});
+    if (config.eviction_worker_threads > 1 && !enable_oplog_ &&
+        (offload_on_evict_ || offload_if_missing)) {
+        LOG(WARNING) << "eviction_worker_threads="
+                     << config.eviction_worker_threads
+                     << " is ignored: offload_on_evict / "
+                        "offload_on_evict_if_missing evict on one thread";
+    }
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -3084,6 +3085,7 @@ bool MasterService::ReadExistence(const ObjectMetadata& metadata,
         // refreshed.
         metadata.GrantReadLease(
             std::chrono::milliseconds(default_kv_lease_ttl_));
+        metadata.MarkUserReadSincePut();
     }
     return true;
 }
@@ -4849,6 +4851,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
             results.emplace(key, std::move(replica_list));
             metadata.GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
+            metadata.MarkUserReadSincePut();
         }
     }
 
@@ -4920,6 +4923,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     // when the client is reading it. Read path is group-agnostic: only the
     // object's own lease is refreshed.
     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
+    metadata.MarkUserReadSincePut();
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -5602,6 +5606,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 if (HasReadableReplica(metadata)) {
                     metadata.GrantReadLease(
                         std::chrono::milliseconds(default_kv_lease_ttl_));
+                    metadata.MarkUserReadSincePut();
                 }
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
@@ -6392,6 +6397,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     !backup_only) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    // A new version: reads of the old one do not count.
+                    metadata.ClearUserReadSincePut();
 
                     const auto previous_kv_media = KvMediaSnapshot(metadata);
 
@@ -9339,6 +9346,8 @@ MasterService::BatchGetBackupReplicaList(const std::vector<std::string>& keys,
         }
         metadata.GrantReadLease(
             std::chrono::milliseconds(default_kv_lease_ttl_));
+        // A read fallback after a failed user read is a foreground read.
+        metadata.MarkUserReadSincePut();
         std::vector<Replica::Descriptor> list;
         list.push_back(std::move(*found));
         results[i] =
