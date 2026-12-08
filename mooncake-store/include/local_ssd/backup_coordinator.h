@@ -237,6 +237,12 @@ class SsdBackupCoordinator {
     // its pending source batch.
     void RemoveClient(const UUID& client, Clock::time_point now = Clock::now());
 
+    // Stop using a client as a backup holder (its SSD was unmounted) while
+    // its DRAM stays: as RemoveClient for the batches it holds, but the
+    // batches it is the source of and its host are kept.
+    void RemoveBackupHolder(const UUID& client,
+                            Clock::time_point now = Clock::now());
+
     [[nodiscard]] Stats GetStats() const;
 
     // Tests: one candidate's reservation state (nullopt: not a candidate).
@@ -337,6 +343,16 @@ class SsdBackupCoordinator {
     };
     void RequeueBatch(uint64_t old_batch_id, std::vector<BackupTaskItem> items,
                       const Inflight& info, Clock::time_point now);
+    struct UndeliveredBatch {
+        uint64_t batch_id = 0;
+        std::vector<BackupTaskItem> tasks;
+        Inflight info;
+    };
+    // Drop `client` as a holder: its delivered batches are counted as
+    // removed, the ones not yet handed out are returned for re-placement.
+    std::vector<UndeliveredBatch> RemoveHolderLocked(const UUID& client);
+    void RequeueRemovedHolderLocked(std::vector<UndeliveredBatch> undelivered,
+                                    Clock::time_point now);
 
     struct Candidate {
         std::string host;

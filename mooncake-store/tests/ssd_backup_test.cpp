@@ -1267,6 +1267,77 @@ TEST(SsdBackupCoordinatorTest, RemovedHolderDeliveredLostUndeliveredMoved) {
     EXPECT_FALSE(coord.SnapshotForTest(a).has_value());
 }
 
+// RemoveBackupHolder (SSD unmounted, DRAM still up) treats the client's
+// held batches as RemoveClient does, but keeps the batches it is the source
+// of -- waiting and still forming -- and its host for later ones.
+TEST(SsdBackupCoordinatorTest, RemoveBackupHolderKeepsSourceWork) {
+    for (const bool full_removal : {false, true}) {
+        SCOPED_TRACE(full_removal ? "RemoveClient" : "RemoveBackupHolder");
+        auto cfg = LivenessConfig();
+        cfg.batch_keys = 2;
+        cfg.batch_max_age = seconds(5);
+        cfg.max_batches_per_heartbeat = 1;
+        SsdBackupCoordinator coord(cfg);
+        // x: hybrid client, holder for other's backups and a source itself.
+        const UUID x{1, 1}, other{2, 2}, y{3, 3};
+        const auto t0 = CoordClock::now();
+        coord.SetClientHost(x, "h1");
+        coord.SetClientHost(other, "h2");
+        coord.OnHeartbeat(x, "h1", "ep_x", 0, 1 << 30, t0);
+        coord.OnHeartbeat(y, "h3", "ep_y", 99, 100, t0);  // full: busy
+        // Held by x: one batch delivered, one still queued.
+        coord.OnPut(other, "", Item("d0"), t0);
+        coord.OnPut(other, "", Item("d1"), t0);
+        coord.OnPut(other, "", Item("u0"), t0);
+        coord.OnPut(other, "", Item("u1"), t0);
+        auto first = coord.OnHeartbeat(x, "h1", "ep_x", 0, 1 << 30, t0);
+        ASSERT_EQ(Keys(first.batches), (std::set<std::string>{"d0", "d1"}));
+        // Sourced from x: a full batch waiting for room, one key forming.
+        coord.OnPut(x, "", Item("w0"), t0);
+        coord.OnPut(x, "", Item("w1"), t0);
+        coord.OnPut(x, "", Item("f0"), t0);
+
+        if (full_removal) {
+            coord.RemoveClient(x, t0 + milliseconds(1));
+        } else {
+            coord.RemoveBackupHolder(x, t0 + milliseconds(1));
+        }
+        EXPECT_FALSE(coord.SnapshotForTest(x).has_value());
+        auto st = coord.GetStats();
+        EXPECT_EQ(st.inflight_removed, 1u);
+        EXPECT_EQ(st.batches_requeued, 1u);
+        EXPECT_EQ(st.deferred_removed, full_removal ? 2u : 0u);
+
+        // y gets room; x sends no more backup heartbeats. Ack as we go.
+        std::set<std::string> placed;
+        auto drain_y = [&](CoordClock::time_point now) {
+            for (int i = 0; i < 4; ++i) {
+                auto resp = coord.OnHeartbeat(y, "h3", "ep_y", 0, 1 << 30, now);
+                for (const auto& b : resp.batches) {
+                    for (const auto& t : b.tasks) placed.insert(t.key);
+                    coord.OnBatchDone(y, b.batch_id);
+                }
+            }
+        };
+        drain_y(t0 + milliseconds(500));
+        drain_y(t0 + seconds(6));  // f0 flushed by age
+        // A later re-protection from x's DRAM, with no host passed.
+        const auto unknown_before = coord.GetStats().batches_unknown_host;
+        coord.OnPut(x, "", Item("r0"), t0 + seconds(6));
+        coord.OnPut(x, "", Item("r1"), t0 + seconds(6));
+        drain_y(t0 + seconds(6) + milliseconds(500));
+        if (full_removal) {
+            EXPECT_EQ(placed, (std::set<std::string>{"u0", "u1"}));
+            EXPECT_EQ(coord.GetStats().batches_unknown_host,
+                      unknown_before + 1);
+        } else {
+            EXPECT_EQ(placed, (std::set<std::string>{"u0", "u1", "w0", "w1",
+                                                     "f0", "r0", "r1"}));
+            EXPECT_EQ(coord.GetStats().batches_unknown_host, unknown_before);
+        }
+    }
+}
+
 // Moving a batch does not reset its age: it expires defer_max_age after it
 // was first queued.
 TEST(SsdBackupCoordinatorTest, MovedBatchKeepsItsAge) {
@@ -4160,6 +4231,61 @@ TEST_F(SsdBackupMasterTest, HolderUnmountRequeuesBackups) {
     auto resp = Heartbeat(third);
     ASSERT_EQ(resp.batches.size(), 1u);
     EXPECT_EQ(resp.batches[0].tasks.at(0).key, "kq");
+}
+
+// Unmounting only a hybrid client's SSD stops it holding backups, but its
+// DRAM still serves: the backups it is the source of keep waiting, and its
+// host stays known for re-protecting them later (PR #6 review r4797796170).
+TEST_F(SsdBackupMasterTest, SsdUnmountKeepsDramSourceBackups) {
+    Mount(c_, "seg_c", 0x300000000);
+    const auto endpoint = [&](const UUID& c) {
+        return c == a_ ? "seg_a" : (c == b_ ? "seg_b" : "seg_c");
+    };
+    // Every holder is full, so the new backup waits instead of being placed.
+    for (const UUID& c : {a_, b_, c_}) {
+        ASSERT_TRUE(service_->BackupObjectHeartbeat(c, endpoint(c), 99, 100)
+                        .has_value());
+    }
+    const UUID src = Put("kw");
+    ASSERT_TRUE(service_->UnmountLocalDiskSegment(src).has_value());
+    const auto before = service_->GetSsdBackupStatsForTest();
+
+    // src sends no more backup heartbeats (a drain stops them); the other
+    // holders get room again and one of them takes the waiting backup.
+    UUID holder{};
+    for (const UUID& c : {a_, b_, c_}) {
+        if (c == src) continue;
+        auto resp = Heartbeat(c);
+        if (resp.batches.empty()) continue;
+        ASSERT_EQ(resp.batches.size(), 1u);
+        ASSERT_EQ(resp.batches[0].tasks.size(), 1u);
+        EXPECT_EQ(resp.batches[0].tasks[0].key, "kw");
+        StorageObjectMetadata meta;
+        meta.data_size = 1024;
+        meta.transport_endpoint = "x";
+        ASSERT_TRUE(service_
+                        ->NotifyBackupDone(c, resp.batches[0].batch_id,
+                                           resp.batches[0].tasks, {meta})
+                        .has_value());
+        holder = c;
+    }
+    ASSERT_NE(holder, UUID{}) << "the waiting backup of src's DRAM was dropped";
+
+    // Re-protection: the holder's SSD goes too, so kw is queued again with
+    // src as the source. That needs src's host, which no heartbeat restored.
+    ASSERT_TRUE(service_->UnmountLocalDiskSegment(holder).has_value());
+    const UUID third = [&] {
+        for (const UUID& c : {a_, b_, c_}) {
+            if (c != src && c != holder) return c;
+        }
+        return UUID{};
+    }();
+    auto resp = Heartbeat(third);
+    ASSERT_EQ(resp.batches.size(), 1u);
+    EXPECT_EQ(resp.batches[0].tasks.at(0).key, "kw");
+    const auto after = service_->GetSsdBackupStatsForTest();
+    EXPECT_EQ(after.batches_unknown_host, before.batches_unknown_host);
+    EXPECT_EQ(after.deferred_removed, before.deferred_removed);
 }
 
 // Read fallback query: the backup descriptor is returned even while the

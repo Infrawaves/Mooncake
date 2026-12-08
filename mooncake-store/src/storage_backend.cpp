@@ -2098,9 +2098,12 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         // meanwhile would race the rollback below (deleted files restored
         // into the index by a failed eviction, or a replaced backup left
         // unmapped). It joins the eviction order once registered.
+        // Only LRU reads lru_index_: FIFO evicts in bucket-id order and
+        // never erases from it, so indexing there would only accumulate.
         if (complete_handler != nullptr) {
             registering_buckets_.insert(bucket_id);
-        } else if (!pinned) {
+        } else if (!pinned && bucket_backend_config_.eviction_policy ==
+                                  BucketEvictionPolicy::LRU) {
             lru_index_.emplace(ts, bucket_id);
         }
     }
@@ -2149,7 +2152,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
                 release_reserved_locked();
                 registering_buckets_.erase(bucket_id);
                 auto it = buckets_.find(bucket_id);
-                if (it != buckets_.end() && !it->second->pinned) {
+                if (it != buckets_.end() && !it->second->pinned &&
+                    bucket_backend_config_.eviction_policy ==
+                        BucketEvictionPolicy::LRU) {
                     lru_index_.emplace(it->second->last_access_ns_.load(
                                            std::memory_order_relaxed),
                                        bucket_id);
@@ -2580,7 +2585,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                 }
                 auto [metadata_it, success] = buckets_.try_emplace(
                     bucket_id, std::make_shared<BucketMetadata>());
-                if (success) lru_index_.emplace(0LL, bucket_id);
+                if (success && bucket_backend_config_.eviction_policy ==
+                                   BucketEvictionPolicy::LRU) {
+                    lru_index_.emplace(0LL, bucket_id);
+                }
                 if (!success) {
                     LOG(ERROR) << "Failed to load bucket " << bucket_id_str;
                     return tl::make_unexpected(

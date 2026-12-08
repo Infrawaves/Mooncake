@@ -5576,6 +5576,68 @@ TEST_F(StorageBackendTest,
            "(its access timestamp must not be 0)";
 }
 
+// FIFO eviction picks victims from buckets_ and never reads or erases
+// lru_index_, so a FIFO backend must not add to it either: otherwise every
+// bucket ever written (or recovered by Init) leaves an index node behind.
+TEST_F(StorageBackendTest, BucketFifoEvictionDoesNotGrowLruIndex) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    constexpr size_t kValueSize = 64 * 1024;
+    // Fits two one-object buckets but not three.
+    bucket_config.max_total_size = 150 * 1024;
+
+    auto offload_one = [&](BucketStorageBackend& backend,
+                           const std::string& key, bool with_handler) {
+        std::string value(kValueSize, key.back());
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key, std::vector<Slice>{Slice{value.data(), kValueSize}});
+        auto on_evict = AcceptAllEvictionHandler();
+        auto result =
+            with_handler
+                ? backend.BatchOffload(batch, NoopCompleteHandler(), on_evict)
+                : backend.BatchOffload(batch, nullptr, on_evict);
+        ASSERT_TRUE(result.has_value()) << "Offload failed for key " << key;
+    };
+
+    {
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init().has_value());
+        for (int i = 0; i < 8; ++i) {
+            offload_one(backend, "fifo_idx_" + std::to_string(i),
+                        /*with_handler=*/i % 2 == 0);
+            EXPECT_EQ(backend.GetLruIndexSizeForTest(), 0u)
+                << "after offload " << i;
+        }
+        // Eviction kept the oldest out: only the newest two buckets remain.
+        auto oldest = backend.IsExist("fifo_idx_0");
+        ASSERT_TRUE(oldest.has_value());
+        EXPECT_FALSE(oldest.value());
+        auto newest = backend.IsExist("fifo_idx_7");
+        ASSERT_TRUE(newest.has_value());
+        EXPECT_TRUE(newest.value());
+    }
+
+    // Recovery: the surviving buckets are reloaded but not indexed, and FIFO
+    // eviction still works afterwards.
+    BucketStorageBackend reloaded(config, bucket_config);
+    ASSERT_TRUE(reloaded.Init().has_value());
+    EXPECT_EQ(reloaded.GetLruIndexSizeForTest(), 0u);
+    auto recovered = reloaded.IsExist("fifo_idx_7");
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_TRUE(recovered.value());
+    offload_one(reloaded, "fifo_idx_8", /*with_handler=*/true);
+    offload_one(reloaded, "fifo_idx_9", /*with_handler=*/false);
+    EXPECT_EQ(reloaded.GetLruIndexSizeForTest(), 0u);
+    auto evicted = reloaded.IsExist("fifo_idx_7");
+    ASSERT_TRUE(evicted.has_value());
+    EXPECT_FALSE(evicted.value());
+    auto kept = reloaded.IsExist("fifo_idx_9");
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_TRUE(kept.value());
+}
+
 #ifdef USE_URING
 TEST_F(StorageBackendTest, BucketBatchLoadUsesUringAcrossQueueDepth) {
     constexpr int kKeyCount = 40;

@@ -1195,35 +1195,64 @@ std::string SsdBackupCoordinator::GetEndpoint(const UUID& client) const {
     return it == clients_.end() ? std::string() : it->second.endpoint;
 }
 
+std::vector<SsdBackupCoordinator::UndeliveredBatch>
+SsdBackupCoordinator::RemoveHolderLocked(const UUID& client) {
+    // As a holder: batches it received can no longer register (its
+    // acknowledgement is refused), so their objects are lost; the ones it
+    // never received go to another client once it is gone.
+    std::vector<UndeliveredBatch> undelivered;
+    auto cit = clients_.find(client);
+    if (cit == clients_.end()) return undelivered;
+    auto& c = cit->second;
+    for (auto& batch : c.queued) {
+        auto it = c.inflight.find(batch.batch_id);
+        if (it == c.inflight.end()) continue;
+        undelivered.push_back(UndeliveredBatch{
+            batch.batch_id, std::move(batch.tasks), it->second});
+        batch_timing_.erase(batch.batch_id);
+        dispatched_members_.erase(batch.batch_id);
+        c.inflight.erase(it);
+    }
+    for (const auto& [batch_id, info] : c.inflight) {
+        ++stats_.inflight_removed;
+        ++stats_.batches_unplaced;
+        stats_.objects_unplaced += info.tasks;
+        batch_timing_.erase(batch_id);
+        ReleaseDispatchedMembersLocked(batch_id);
+    }
+    clients_.erase(cit);
+    return undelivered;
+}
+
+void SsdBackupCoordinator::RequeueRemovedHolderLocked(
+    std::vector<UndeliveredBatch> undelivered, Clock::time_point now) {
+    // Expire timed-out reservations on remaining holders and aged waiting
+    // batches before re-queueing the removed holder's undelivered work, so
+    // stale entries do not block re-placement or cause false overflow.
+    ExpireAllLocked(now);
+    for (auto& batch : undelivered) {
+        RequeueBatch(batch.batch_id, std::move(batch.tasks), batch.info, now);
+    }
+    // A waiting batch may have been held back by this client's busy queue
+    // or now have no candidate left: let the next heartbeat look again.
+    deferred_room_changed_ = true;
+}
+
+void SsdBackupCoordinator::RemoveBackupHolder(const UUID& client,
+                                              Clock::time_point now) {
+    if (!config_.enabled) return;
+    MutexLocker lock(&mutex_);
+    // Only the SSD is gone: its DRAM still serves reads, so the batches it is
+    // the source of and its host (for placing them and later re-protection)
+    // stay.
+    RequeueRemovedHolderLocked(RemoveHolderLocked(client), now);
+}
+
 void SsdBackupCoordinator::RemoveClient(const UUID& client,
                                         Clock::time_point now) {
     if (!config_.enabled) return;
     MutexLocker lock(&mutex_);
-    // As a holder: batches it received can no longer register (its
-    // acknowledgement is refused), so their objects are lost; the ones it
-    // never received go to another client once it is gone.
-    std::vector<std::tuple<uint64_t, std::vector<BackupTaskItem>, Inflight>>
-        undelivered;
-    if (auto cit = clients_.find(client); cit != clients_.end()) {
-        auto& c = cit->second;
-        for (auto& batch : c.queued) {
-            auto it = c.inflight.find(batch.batch_id);
-            if (it == c.inflight.end()) continue;
-            undelivered.emplace_back(batch.batch_id, std::move(batch.tasks),
-                                     it->second);
-            batch_timing_.erase(batch.batch_id);
-            dispatched_members_.erase(batch.batch_id);
-            c.inflight.erase(it);
-        }
-        for (const auto& [batch_id, info] : c.inflight) {
-            ++stats_.inflight_removed;
-            ++stats_.batches_unplaced;
-            stats_.objects_unplaced += info.tasks;
-            batch_timing_.erase(batch_id);
-            ReleaseDispatchedMembersLocked(batch_id);
-        }
-        clients_.erase(cit);
-    }
+    auto undelivered = RemoveHolderLocked(client);
     // As a source: its DRAM copies are gone with it, so neither its waiting
     // batches nor the one it is still forming can be read. Counted as
     // dropped (removed).
@@ -1245,18 +1274,9 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
         }
     }
     hosts_.erase(client);
-    // Expire timed-out reservations on remaining holders and aged waiting
-    // batches before re-queueing the removed holder's undelivered work, so
-    // stale entries do not block re-placement or cause false overflow.
-    ExpireAllLocked(now);
     // After both: a batch whose source was this client too is dropped, and
     // the client cannot be picked again.
-    for (auto& [old_batch_id, items, info] : undelivered) {
-        RequeueBatch(old_batch_id, std::move(items), info, now);
-    }
-    // A waiting batch may have been held back by this client's busy queue
-    // or now have no candidate left: let the next heartbeat look again.
-    deferred_room_changed_ = true;
+    RequeueRemovedHolderLocked(std::move(undelivered), now);
 }
 
 uint64_t SsdBackupCoordinator::WaitingBytesLocked() const {

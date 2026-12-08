@@ -8443,7 +8443,9 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     std::optional<int64_t> reported_capacity;
     {
         std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-        ssd_backup_.RemoveClient(client_id);
+        // Only the SSD goes: the client's DRAM may still be the source of
+        // pending backups, which need its host to be placed.
+        ssd_backup_.RemoveBackupHolder(client_id);
         reported_capacity = local_ssd_manager_.UnregisterClient(client_id);
     }
     if (!reported_capacity) {
