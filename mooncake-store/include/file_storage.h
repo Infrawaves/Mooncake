@@ -389,6 +389,40 @@ class FileStorage {
     std::unordered_map<std::string, OffloadTaskItem>
         deferred_task_by_storage_key_;
 
+    // Primary offload tasks whose key was still reserved by another write
+    // (an SSD backup awaiting the master's answer) when their bucket was
+    // written, keyed like deferred_task_by_storage_key_. Instead of being
+    // NACKed they are fed back as ordinary input on later OffloadObjects
+    // calls, at most busy_offload_max_retries_ more times and only within
+    // busy_offload_budget_ of the first time. A record stays while its task
+    // waits as an ordinary carried tail (it then only keeps the budget);
+    // a fresh master task for the key replaces it. Same thread as
+    // deferred_task_by_storage_key_.
+    //
+    // OffloadTaskItem carries no task identity: the master matches a result
+    // to whatever task the key has then, so the budget only bounds how much
+    // longer a task can be held here, it does not tell tasks apart.
+    struct BusyOffload {
+        OffloadTaskItem task;
+        std::chrono::steady_clock::time_point first_busy;
+        uint32_t retries = 0;
+    };
+    std::unordered_map<std::string, BusyOffload> busy_offloads_;
+    uint32_t busy_offload_max_retries_ = 3;
+    std::chrono::milliseconds busy_offload_budget_{30000};
+    // Test-only: called with each bucket's keys before OffloadObjects starts
+    // writing that bucket (before its busy deadline check).
+    std::function<void(const std::vector<std::string>&)>
+        offload_bucket_hook_for_test_;
+
+    // Report `tasks` to the master as not offloaded (data_size = -1), so it
+    // releases their offloading tasks and source refcounts.
+    void NackOffloadTasks(const std::vector<OffloadTaskItem>& tasks);
+    // Give up every task held across calls (carried tails and busy retries),
+    // e.g. once a drain stopped offloading: NACK them and clear the
+    // backend's ungrouped pool with them.
+    void AbandonDeferredOffloads();
+
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
     std::atomic<bool> heartbeat_running_;

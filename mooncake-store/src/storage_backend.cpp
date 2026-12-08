@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <unordered_set>
+#include <utility>
 
 #include <ylt/struct_pb.hpp>
 
@@ -1651,6 +1652,31 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
                             std::move(eviction_handler), /*backup=*/false);
 }
 
+tl::expected<int64_t, ErrorCode>
+BucketStorageBackend::BatchOffloadReportingBusy(
+    const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+    std::function<ErrorCode(const std::vector<std::string>& keys,
+                            std::vector<StorageObjectMetadata>& metadatas)>
+        complete_handler,
+    EvictionHandler eviction_handler, std::vector<std::string>* busy_keys) {
+    if (busy_keys == nullptr) {
+        return BatchOffload(batch_object, std::move(complete_handler),
+                            std::move(eviction_handler));
+    }
+    busy_keys->clear();
+    struct SinkGuard {
+        std::vector<std::string>* previous;
+        explicit SinkGuard(std::vector<std::string>* sink)
+            : previous(std::exchange(busy_keys_sink_, sink)) {}
+        ~SinkGuard() { busy_keys_sink_ = previous; }
+    } guard(busy_keys);
+    return BatchOffload(batch_object, std::move(complete_handler),
+                        std::move(eviction_handler));
+}
+
+thread_local std::vector<std::string>* BucketStorageBackend::busy_keys_sink_ =
+    nullptr;
+
 tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadBackup(
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
     std::function<ErrorCode(const std::vector<std::string>& keys,
@@ -1893,6 +1919,20 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         return tl::make_unexpected(prepare_result.error());
     }
     PendingEviction pending = std::move(prepare_result.value());
+    // A primary write leaves keys another write still reserves (an SSD backup
+    // awaiting the master's answer) uncommitted, whatever that write does
+    // meanwhile, and reports them so the caller can retry them later. Taking
+    // over an unconfirmed backup here could later restore a backup mapping
+    // the master refused. Backup writes keep the plain skip below.
+    std::unordered_set<std::string> busy_set;
+    if (!backup) {
+        busy_set.insert(pending.busy_keys.begin(), pending.busy_keys.end());
+        if (busy_keys_sink_ != nullptr) {
+            busy_keys_sink_->insert(busy_keys_sink_->end(),
+                                    pending.busy_keys.begin(),
+                                    pending.busy_keys.end());
+        }
+    }
 
     // Notify master about evicted keys BEFORE touching the files.
     if (eviction_handler && !pending.keys.empty()) {
@@ -1980,6 +2020,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             pending.skipped_keys.begin(), pending.skipped_keys.end());
         std::vector<size_t> committed_indices;
         for (size_t i = 0; i < bucket_keys.size(); ++i) {
+            if (busy_set.count(bucket_keys[i]) != 0) {
+                continue;  // reserved by another write: retried later
+            }
             if (pending_eviction_keys_.find(bucket_keys[i]) !=
                 pending_eviction_keys_.end()) {
                 // Being reported to the master as evicted from here (normal
@@ -3523,13 +3566,19 @@ BucketStorageBackend::PrepareEviction(
     if (!write_keys.empty()) {
         for (const auto& key : write_keys) {
             const bool mapped = object_bucket_map_.find(key) != nullptr;
-            if ((mapped &&
-                 !(replace_backup_mappings && IsBackupMappedLocked(key))) ||
-                pending_write_keys_.find(key) != pending_write_keys_.end()) {
+            const bool backup_mapped = mapped && IsBackupMappedLocked(key);
+            const bool stored = mapped && !backup_mapped;
+            const bool reserved =
+                pending_write_keys_.find(key) != pending_write_keys_.end();
+            if ((mapped && !(replace_backup_mappings && backup_mapped)) ||
+                reserved) {
                 // Already persisted, or being persisted by a concurrent
                 // offload: re-offloading is an idempotent no-op (Put
                 // semantics), skip it instead of failing the whole batch.
                 result.skipped_keys.push_back(key);
+                // Not stored here yet, only reserved by a write in flight:
+                // that write may still be refused (see busy_keys).
+                if (reserved && !stored) result.busy_keys.push_back(key);
                 continue;
             }
             if (pending_eviction_keys_.find(key) !=

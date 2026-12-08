@@ -825,6 +825,23 @@ class BucketStorageBackend : public StorageBackendInterface {
      * a backup the master still advertises. The written keys stay reserved
      * against other writes until that resolution is done.
      */
+    /**
+     * @brief BatchOffload (the virtual one, so overrides still apply) that
+     * also reports, in *busy_keys, the keys it left uncommitted because
+     * another write of them (an SSD backup awaiting the master's answer)
+     * still reserves them. Those keys are neither committed nor passed to
+     * complete_handler; the caller may retry them in a later call. Only
+     * meaningful when the call succeeds. Collected per thread for the
+     * duration of the call, so an override that splits the batch into
+     * several base-class writes still reports all of them.
+     */
+    tl::expected<int64_t, ErrorCode> BatchOffloadReportingBusy(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        std::function<ErrorCode(const std::vector<std::string>& keys,
+                                std::vector<StorageObjectMetadata>& metadatas)>
+            complete_handler,
+        EvictionHandler eviction_handler, std::vector<std::string>* busy_keys);
+
     tl::expected<int64_t, ErrorCode> BatchOffloadBackup(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::function<ErrorCode(const std::vector<std::string>& keys,
@@ -1135,6 +1152,11 @@ class BucketStorageBackend : public StorageBackendInterface {
         // persisted, or being persisted by a concurrent offload. The
         // commit phase must skip these (idempotent Put semantics).
         std::vector<std::string> skipped_keys;
+        // The subset of skipped_keys reserved by another write still in
+        // flight (pending_write_keys_), not held here as a primary copy: a
+        // primary write must leave them for a later retry, not commit them
+        // and not treat them as already stored.
+        std::vector<std::string> busy_keys;
         int64_t evicted_size = 0;
         int64_t write_size = 0;
     };
@@ -1283,6 +1305,9 @@ class BucketStorageBackend : public StorageBackendInterface {
             complete_handler,
         EvictionHandler eviction_handler, bool backup,
         const std::vector<std::string>* rejected_keys = nullptr);
+    // Where primary writes on this thread report busy keys, while a
+    // BatchOffloadReportingBusy call is running on it.
+    static thread_local std::vector<std::string>* busy_keys_sink_;
 
     // Aligned buffer for O_DIRECT I/O operations
     // We use a fixed-size buffer to avoid frequent allocations

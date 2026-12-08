@@ -544,9 +544,11 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
 
 tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     const std::vector<OffloadTaskItem>& offloading_objects) {
-    if (offloading_objects.empty() && deferred_task_by_storage_key_.empty()) {
+    if (offloading_objects.empty() && deferred_task_by_storage_key_.empty() &&
+        busy_offloads_.empty()) {
         return {};
     }
+    const auto call_start = std::chrono::steady_clock::now();
     std::unordered_map<std::string, int64_t> storage_object_sizes;
     std::unordered_map<std::string, OffloadTaskItem> task_by_storage_key;
     storage_object_sizes.reserve(offloading_objects.size());
@@ -560,6 +562,37 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
 
     auto bucket_backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+
+    // Collect keys drained from master queue but not actually offloaded.
+    // Report them back with data_size=-1 sentinel so the master can clean up
+    // orphaned offloading tasks and release source replica refcounts.
+    std::vector<OffloadTaskItem> failed_tasks;
+
+    // Busy retries. A fresh master task for the key replaces the record (the
+    // fresh task gets its own budget if it is busy too). A record past its
+    // time budget is given up before anything else is tried for it,
+    // together with the carried tail its task may have become.
+    for (auto it = busy_offloads_.begin(); it != busy_offloads_.end();) {
+        if (task_by_storage_key.count(it->first) != 0) {
+            it = busy_offloads_.erase(it);
+            continue;
+        }
+        if (call_start - it->second.first_busy < busy_offload_budget_) {
+            ++it;
+            continue;
+        }
+        auto cit = deferred_task_by_storage_key_.find(it->first);
+        if (cit != deferred_task_by_storage_key_.end()) {
+            if (bucket_backend) {
+                bucket_backend->RemoveUngroupedOffloadingObject(it->first);
+            }
+            failed_tasks.push_back(cit->second);
+            deferred_task_by_storage_key_.erase(cit);
+        } else {
+            failed_tasks.push_back(it->second.task);
+        }
+        it = busy_offloads_.erase(it);
+    }
 
     // Merge in tasks carried across a bucket deferral (see
     // deferred_task_by_storage_key_): the backend's ungrouped pool will
@@ -587,6 +620,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
         storage_object_sizes.emplace(storage_key, task.size);
         task_by_storage_key.emplace(storage_key, task);
+    }
+    // Remaining busy retries go in as ordinary input (normal grouping, size
+    // and key limits, existence check). One whose task is a carried tail
+    // now is already in through the carry merge above.
+    for (const auto& [storage_key, busy] : busy_offloads_) {
+        if (storage_object_sizes.count(storage_key) != 0) continue;
+        storage_object_sizes.emplace(storage_key, busy.task.size);
+        task_by_storage_key.emplace(storage_key, busy.task);
     }
 
     std::vector<std::vector<std::string>> buckets_keys;
@@ -635,11 +676,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         return ErrorCode::OK;
     };
 
-    // Collect keys drained from master queue but not actually offloaded.
-    // Report them back with data_size=-1 sentinel so the master can clean up
-    // orphaned offloading tasks and release source replica refcounts.
-    std::vector<OffloadTaskItem> failed_tasks;
     std::unordered_set<std::string> all_bucket_keys;
+    // Keys left uncommitted this call because another write still reserved
+    // them (see BatchOffloadReportingBusy), with when their write returned:
+    // neither completed nor NACKed.
+    std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>>
+        busy_keys;
     // Set when a whole-cycle error aborts the bucket loop early. We still fall
     // through to the NACK flush below before returning it, so no drained key is
     // left waiting on the TTL reaper.
@@ -650,7 +692,18 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         std::unordered_map<std::string, std::vector<Slice>> batch_object;
         std::unordered_map<std::string, std::vector<std::string>>
             storage_keys_by_tenant;
+        if (offload_bucket_hook_for_test_) offload_bucket_hook_for_test_(keys);
+        // Earlier buckets of this call take time: a busy retry whose budget
+        // ran out meanwhile is given up here, before it is written again.
+        const auto bucket_start = std::chrono::steady_clock::now();
         for (const auto& storage_key : keys) {
+            if (auto bit = busy_offloads_.find(storage_key);
+                bit != busy_offloads_.end() &&
+                bucket_start - bit->second.first_busy >= busy_offload_budget_) {
+                failed_tasks.push_back(task_by_storage_key.at(storage_key));
+                busy_offloads_.erase(bit);
+                continue;
+            }
             const auto it = task_by_storage_key.find(storage_key);
             if (it != task_by_storage_key.end()) {
                 storage_keys_by_tenant[it->second.tenant_id].push_back(
@@ -767,11 +820,18 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             return res;
         };
-        auto offload_res = storage_backend_->BatchOffload(
-            host_batch_object, bucket_complete_handler,
+        auto eviction_handler =
             [this](const std::vector<std::string>& evicted_keys) {
                 return NotifyEvictedDiskReplicas(evicted_keys);
-            });
+            };
+        std::vector<std::string> bucket_busy_keys;
+        auto offload_res = bucket_backend
+                               ? bucket_backend->BatchOffloadReportingBusy(
+                                     host_batch_object, bucket_complete_handler,
+                                     eviction_handler, &bucket_busy_keys)
+                               : storage_backend_->BatchOffload(
+                                     host_batch_object, bucket_complete_handler,
+                                     eviction_handler);
 
         // Release staging buffers back to pool.
         for (auto& buf : staging_bufs) {
@@ -780,9 +840,16 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         if (offload_res) {
             // A successful batch may skip duplicates or individual writes.
             // Only the completion callback's keys were reported to Master;
-            // NACK the rest to release their tasks and source replica refs.
+            // NACK the rest to release their tasks and source replica refs,
+            // except keys another write still reserved: retried later.
+            const std::unordered_set<std::string> busy_here(
+                bucket_busy_keys.begin(), bucket_busy_keys.end());
+            const auto returned = std::chrono::steady_clock::now();
             for (const auto& [key, _] : host_batch_object) {
-                if (reported_keys.find(key) == reported_keys.end()) {
+                if (reported_keys.find(key) != reported_keys.end()) continue;
+                if (busy_here.count(key) != 0) {
+                    busy_keys.emplace_back(key, returned);
+                } else {
                     failed_tasks.push_back(task_by_storage_key.at(key));
                 }
             }
@@ -816,6 +883,28 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
     }
 
+    // Busy keys were emitted in a bucket, so the partition below neither
+    // carries nor NACKs them. Keep each for a retry within its budget; one
+    // already retried busy_offload_max_retries_ times is given up now.
+    std::unordered_set<std::string> busy_kept;
+    for (const auto& [storage_key, busy_at] : busy_keys) {
+        const auto& task = task_by_storage_key.at(storage_key);
+        auto it = busy_offloads_.find(storage_key);
+        if (it == busy_offloads_.end()) {
+            busy_offloads_.emplace(storage_key, BusyOffload{task, busy_at, 0});
+            busy_kept.insert(storage_key);
+            continue;
+        }
+        if (++it->second.retries >= busy_offload_max_retries_ ||
+            busy_at - it->second.first_busy >= busy_offload_budget_) {
+            failed_tasks.push_back(task);
+            busy_offloads_.erase(it);
+            continue;
+        }
+        it->second.task = task;
+        busy_kept.insert(storage_key);
+    }
+
     // Keys absent from every bucket are either (a) deliberately skipped by
     // GroupOffloadingKeysByBucket (size over bucket limit / already on disk)
     // — NACK those so the master releases task + refcount — or (b) DEFERRED
@@ -839,32 +928,76 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         if (bucket_backend) {
             bucket_backend->ClearUngroupedOffloadingObjects();
         }
+        for (const auto& storage_key : busy_kept) {
+            failed_tasks.push_back(task_by_storage_key.at(storage_key));
+        }
+        busy_kept.clear();
     }
     if (!carried_tasks.empty()) {
         VLOG(1) << "Carrying " << carried_tasks.size()
                 << " deferred offload task(s) to the next cycle";
     }
     deferred_task_by_storage_key_ = std::move(carried_tasks);
-
-    if (!failed_tasks.empty()) {
-        std::vector<StorageObjectMetadata> failed_metadatas;
-        failed_metadatas.reserve(failed_tasks.size());
-        for (size_t i = 0; i < failed_tasks.size(); ++i) {
-            failed_metadatas.push_back(StorageObjectMetadata{-1, 0, 0, -1, ""});
-        }
-        auto result =
-            client_->NotifyOffloadSuccess(failed_tasks, failed_metadatas);
-        if (!result) {
-            LOG(WARNING) << "[OFFLOAD] NotifyOffloadSuccess for failed tasks "
-                            "returned error: "
-                         << result.error() << " count: " << failed_tasks.size();
+    // A busy record outlives this call only while its task is kept for a
+    // retry or waits as a carried tail; anything else ended this call
+    // (stored, skipped, NACKed above).
+    for (auto it = busy_offloads_.begin(); it != busy_offloads_.end();) {
+        if (busy_kept.count(it->first) != 0 ||
+            deferred_task_by_storage_key_.count(it->first) != 0) {
+            ++it;
+        } else {
+            it = busy_offloads_.erase(it);
         }
     }
+    if (!busy_kept.empty()) {
+        VLOG(1) << "Retrying " << busy_kept.size()
+                << " offload task(s) whose key another write still reserves";
+    }
+
+    NackOffloadTasks(failed_tasks);
 
     if (abort_error) {
         return tl::make_unexpected(*abort_error);
     }
     return {};
+}
+
+void FileStorage::NackOffloadTasks(const std::vector<OffloadTaskItem>& tasks) {
+    if (tasks.empty()) return;
+    std::vector<StorageObjectMetadata> failed_metadatas(
+        tasks.size(), StorageObjectMetadata{-1, 0, 0, -1, ""});
+    auto result = client_->NotifyOffloadSuccess(tasks, failed_metadatas);
+    if (!result) {
+        // The master's task timeout reclaims what this report missed.
+        LOG(WARNING) << "[OFFLOAD] NotifyOffloadSuccess for failed tasks "
+                        "returned error: "
+                     << result.error() << " count: " << tasks.size();
+    }
+}
+
+void FileStorage::AbandonDeferredOffloads() {
+    if (deferred_task_by_storage_key_.empty() && busy_offloads_.empty()) {
+        return;
+    }
+    std::vector<OffloadTaskItem> tasks;
+    tasks.reserve(deferred_task_by_storage_key_.size() + busy_offloads_.size());
+    for (const auto& [_, task] : deferred_task_by_storage_key_) {
+        tasks.push_back(task);
+    }
+    for (const auto& [storage_key, busy] : busy_offloads_) {
+        if (deferred_task_by_storage_key_.count(storage_key) == 0) {
+            tasks.push_back(busy.task);
+        }
+    }
+    deferred_task_by_storage_key_.clear();
+    busy_offloads_.clear();
+    if (auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        bucket_backend->ClearUngroupedOffloadingObjects();
+    }
+    LOG(INFO) << "[OFFLOAD] Releasing " << tasks.size()
+              << " held offload task(s): offloading stopped";
+    NackOffloadTasks(tasks);
 }
 
 tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
@@ -963,6 +1096,10 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Ping on the storage heartbeat thread, not here, so the client stays
     // alive for its memory segments.
     if (draining_.load()) {
+        // Nothing is offloaded while draining: release what is held across
+        // calls (also what a tick that was in flight when the drain latched
+        // kept) instead of leaving it to the master's task timeout.
+        AbandonDeferredOffloads();
         return {};
     }
 
@@ -998,6 +1135,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         // on would hit SEGMENT_NOT_FOUND below and re-mount the segment the
         // drain just deregistered.
         if (draining_.load()) {
+            // Held tasks are released by the next tick's entry check, which
+            // runs without this lock.
             return {};
         }
         auto fetch_offload_tasks = [&]() -> tl::expected<void, ErrorCode> {
@@ -1070,7 +1209,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
-    if (!offloading_objects.empty() || !deferred_task_by_storage_key_.empty()) {
+    if (!offloading_objects.empty() || !deferred_task_by_storage_key_.empty() ||
+        !busy_offloads_.empty()) {
         auto offload_result = OffloadObjects(offloading_objects);
         if (!offload_result) {
             LOG(ERROR) << "Failed to persist objects with error: "

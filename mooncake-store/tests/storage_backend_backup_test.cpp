@@ -898,4 +898,131 @@ TEST(StorageBackendBackupBench, BookkeepingCost) {
     fs::remove_all(dir);
 }
 
+// PR #6 review r4797796180: a primary write of a key whose SSD backup is
+// still awaiting the master's answer (the key stays reserved) leaves the key
+// uncommitted and reports it busy, without committing or taking over the
+// unconfirmed backup. After the backup resolves, a retry takes over.
+namespace {
+std::string ReadKey(BucketStorageBackend& backend, const std::string& key) {
+    std::string out(4096, '\0');
+    std::unordered_map<std::string, Slice> read{
+        {key, {out.data(), out.size()}}};
+    if (!backend.BatchLoad(read)) return "";
+    return out;
+}
+}  // namespace
+
+TEST_F(StorageBackendBackupTest, PrimaryLeavesKeyReservedByBackupBusy) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    std::string backup(4096, 'b'), primary(4096, 'p'), other(4096, 'o');
+    std::unordered_map<std::string, std::vector<Slice>> primary_batch{
+        {"k", {Slice{primary.data(), primary.size()}}},
+        {"j", {Slice{other.data(), other.size()}}}};
+    std::vector<std::string> committed, busy;
+    auto primary_handler = [&](const std::vector<std::string>& keys,
+                               std::vector<StorageObjectMetadata>&) {
+        committed.insert(committed.end(), keys.begin(), keys.end());
+        return ErrorCode::OK;
+    };
+    std::unordered_map<std::string, std::vector<Slice>> backup_batch{
+        {"k", {Slice{backup.data(), backup.size()}}}};
+    ASSERT_TRUE(backend
+                    .BatchOffloadBackup(
+                        backup_batch,
+                        [&](const std::vector<std::string>&,
+                            std::vector<StorageObjectMetadata>&) {
+                            // The backup is mapped and still reserved.
+                            EXPECT_TRUE(backend
+                                            .BatchOffloadReportingBusy(
+                                                primary_batch, primary_handler,
+                                                nullptr, &busy)
+                                            .has_value());
+                            return ErrorCode::OK;
+                        })
+                    .has_value());
+    EXPECT_EQ(busy, std::vector<std::string>{"k"});
+    EXPECT_EQ(committed, std::vector<std::string>{"j"});
+    EXPECT_EQ(ReadKey(backend, "k"), backup);
+    EXPECT_EQ(ReadKey(backend, "j"), other);
+
+    // Resolved: the retry takes the key over as a primary copy.
+    committed.clear();
+    std::unordered_map<std::string, std::vector<Slice>> retry{
+        {"k", {Slice{primary.data(), primary.size()}}}};
+    ASSERT_TRUE(
+        backend
+            .BatchOffloadReportingBusy(retry, primary_handler, nullptr, &busy)
+            .has_value());
+    EXPECT_TRUE(busy.empty());
+    EXPECT_EQ(committed, std::vector<std::string>{"k"});
+    EXPECT_EQ(ReadKey(backend, "k"), primary);
+}
+
+// The same while the backup has reserved the key but not mapped it yet:
+// before the fix the primary committed in this window and the backup was
+// then skipped as a duplicate.
+TEST_F(StorageBackendBackupTest, PrimaryLeavesKeyReservedBeforeBackupMapped) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    std::string backup(4096, 'b'), primary(4096, 'p');
+    std::unordered_map<std::string, std::vector<Slice>> primary_batch{
+        {"k", {Slice{primary.data(), primary.size()}}}};
+    std::vector<std::string> committed, busy;
+    auto primary_handler = [&](const std::vector<std::string>& keys,
+                               std::vector<StorageObjectMetadata>&) {
+        committed.insert(committed.end(), keys.begin(), keys.end());
+        return ErrorCode::OK;
+    };
+    bool fired = false;
+    backend.SetBeforeCommitHookForTest([&] {
+        if (fired) return;  // the primary write's own commit
+        fired = true;
+        EXPECT_TRUE(backend
+                        .BatchOffloadReportingBusy(
+                            primary_batch, primary_handler, nullptr, &busy)
+                        .has_value());
+    });
+    std::unordered_map<std::string, std::vector<Slice>> backup_batch{
+        {"k", {Slice{backup.data(), backup.size()}}}};
+    ASSERT_TRUE(
+        backend
+            .BatchOffloadBackup(backup_batch,
+                                [](const std::vector<std::string>&,
+                                   std::vector<StorageObjectMetadata>&) {
+                                    return ErrorCode::OK;
+                                })
+            .has_value());
+    backend.SetBeforeCommitHookForTest(nullptr);
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(busy, std::vector<std::string>{"k"});
+    EXPECT_TRUE(committed.empty());
+    EXPECT_EQ(ReadKey(backend, "k"), backup);
+}
+
+// A key stored here as a primary copy is an idempotent skip, not busy.
+TEST_F(StorageBackendBackupTest, PrimaryOfStoredKeyIsNotBusy) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    Write(backend, "s_", 1, false);
+    std::string again(4096, 'x');
+    std::unordered_map<std::string, std::vector<Slice>> batch{
+        {"s_0", {Slice{again.data(), again.size()}}}};
+    std::vector<std::string> busy{"stale"};
+    bool called = false;
+    ASSERT_TRUE(backend
+                    .BatchOffloadReportingBusy(
+                        batch,
+                        [&](const std::vector<std::string>&,
+                            std::vector<StorageObjectMetadata>&) {
+                            called = true;
+                            return ErrorCode::OK;
+                        },
+                        nullptr, &busy)
+                    .has_value());
+    EXPECT_TRUE(busy.empty());
+    EXPECT_FALSE(called);
+    EXPECT_EQ(ReadKey(backend, "s_0"), std::string(4096, 'a'));
+}
+
 }  // namespace mooncake::test
