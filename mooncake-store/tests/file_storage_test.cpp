@@ -1,6 +1,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <linux/fiemap.h>
+#ifndef FS_IOC_FIEMAP
+#define FS_IOC_FIEMAP _IOWR('f', 11, struct fiemap)
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -8,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -1285,6 +1291,48 @@ class FileStorageTest : public ::testing::Test {
 
     static int CheckFilesystemOf(FileStorage& fileStorage, bool sync_first) {
         return fileStorage.CheckFilesystem(sync_first);
+    }
+
+    static void SetDiskProbe(FileStorage& fileStorage,
+                             std::function<int()> probe) {
+        fileStorage.test_disk_probe_ = std::move(probe);
+    }
+
+    // One real probe of the storage's single root; with `keep_fd`, its
+    // file is handed over open.
+    static int ProbeDiskOnceOf(FileStorage& fileStorage,
+                               int* keep_fd = nullptr) {
+        return FileStorage::ProbeDiskOnce(fileStorage.disk_roots_.at(0),
+                                          keep_fd);
+    }
+
+    // Physical byte offset of the first extent of `fd`, if FIEMAP knows it.
+    static std::optional<uint64_t> FirstPhysicalOffset(int fd) {
+        alignas(struct fiemap) char
+            buf[sizeof(struct fiemap) + sizeof(struct fiemap_extent)] = {};
+        auto* map = reinterpret_cast<struct fiemap*>(buf);
+        map->fm_length = ~0ULL;
+        map->fm_flags = FIEMAP_FLAG_SYNC;
+        map->fm_extent_count = 1;
+        if (::ioctl(fd, FS_IOC_FIEMAP, map) != 0 ||
+            map->fm_mapped_extents == 0) {
+            return std::nullopt;
+        }
+        return map->fm_extents[0].fe_physical;
+    }
+
+    // A storage on a live directory whose disk probe is `probe`, with the
+    // probe calls counted in `calls`.
+    std::unique_ptr<FileStorage> ProbedStorage(const std::string& dir,
+                                               std::function<int(int)> probe,
+                                               std::atomic<int>& calls) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/" + dir;
+        fs::create_directories(config.storage_filepath);
+        auto storage =
+            std::make_unique<FileStorage>(config, nullptr, "localhost:9004");
+        SetDiskProbe(*storage, [probe, &calls] { return probe(++calls); });
+        return storage;
     }
 
     static std::vector<int> DiskRootFds(FileStorage& fileStorage) {
@@ -2945,6 +2993,113 @@ TEST_F(FileStorageTest, DiskFenceEnodevFencesWithoutFilesystemCheck) {
     EXPECT_EQ(out.backend_loads, 1);
     EXPECT_FALSE(out.segment_mounted);
     EXPECT_TRUE(out.offload_released);
+}
+
+// A read failure on a live filesystem (fstat up) fences only when the disk
+// probe fails twice in a row: here the probe's write fails as on a disk
+// that fails every I/O.
+TEST_F(FileStorageTest, DiskFenceReadEioFencesWhenTheDiskProbeFailsTwice) {
+    std::atomic<int> calls{0};
+    auto storage = ProbedStorage("probe_dead", [](int) { return EIO; }, calls);
+    InjectDiskError(*storage, EIO, "read");
+    EXPECT_TRUE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 2);
+}
+
+// One failed probe is one bad spot under the probe file, not a dead disk:
+// the retry on a new file passes and nothing is fenced.
+TEST_F(FileStorageTest, DiskFenceOneFailedProbeDoesNotFence) {
+    std::atomic<int> calls{0};
+    auto storage = ProbedStorage(
+        "probe_spot", [](int n) { return n == 1 ? EIO : 0; }, calls);
+    InjectDiskError(*storage, EIO, "preadv");
+    EXPECT_FALSE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 2);
+}
+
+// A probe that fails for a reason that says nothing about the disk (a full
+// filesystem, no O_TMPFILE) is no evidence: no retry, no fence.
+TEST_F(FileStorageTest, DiskFenceInconclusiveProbeDoesNotFence) {
+    for (const int err : {ENOSPC, EOPNOTSUPP, EACCES}) {
+        SCOPED_TRACE(strerror(err));
+        std::atomic<int> calls{0};
+        auto storage = ProbedStorage(
+            "probe_inconclusive", [err](int) { return err; }, calls);
+        InjectDiskError(*storage, EIO, "read");
+        EXPECT_FALSE(IsDiskFenced(*storage));
+        EXPECT_EQ(calls.load(), 1);
+    }
+}
+
+// Errors that never reach the filesystem check never probe.
+TEST_F(FileStorageTest, DiskFenceIgnoredErrorsDoNotProbe) {
+    std::atomic<int> calls{0};
+    auto storage =
+        ProbedStorage("probe_ignored", [](int) { return EIO; }, calls);
+    for (const int err : {ENOENT, ENOSPC, EINVAL}) {
+        InjectDiskError(*storage, err, "read");
+    }
+    EXPECT_FALSE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 0);
+}
+
+// Failures within kDiskProbeInterval of a probe share its result; a failure
+// after it probes again, and that probe can fence.
+TEST_F(FileStorageTest, DiskFenceProbesAtMostOncePerInterval) {
+    std::atomic<int> calls{0};
+    std::atomic<bool> dead{false};
+    auto storage = ProbedStorage(
+        "probe_rate", [&dead](int) { return dead.load() ? EIO : 0; }, calls);
+    for (int i = 0; i < 5; ++i) InjectDiskError(*storage, EIO, "read");
+    EXPECT_EQ(calls.load(), 1);
+    dead.store(true);
+    InjectDiskError(*storage, EIO, "read");  // within the interval
+    EXPECT_FALSE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    InjectDiskError(*storage, EIO, "read");
+    EXPECT_TRUE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 3);
+}
+
+// The real probe passes on a live directory, leaves no file behind, and
+// keeps passing after the directory is renamed (it goes through the held
+// fd). A whole check of a live root therefore passes too.
+TEST_F(FileStorageTest, DiskProbePassesOnALiveDirectory) {
+    const auto root = fs::path(data_path) / "probe_live";
+    const auto renamed = fs::path(data_path) / "probe_live_renamed";
+    fs::create_directories(root);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root.string();
+    FileStorage storage(config, nullptr, "localhost:9004");
+    EXPECT_EQ(ProbeDiskOnceOf(storage), 0);
+    EXPECT_TRUE(fs::is_empty(root));
+    fs::rename(root, renamed);
+    EXPECT_EQ(ProbeDiskOnceOf(storage), 0);
+    EXPECT_EQ(CheckFilesystemOf(storage, /*sync_first=*/false), 0);
+    EXPECT_TRUE(fs::is_empty(renamed));
+}
+
+// The retry probes while the first probe's file is still held, so its
+// block is another one: two failures are two places on the disk.
+TEST_F(FileStorageTest, DiskProbeRetryGetsAnotherBlock) {
+    const auto root = fs::path(data_path) / "probe_blocks";
+    fs::create_directories(root);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root.string();
+    FileStorage storage(config, nullptr, "localhost:9004");
+    int first = -1;
+    int second = -1;
+    ASSERT_EQ(ProbeDiskOnceOf(storage, &first), 0);
+    ASSERT_EQ(ProbeDiskOnceOf(storage, &second), 0);
+    ASSERT_GE(first, 0);
+    ASSERT_GE(second, 0);
+    const auto a = FirstPhysicalOffset(first);
+    const auto b = FirstPhysicalOffset(second);
+    ::close(first);
+    ::close(second);
+    if (!a || !b) GTEST_SKIP() << "FIEMAP reports no extents here";
+    EXPECT_NE(*a, *b);
 }
 
 // This branch treats storage_filepath as one directory, including commas.

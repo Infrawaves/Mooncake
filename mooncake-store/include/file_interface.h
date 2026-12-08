@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <sys/uio.h>
@@ -239,6 +240,12 @@ class UringFile : public StorageFile {
         bool completed = false;
     };
     tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
+
+    // Test-only: `hook` sees each completion with its request and returns
+    // the result to use instead (bytes, or -errno). Empty restores normal
+    // completions. Set and clear it while no other thread does I/O.
+    static void SetCompletionHookForTest(
+        std::function<int(const ReadDesc &, int)> hook);
 
     // Flush data to stable storage via IORING_FSYNC_DATASYNC.
     // Must be called after write_aligned and before writing dependent metadata.

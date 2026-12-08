@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <future>
 #include <cstdlib>
@@ -35,6 +36,7 @@ namespace {
 // syncfs for every failure except a data or metadata read: reads leave the
 // log nothing to write (measured: they alone never shut XFS down), and one
 // bad file would otherwise flush the whole filesystem on every failed read.
+// A read failure is checked by the disk probe instead (see ProbeDisk).
 bool CheckNeedsSyncfs(const char* op) {
     const std::string_view op_name(op);
     return op_name != "preadv" && op_name != "read";
@@ -1423,7 +1425,112 @@ int FileStorage::CheckFilesystem(bool sync_first) const {
         if (root.fd < 0 && fd >= 0) ::close(fd);
         if (ClassifyDiskErrno(err) != DiskErrorAction::kIgnore) return err;
     }
-    return 0;
+    // fstat answers from the inode cache, and a filesystem that is not
+    // writing never shuts down: a disk that fails every read can leave both
+    // up. Only real I/O on the device tells.
+    return ProbeDisk();
+}
+
+int FileStorage::ProbeDisk() const {
+    const auto now = std::chrono::steady_clock::now();
+    if (disk_probed_ && now - last_disk_probe_at_ < kDiskProbeInterval) {
+        return last_disk_probe_err_;
+    }
+    int result = 0;
+    for (const auto& root : disk_roots_) {
+        int err = 0;
+        // One bad spot under the probe file is not a dead disk. The first
+        // probe's file stays open, its block allocated, while the retry runs,
+        // so the retry's file cannot be given the same block. That holds
+        // where fallocate works (XFS, ext4); where it is not supported the
+        // block is allocated by the write, and a write that failed may not
+        // have allocated one.
+        int held_fd = -1;
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            err = test_disk_probe_
+                      ? test_disk_probe_()
+                      : ProbeDiskOnce(root, attempt == 1 ? &held_fd : nullptr);
+            if (ClassifyDiskErrno(err) == DiskErrorAction::kIgnore) {
+                err = 0;
+                break;
+            }
+            LOG(WARNING) << "action=disk_probe_failed, attempt=" << attempt
+                         << ", errno=" << err << " (" << strerror(err)
+                         << "), path=" << root.path;
+        }
+        if (held_fd >= 0) ::close(held_fd);
+        if (err != 0) {
+            result = err;
+            break;
+        }
+    }
+    disk_probed_ = true;
+    last_disk_probe_at_ = now;
+    last_disk_probe_err_ = result;
+    return result;
+}
+
+int FileStorage::ProbeDiskOnce(const DiskRoot& root, int* keep_fd) {
+    constexpr size_t kProbe = 4096;
+    // Through the held fd, so a renamed root is still probed.
+    const int dir_fd = root.fd >= 0 ? root.fd : AT_FDCWD;
+    const char* dir = root.fd >= 0 ? "." : root.path.c_str();
+    int fd =
+        ::openat(dir_fd, dir, O_TMPFILE | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
+    if (fd < 0 && errno == EINVAL) {
+        // No O_DIRECT here (tmpfs, for one): the write and fdatasync still
+        // reach the device; the read-back comes from the page cache.
+        fd = ::openat(dir_fd, dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) return errno;
+    // Allocate the block before writing, so it is this file's for as long
+    // as the caller keeps the fd, whether or not the write gets through.
+    if (::fallocate(fd, 0, 0, kProbe) != 0 && errno != EOPNOTSUPP) {
+        const int err = errno;
+        ::close(fd);
+        return err;
+    }
+    void* raw = nullptr;
+    if (posix_memalign(&raw, kProbe, 2 * kProbe) != 0) {
+        ::close(fd);
+        return 0;  // no evidence about the disk
+    }
+    std::unique_ptr<void, decltype(&std::free)> memory(raw, &std::free);
+    char* out = static_cast<char*>(raw);
+    char* in = out + kProbe;
+    static std::atomic<uint64_t> probes{0};
+    const uint64_t seed =
+        probes.fetch_add(1) ^
+        static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    for (size_t i = 0; i < kProbe; ++i) {
+        out[i] = static_cast<char>((seed >> (i % 8 * 8)) + i);
+    }
+    std::memset(in, 0, kProbe);
+    int err = 0;
+    // A short write or read without an errno is no evidence either way.
+    const ssize_t written = ::pwrite(fd, out, kProbe, 0);
+    if (written < 0) {
+        err = errno;
+    } else if (static_cast<size_t>(written) == kProbe) {
+        if (::fdatasync(fd) != 0) {
+            err = errno;
+        } else {
+            const ssize_t got = ::pread(fd, in, kProbe, 0);
+            if (got < 0) {
+                err = errno;
+            } else if (static_cast<size_t>(got) == kProbe &&
+                       std::memcmp(out, in, kProbe) != 0) {
+                err = EBADMSG;  // the disk returned other data than written
+            }
+        }
+    }
+    if (keep_fd != nullptr) {
+        *keep_fd = fd;
+    } else if (::close(fd) != 0 && err == 0) {
+        err = errno;
+    }
+    return err;
 }
 
 std::optional<FileStorage::DiskFailure> FileStorage::RunFilesystemChecks(
@@ -1450,7 +1557,7 @@ std::optional<FileStorage::DiskFailure> FileStorage::RunFilesystemChecks(
             LOG(WARNING) << "action=disk_error_not_fenced, op=" << failure.op
                          << ", errno=" << failure.err << " ("
                          << strerror(failure.err) << "), check="
-                         << (sync_first ? "syncfs+fstat" : "fstat");
+                         << (sync_first ? "syncfs+fstat+probe" : "fstat+probe");
         }
         MutexLocker locker(&filesystem_check_mutex_);
         if (filesystem_down || !queued_disk_failure_ || disk_fenced_.load()) {

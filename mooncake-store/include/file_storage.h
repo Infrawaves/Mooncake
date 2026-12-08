@@ -786,6 +786,28 @@ class FileStorage {
         queued_disk_failure_;
     // Test-only replacement for CheckFilesystem; returns errno.
     std::function<int(bool sync_first)> test_filesystem_check_;
+    // After fstat finds the filesystem up: write, fdatasync and read back
+    // 4 KiB in each root. A failed probe is retried once on a new file while
+    // the first is still held (so on another block where fallocate works),
+    // and only two failures in a row count. errno of the first root that failed
+    // both, 0 otherwise. Runs at most once per kDiskProbeInterval; within it,
+    // the last result stands. Runs on the thread whose I/O failed, so that
+    // request waits for the probe; a probe that hangs on the device hangs it
+    // too.
+    int ProbeDisk() const;
+    // One probe of `root` in an unnamed O_TMPFILE file with its block
+    // preallocated (O_DIRECT where the filesystem supports it; without it
+    // the read-back comes from the page cache and only the write and
+    // fdatasync reach the device). errno, 0 on success or no evidence. With
+    // `keep_fd`, the file is handed over open instead of closed.
+    static int ProbeDiskOnce(const DiskRoot& root, int* keep_fd = nullptr);
+    static constexpr std::chrono::seconds kDiskProbeInterval{1};
+    // Read and written by the one running filesystem check only.
+    mutable bool disk_probed_ = false;
+    mutable std::chrono::steady_clock::time_point last_disk_probe_at_{};
+    mutable int last_disk_probe_err_ = 0;
+    // Test-only replacement for one ProbeDiskOnce call; returns errno.
+    std::function<int()> test_disk_probe_;
     std::mutex heartbeat_wake_mutex_;
     std::condition_variable heartbeat_wake_cv_;
 };

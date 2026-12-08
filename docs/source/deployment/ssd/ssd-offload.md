@@ -389,6 +389,10 @@ A client fences its SSD tier when a disk call fails in a way that retrying canno
 
 - `ENODEV`, `ENXIO`, `EROFS`, `ESHUTDOWN`: fence at once.
 - `EIO` and similar device errors: check the filesystem first (`syncfs` unless the failed call was a read, then `fstat` on the offload directory), and fence only if the check also fails. A single bad file on a healthy filesystem does not fence.
+  - When `fstat` passes, the client also probes the disk: in the offload directory it writes 4 KiB to an unnamed temporary file (`O_TMPFILE`, block preallocated), runs `fdatasync`, and reads it back with `O_DIRECT`. This catches a disk that fails every read while the filesystem, which is not writing, stays up.
+  - A failed probe is retried once on a second file while the first is still open. On filesystems that support `fallocate` (XFS, ext4) the two probes therefore use different blocks; elsewhere that is not guaranteed. Only two failures in a row fence.
+  - The probe runs at most once per second; failures within that second use the last result. It runs on the thread whose I/O failed, so that request waits for it.
+  - A probe that cannot run or fails for a reason that says nothing about the disk (no `O_TMPFILE` support, `ENOSPC`, `EACCES`) counts as healthy. Without `O_DIRECT` support the read-back comes from the page cache, so only the write and `fdatasync` reach the device.
 - Anything else, including `ENOSPC`: no fence.
 
 After a fence, the client stops reading from and offloading to that disk, hands its queued offload tasks back to the master, and unmounts its `LOCAL_DISK` segment so the master stops handing out its disk replicas. The memory segment and other clients keep working. The fence lasts until the client restarts; the gauge `mooncake_ssd_disk_fenced` is `1` while it holds. Fix or replace the disk, then restart the client. The filesystem check covers the single `storage_filepath` directory; a striped volume behind it is fenced as a whole.

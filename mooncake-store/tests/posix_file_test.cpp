@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <functional>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -961,6 +962,329 @@ TEST_F(PosixFileTest, UringFailedCqeKeepsErrno) {
     iovec iov{buf.data(), buf.size()};
     ASSERT_FALSE(write_only2.vector_read(&iov, 1, 0));
     EXPECT_EQ(write_only2.sys_errno(), EBADF);
+}
+
+// A failed CQE keeps its error class: every read path reports
+// FILE_READ_FAIL and every write path FILE_WRITE_FAIL, not INTERNAL_ERROR,
+// and the errno survives.
+TEST_F(PosixFileTest, UringFailedCqeKeepsFileErrorClass) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+    std::string content(4096, 'r');
+    ASSERT_EQ(pwrite(test_fd, content.data(), content.size(), 0),
+              static_cast<ssize_t>(content.size()));
+    std::array<char, 4096> buf{};
+    const auto reader_on_write_only = [&] {
+        int fd = open(test_filename.c_str(), O_WRONLY);
+        EXPECT_GE(fd, 0);
+        return std::make_unique<UringFile>(test_filename, fd, 32, false);
+    };
+    {
+        auto file = reader_on_write_only();
+        auto r = file->read_aligned(buf.data(), buf.size(), 0);
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+        EXPECT_EQ(file->sys_errno(), EBADF);
+    }
+    {
+        auto file = reader_on_write_only();
+        std::string out;
+        auto r = file->read(out, 16);
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+        EXPECT_EQ(file->sys_errno(), EBADF);
+    }
+    {
+        auto file = reader_on_write_only();
+        iovec iov{buf.data(), buf.size()};
+        auto r = file->vector_read(&iov, 1, 0);
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+        EXPECT_EQ(file->sys_errno(), EBADF);
+    }
+    {
+        auto file = reader_on_write_only();
+        UringFile::ReadDesc desc{buf.data(), buf.size(), 0};
+        auto r = file->batch_read(&desc, 1);
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+        EXPECT_EQ(file->sys_errno(), EBADF);
+    }
+    const auto writer_on_read_only = [&] {
+        int fd = open(test_filename.c_str(), O_RDONLY);
+        EXPECT_GE(fd, 0);
+        auto file = std::make_unique<UringFile>(test_filename, fd, 32, false);
+        file->SetDeleteOnWriteFail(false);  // the fixture owns the file
+        return file;
+    };
+    {
+        auto file = writer_on_read_only();
+        auto r = file->write_aligned(buf.data(), buf.size(), 0);
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), ErrorCode::FILE_WRITE_FAIL);
+        EXPECT_EQ(file->sys_errno(), EBADF);
+    }
+    {
+        auto file = writer_on_read_only();
+        iovec iov{buf.data(), buf.size()};
+        auto r = file->vector_write(&iov, 1, 0);
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), ErrorCode::FILE_WRITE_FAIL);
+        EXPECT_EQ(file->sys_errno(), EBADF);
+    }
+}
+
+TEST(DirectResumeRangeTest, CoversTheRestOnAlignedBoundaries) {
+    using detail::direct_resume_new_bytes;
+    using detail::direct_resume_range;
+    // [0, 8192) stopped after 512 B: re-read [0, 8192), skip 512.
+    auto r = direct_resume_range(0, 8192, 512, 4096);
+    EXPECT_EQ(r.off, 0);
+    EXPECT_EQ(r.len, 8192u);
+    EXPECT_EQ(r.skip, 512u);
+    // Stopped after 2048 B of [4096, 12288): resume at 6144.
+    r = direct_resume_range(4096, 8192, 2048, 4096);
+    EXPECT_EQ(r.off, 4096);
+    EXPECT_EQ(r.len, 8192u);
+    EXPECT_EQ(r.skip, 2048u);
+    // Stopped after 4608 B: the first block is done and is not re-read.
+    r = direct_resume_range(4096, 8192, 4608, 4096);
+    EXPECT_EQ(r.off, 8192);
+    EXPECT_EQ(r.len, 4096u);
+    EXPECT_EQ(r.skip, 512u);
+    // An end off the boundary is rounded up, never down.
+    r = direct_resume_range(0, 4096 + 100, 512, 4096);
+    EXPECT_EQ(r.off, 0);
+    EXPECT_EQ(r.len, 8192u);
+    // 512 B alignment.
+    r = direct_resume_range(1024, 4096, 700, 512);
+    EXPECT_EQ(r.off, 1536);
+    EXPECT_EQ(r.len, 3584u);
+    EXPECT_EQ(r.skip, 188u);
+    // New bytes: none within the delivered prefix, capped at what is left.
+    r = direct_resume_range(0, 8192, 512, 4096);
+    EXPECT_EQ(direct_resume_new_bytes(r, 0, 7680), 0u);
+    EXPECT_EQ(direct_resume_new_bytes(r, 512, 7680), 0u);
+    EXPECT_EQ(direct_resume_new_bytes(r, 1024, 7680), 512u);
+    EXPECT_EQ(direct_resume_new_bytes(r, 8192, 7680), 7680u);
+}
+
+// O_DIRECT reads that complete short before EOF, driven by a completion
+// hook so the stop point is exact. The resumed request must be aligned.
+// read_aligned/write_aligned split requests into 4 KiB chunks below 128 KiB;
+// batch_read submits each descriptor whole.
+class UringDirectResumeTest : public PosixFileTest {
+   protected:
+    static constexpr size_t kFile = 16384;
+
+    void SetUp() override {
+        PosixFileTest::SetUp();
+        if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+        content_.resize(kFile);
+        for (size_t i = 0; i < kFile; ++i)
+            content_[i] = static_cast<char>('A' + i * 7 % 53);
+        ASSERT_EQ(pwrite(test_fd, content_.data(), kFile, 0),
+                  static_cast<ssize_t>(kFile));
+        ASSERT_EQ(fsync(test_fd), 0);
+        direct_fd_ = open(test_filename.c_str(), O_RDONLY | O_DIRECT);
+        if (direct_fd_ < 0) GTEST_SKIP() << "O_DIRECT is unavailable here";
+        void* mem = nullptr;
+        ASSERT_EQ(posix_memalign(&mem, 4096, kFile), 0);
+        mem_.reset(mem);
+    }
+
+    void TearDown() override {
+        UringFile::SetCompletionHookForTest({});
+        PosixFileTest::TearDown();
+    }
+
+    // Completion n (from 1) returns results(n, request, res).
+    void Hook(std::function<int(int, const UringFile::ReadDesc&, int)> f) {
+        UringFile::SetCompletionHookForTest(
+            [this, f](const UringFile::ReadDesc& request, int res) {
+                requests_.push_back(request);
+                return f(static_cast<int>(requests_.size()), request, res);
+            });
+    }
+
+    // Shortens a read completion to `keep` bytes. The kernel has already
+    // filled the whole buffer, so the part claimed undelivered is
+    // overwritten: only a real re-read and copy can bring it back.
+    static int ShortRead(const UringFile::ReadDesc& request, int res,
+                         size_t keep) {
+        if (res < 0 || static_cast<size_t>(res) <= keep) return res;
+        std::memset(static_cast<char*>(request.buf) + keep, kSentinel,
+                    static_cast<size_t>(res) - keep);
+        return static_cast<int>(keep);
+    }
+    static constexpr char kSentinel = '\x7f';
+
+    static bool Aligned(const UringFile::ReadDesc& r) {
+        return reinterpret_cast<uintptr_t>(r.buf) % 4096 == 0 &&
+               r.off % 4096 == 0 && r.len % 4096 == 0;
+    }
+
+    std::string content_;
+    int direct_fd_ = -1;
+    std::unique_ptr<void, decltype(&std::free)> mem_{nullptr, &std::free};
+    std::vector<UringFile::ReadDesc> requests_;
+};
+
+TEST_F(UringDirectResumeTest, ShortReadResumesAlignedWithoutCountingTwice) {
+    UringFile file(test_filename, direct_fd_, 32, true);
+    Hook([](int n, const UringFile::ReadDesc& request, int res) {
+        return n == 1 ? ShortRead(request, res, 512) : res;
+    });
+    auto r = file.read_aligned(mem_.get(), 4096, 4096);
+    ASSERT_TRUE(r) << toString(r.error());
+    EXPECT_EQ(*r, 4096u);
+    EXPECT_EQ(std::string(static_cast<char*>(mem_.get()), 4096),
+              content_.substr(4096, 4096));
+    ASSERT_EQ(requests_.size(), 2u);
+    EXPECT_TRUE(Aligned(requests_[1]));
+    EXPECT_EQ(requests_[1].off, 4096);
+    EXPECT_EQ(requests_[1].len, 4096u);
+    EXPECT_EQ(file.sys_errno(), 0);
+}
+
+TEST_F(UringDirectResumeTest, BatchReadResumesPastACompletedBlock) {
+    UringFile file(test_filename, direct_fd_, 32, true);
+    Hook([](int n, const UringFile::ReadDesc& request, int res) {
+        return n == 1 ? ShortRead(request, res, 4096 + 512) : res;
+    });
+    UringFile::ReadDesc desc{mem_.get(), 8192, 0};
+    ASSERT_TRUE(file.batch_read(&desc, 1));
+    EXPECT_EQ(desc.bytes_read, 8192u);
+    EXPECT_EQ(std::string(static_cast<char*>(mem_.get()), 8192),
+              content_.substr(0, 8192));
+    ASSERT_EQ(requests_.size(), 2u);
+    EXPECT_TRUE(Aligned(requests_[1]));
+    EXPECT_EQ(requests_[1].off, 4096);  // the first block is not re-read
+    EXPECT_EQ(requests_[1].len, 4096u);
+}
+
+TEST_F(UringDirectResumeTest, ResumedReadKeepsTheRealErrno) {
+    UringFile file(test_filename, direct_fd_, 32, true);
+    Hook([](int n, const UringFile::ReadDesc&, int res) {
+        return n == 1 ? std::min(res, 512) : -EIO;
+    });
+    auto r = file.read_aligned(mem_.get(), 4096, 0);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(file.sys_errno(), EIO);
+    ASSERT_EQ(requests_.size(), 2u);
+    EXPECT_TRUE(Aligned(requests_[1]));
+}
+
+TEST_F(UringDirectResumeTest, ReReadWithoutNewBytesFailsWithoutAnErrno) {
+    UringFile file(test_filename, direct_fd_, 32, true);
+    // The re-read returns only the aligned prefix delivered already.
+    Hook([](int, const UringFile::ReadDesc&, int res) {
+        return std::min(res, 512);
+    });
+    auto r = file.read_aligned(mem_.get(), 4096, 0);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(file.sys_errno(), 0);  // nothing failed with an errno
+    EXPECT_EQ(requests_.size(), 2u);
+}
+
+TEST_F(UringDirectResumeTest, ReReadsThatStayShortAreBounded) {
+    UringFile file(test_filename, direct_fd_, 32, true);
+    // Each completion delivers 512 more bytes than the one before.
+    Hook([](int n, const UringFile::ReadDesc& request, int res) {
+        return ShortRead(request, res, 512 * static_cast<size_t>(n));
+    });
+    auto r = file.read_aligned(mem_.get(), 4096, 0);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(requests_.size(), 5u);  // the first read and four re-reads
+    for (size_t i = 1; i < requests_.size(); ++i)
+        EXPECT_TRUE(Aligned(requests_[i])) << i;
+}
+
+TEST_F(UringDirectResumeTest, ShortReadAtEofIsNotResumed) {
+    ASSERT_EQ(ftruncate(test_fd, 4096 + 512), 0);
+    UringFile file(test_filename, direct_fd_, 32, true);
+    Hook([](int, const UringFile::ReadDesc&, int res) { return res; });
+    auto r = file.read_aligned(mem_.get(), 8192, 0);
+    ASSERT_TRUE(r) << toString(r.error());
+    EXPECT_EQ(*r, 4096u + 512u);
+    EXPECT_EQ(requests_.size(), 2u);  // two 4 KiB chunks, no re-read
+}
+
+// An O_DIRECT write cannot be resumed off alignment: it fails without a
+// misaligned resubmission (bucket data files are written buffered, so this
+// is the O_DIRECT offset-allocator path). A short write that stopped on a
+// boundary is resumed and the data lands intact.
+TEST_F(UringDirectResumeTest, DirectShortWriteFailsOffAlignment) {
+    const std::string path =
+        "uring_direct_write_" + std::to_string(getpid()) + ".tmp";
+    std::memcpy(mem_.get(), content_.data(), 4096);
+    {
+        int fd =
+            open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0644);
+        if (fd < 0) GTEST_SKIP() << "O_DIRECT writes are unavailable here";
+        UringFile file(path, fd, 32, true);
+        Hook([](int n, const UringFile::ReadDesc&, int res) {
+            return n == 1 ? std::min(res, 512) : res;
+        });
+        auto w = file.write_aligned(mem_.get(), 4096, 0);
+        ASSERT_FALSE(w);
+        EXPECT_EQ(w.error(), ErrorCode::FILE_WRITE_FAIL);
+        EXPECT_EQ(requests_.size(), 1u);  // no misaligned resubmission
+    }
+
+    // 256 KiB goes out as 32 chunks of 8 KiB, completing in any order. The
+    // chunk at offset 0 is made to stop at 4 KiB, and its second half on
+    // disk is overwritten, so only the resumed write can restore it.
+    constexpr size_t kBig = 256 * 1024;
+    void* raw = nullptr;
+    ASSERT_EQ(posix_memalign(&raw, 4096, kBig), 0);
+    std::unique_ptr<void, decltype(&std::free)> big(raw, &std::free);
+    std::string expected(kBig, '\0');
+    for (size_t i = 0; i < kBig; ++i) expected[i] = static_cast<char>(i % 251);
+    std::memcpy(big.get(), expected.data(), kBig);
+    void* junk_raw = nullptr;
+    ASSERT_EQ(posix_memalign(&junk_raw, 4096, 4096), 0);
+    std::unique_ptr<void, decltype(&std::free)> junk(junk_raw, &std::free);
+    std::memset(junk.get(), kSentinel, 4096);
+    requests_.clear();
+    {
+        int fd =
+            open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0644);
+        ASSERT_GE(fd, 0);
+        int clobber_fd = open(path.c_str(), O_WRONLY | O_DIRECT);
+        ASSERT_GE(clobber_fd, 0);
+        UringFile file(path, fd, 32, true);
+        bool shortened = false;
+        Hook([&](int, const UringFile::ReadDesc& request, int res) {
+            if (shortened || request.off != 0 || request.len != 8192 ||
+                res != 8192) {
+                return res;
+            }
+            shortened = true;
+            EXPECT_EQ(pwrite(clobber_fd, junk.get(), 4096, 4096), 4096);
+            return 4096;
+        });
+        auto w = file.write_aligned(big.get(), kBig, 0);
+        close(clobber_fd);
+        ASSERT_TRUE(shortened);
+        ASSERT_TRUE(w) << toString(w.error());
+        EXPECT_EQ(*w, kBig);
+        ASSERT_EQ(requests_.size(), 33u);
+        EXPECT_TRUE(Aligned(requests_.back()));
+        EXPECT_EQ(requests_.back().off, 4096);
+        EXPECT_EQ(requests_.back().len, 4096u);
+    }
+    UringFile::SetCompletionHookForTest({});
+    std::string on_disk(kBig, '\0');
+    int fd = open(path.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(pread(fd, on_disk.data(), on_disk.size(), 0),
+              static_cast<ssize_t>(kBig));
+    close(fd);
+    unlink(path.c_str());
+    EXPECT_EQ(on_disk, expected);
 }
 
 #if defined(RLIMIT_FSIZE) && defined(SIGXFSZ)
