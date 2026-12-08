@@ -909,8 +909,10 @@ class MasterService {
     /**
      * @brief Stage a PROCESSING MEMORY replica for an existing key. Allocates
      * DRAM via the existing AllocationStrategy, optionally biased toward the
-     * caller's local memory segment via preferred_segments. The new replica is
-     * invisible to readers until NotifyPromotionSuccess flips it to COMPLETE.
+     * caller's local memory segment via preferred_segments. A promotion from
+     * an SSD backup never allocates on the backup holder's host, nor on a
+     * segment whose host is unknown. The new replica is invisible to readers
+     * until NotifyPromotionSuccess flips it to COMPLETE.
      *
      * Only the holder client (the one owning the source LOCAL_DISK replica)
      * is authorized to call this. Other clients receive INVALID_PARAMS.
@@ -1673,9 +1675,12 @@ class MasterService {
     // Pushes an offload mirror for `replica` onto its host client's LocalSSD
     // mailbox. When `mirror_clients` is non-null, the destination client is
     // appended to it on success.
-    // Re-protection. A promotion served from a backup leaves the object with
-    // a DRAM copy only: give it a primary SSD copy and a fresh backup, as a
-    // new put would. Requires the key's lock.
+    // Re-protection of an object promoted while it has no primary SSD copy
+    // (typically read from its backup). From the new DRAM copy: the DRAM
+    // owner's SSD is offered the primary copy, and a backup is queued unless
+    // a readable one on another host than the DRAM owner's is left, which is
+    // refreshed instead. Each part runs whatever the other does. Requires
+    // the key's lock.
     void ReprotectAfterBackupPromotion(const ObjectIdentity& object_id,
                                        ObjectMetadata& metadata,
                                        route::ObjectState& state,
@@ -1691,6 +1696,9 @@ class MasterService {
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr);
+    // The client owning a memory replica's buffer, from the registration
+    // that holds it (not by segment name, which several clients may share).
+    std::optional<UUID> MemoryReplicaOwner(const Replica& replica);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false
