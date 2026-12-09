@@ -1248,15 +1248,6 @@ void SsdBackupCoordinator::RemoveBackupHolder(const UUID& client,
     RequeueRemovedHolderLocked(RemoveHolderLocked(client), now);
 }
 
-std::string SsdBackupCoordinator::GetHost(const UUID& client) const {
-    MutexLocker lock(&mutex_);
-    if (auto hit = hosts_.find(client); hit != hosts_.end()) {
-        return hit->second;
-    }
-    auto cit = clients_.find(client);
-    return cit == clients_.end() ? std::string() : cit->second.host;
-}
-
 void SsdBackupCoordinator::RemoveClient(const UUID& client,
                                         Clock::time_point now) {
     if (!config_.enabled) return;

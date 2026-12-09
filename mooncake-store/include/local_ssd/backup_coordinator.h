@@ -220,9 +220,6 @@ class SsdBackupCoordinator {
     // filled in when a backup descriptor is handed to a reader. Empty when
     // the client has not sent a backup heartbeat to this master yet.
     [[nodiscard]] std::string GetEndpoint(const UUID& client) const;
-    // Physical host of `client` as known here (segment mount or backup
-    // heartbeat); empty when unknown. Safe under a key lock.
-    [[nodiscard]] std::string GetHost(const UUID& client) const;
 
     // Ask the holder of a backup to refresh its LRU time.
     void EnqueueRefresh(const UUID& holder, BackupRefreshItem item);

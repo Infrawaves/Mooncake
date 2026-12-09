@@ -123,10 +123,6 @@ struct PromotionTask {
     // SSD prefetch admission. NotifyPromotionSuccess grants a read lease
     // so the promoted replica survives until the follow-up get.
     bool from_prefetch{false};
-    // The source is an SSD backup (no primary SSD copy at admission): the
-    // DRAM copy is placed on another host and the backup kept as the
-    // object's off-host copy.
-    bool from_backup{false};
 };
 
 }  // namespace mooncake

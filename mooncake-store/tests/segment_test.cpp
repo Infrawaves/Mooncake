@@ -1311,39 +1311,4 @@ TEST_F(SegmentTest, QuerySegments) {
     ASSERT_EQ(capacity, 0);
 }
 
-// Host exclusion for a promotion from an SSD backup: a name is excluded if
-// any of its registrations is on the holder's host or has no known host,
-// since the allocator may pick any registration of the name.
-TEST_F(SegmentTest, SegmentsNotKnownOffHostCoversEveryRegistration) {
-    SegmentManager segment_manager;
-    uintptr_t base = 0x100000000;
-    auto mount = [&](const std::string& name, const std::string& host) {
-        auto segment_access = segment_manager.getSegmentAccess();
-        Segment segment;
-        segment.id = generate_uuid();
-        segment.name = name;
-        segment.size = 1024 * 1024 * 16;
-        segment.base = base;
-        segment.host_id = host;
-        base += segment.size;
-        ASSERT_EQ(segment_access.MountSegment(segment, generate_uuid(),
-                                              client_liveness_),
-                  ErrorCode::OK);
-    };
-    mount("remote", "h_remote");
-    mount("holder", "h_holder");
-    mount("unknown", "");
-    mount("mixed_unknown", "h_remote");
-    mount("mixed_unknown", "");
-    mount("mixed_holder", "h_remote");
-    mount("mixed_holder", "h_holder");
-    mount("remote_twice", "h_remote");
-    mount("remote_twice", "h_other");
-
-    auto allocator_access = segment_manager.getAllocatorAccess();
-    EXPECT_EQ(allocator_access.SegmentsNotKnownOffHost("h_holder"),
-              (std::set<std::string>{"holder", "unknown", "mixed_unknown",
-                                     "mixed_holder"}));
-}
-
 }  // namespace mooncake

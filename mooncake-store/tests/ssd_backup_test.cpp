@@ -3968,8 +3968,6 @@ TEST_F(SsdBackupPromotionTest, PromotesFromBackupHolder) {
     BackupDone(dst, "kp");
     ASSERT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
     ASSERT_TRUE(service_->UnmountLocalDiskSegment(src).has_value());
-    // A third host for the DRAM copy: never the backup holder's own.
-    Mount(c_, "seg_c", 0x300000000);
 
     auto list = service_->GetReplicaList("kp", TenantId::Default());
     ASSERT_TRUE(list.has_value());
@@ -4000,117 +3998,32 @@ TEST_F(SsdBackupMasterTest, PrefetchFallsBackToBackupHolder) {
     EXPECT_TRUE(r.has_value()) << r.error();
 }
 
-// Promotion from a backup: the DRAM copy goes to another host, the backup is
-// kept as the object's off-host copy (refreshed, no new one queued), and the
-// new DRAM owner's SSD gets the primary copy.
-class SsdBackupPromotionReuseTest : public SsdBackupPromotionTest {
-   protected:
-    std::string SegName(const UUID& c) const {
-        return c == a_ ? "seg_a" : (c == b_ ? "seg_b" : "seg_c");
-    }
-    UUID OwnerOf(const std::string& endpoint) const {
-        return endpoint == "seg_a" ? a_ : (endpoint == "seg_b" ? b_ : c_);
-    }
-    // Backup heartbeats from every client: the backup batches dispatched and
-    // the refreshes for `key`, per client.
-    std::pair<size_t, std::vector<UUID>> DrainBackupWork(
-        const std::string& key) {
-        size_t batches = 0;
-        std::vector<UUID> refreshed;
-        last_batches_.clear();
-        for (const UUID& c : {a_, b_, c_}) {
-            auto r = service_->BackupObjectHeartbeat(c, SegName(c), 0, 1 << 30);
-            if (!r.has_value()) continue;
-            batches += r->batches.size();
-            for (const auto& b : r->batches) last_batches_.emplace_back(c, b);
-            for (const auto& item : r->refreshes) {
-                if (item.key == key) refreshed.push_back(c);
-            }
-        }
-        return {batches, refreshed};
-    }
-    std::vector<std::pair<UUID, BackupBatch>> last_batches_;
-    // Put `key` on some client, back it up, then drop the source's DRAM and
-    // SSD so only the backup is left; returns {source, holder}.
-    std::pair<UUID, UUID> BackupOnly(const std::string& key) {
-        const UUID src = Put(key);
-        PrimaryOffload(src, key);
-        UUID holder{};
-        for (const UUID& c : {a_, b_, c_}) {
-            if (c == src || holder != UUID{}) continue;
-            auto r = service_->BackupObjectHeartbeat(c, SegName(c), 0, 1 << 30);
-            if (!r.has_value() || r->batches.empty()) continue;
-            backup_tasks_ = r->batches[0].tasks;
-            EXPECT_TRUE(Register(c, r->batches[0].batch_id));
-            holder = c;
-        }
-        EXPECT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
-        EXPECT_TRUE(service_->UnmountLocalDiskSegment(src).has_value());
-        return {src, holder};
-    }
-    // Run the promotion the read of `key` queues on `holder` up to
-    // AllocStart.
-    tl::expected<PromotionAllocStartResponse, ErrorCode> StartPromotion(
-        const UUID& holder, const std::string& key) {
-        EXPECT_TRUE(
-            service_->GetReplicaList(key, TenantId::Default()).has_value());
-        auto tasks = service_->PromotionObjectHeartbeat(holder);
-        EXPECT_TRUE(tasks.has_value() && tasks->size() == 1);
-        if (!tasks.has_value() || tasks->size() != 1) {
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-        }
-        return service_->PromotionAllocStart(holder, key, TenantId::Default(),
-                                             tasks->at(0).size, {});
-    }
-    void ExpectPromotionFailsKeepingBackup(const UUID& holder,
-                                           const std::string& key) {
-        auto alloc = StartPromotion(holder, key);
-        ASSERT_FALSE(alloc.has_value());
-        EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-        ASSERT_TRUE(
-            service_->NotifyPromotionFailure(holder, key, TenantId::Default())
-                .has_value());
-        EXPECT_EQ(BackupsOf(key), 1u);
-        auto list = service_->GetReplicaList(key, TenantId::Default());
-        ASSERT_TRUE(list.has_value());
-        EXPECT_EQ(CountBackups(*list), 1u);
-    }
-    // Register `backup_tasks_` (the put-time backup task) as written by
-    // `holder`, replacing any backup the object has.
-    bool Register(const UUID& holder, uint64_t batch_id) {
-        std::vector<StorageObjectMetadata> metas(backup_tasks_.size());
-        for (auto& m : metas) {
-            m.data_size = 1024;
-            m.transport_endpoint = "x";
-        }
-        auto done =
-            service_->NotifyBackupDone(holder, batch_id, backup_tasks_, metas);
-        return done.has_value() && done->empty();
-    }
-    std::vector<BackupTaskItem> backup_tasks_;
-    size_t BackupsOf(const std::string& key) {
-        auto bq =
-            service_->BatchGetBackupReplicaList({key}, TenantId::Default());
-        return bq.size() == 1 && bq[0].has_value() ? bq[0]->replicas.size() : 0;
-    }
-};
-
-TEST_F(SsdBackupPromotionReuseTest, KeepsBackupAndOffloadsToNewOwner) {
+// A promotion served from the backup re-protects the object: a primary SSD
+// copy on the new DRAM owner and a new backup on a third client, which
+// replaces the old one (whose holder then sees its copy as orphaned).
+TEST_F(SsdBackupPromotionTest, PromotionFromBackupReprotects) {
     Mount(c_, "seg_c", 0x300000000);
     Heartbeat(c_);
-    const auto [src, holder] = BackupOnly("kr");
-    ASSERT_NE(holder, UUID{});
+    const UUID src = Put("kr");
+    PrimaryOffload(src, "kr");
+    const UUID holder = BackupDoneAnyHolder(src);
     UUID other{};
     for (const UUID& c : {a_, b_, c_}) {
         if (c != src && c != holder) other = c;
     }
-    auto alloc = StartPromotion(holder, "kr");
-    ASSERT_TRUE(alloc.has_value()) << alloc.error();
-    // Never on the holder, even though its DRAM segment has room.
-    EXPECT_EQ(OwnerOf(alloc->memory_descriptor.get_memory_descriptor()
-                          .buffer_descriptor.transport_endpoint_),
-              other);
-    DrainBackupWork("kr");  // whatever the read itself queued
+    // The holder keeps only its SSD, so promotion lands DRAM on `other`:
+    // the offload path (not the F7 conversion) must run.
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(holder), holder).has_value());
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
+    ASSERT_TRUE(service_->UnmountLocalDiskSegment(src).has_value());
+    ASSERT_TRUE(
+        service_->GetReplicaList("kr", TenantId::Default()).has_value());
+    auto tasks = service_->PromotionObjectHeartbeat(holder);
+    ASSERT_TRUE(tasks.has_value() && tasks->size() == 1);
+    ASSERT_TRUE(service_
+                    ->PromotionAllocStart(holder, "kr", TenantId::Default(),
+                                          tasks->at(0).size, {})
+                    .has_value());
     ASSERT_TRUE(
         service_->NotifyPromotionSuccess(holder, "kr", TenantId::Default())
             .has_value());
@@ -4118,190 +4031,8 @@ TEST_F(SsdBackupPromotionReuseTest, KeepsBackupAndOffloadsToNewOwner) {
     ASSERT_TRUE(off.has_value());
     ASSERT_EQ(off->size(), 1u);  // primary SSD copy on the new DRAM owner
     EXPECT_EQ(off->at(0).key, "kr");
-    const auto [batches, refreshed] = DrainBackupWork("kr");
-    EXPECT_EQ(batches, 0u) << "a second backup was queued";
-    EXPECT_EQ(refreshed, std::vector<UUID>{holder});
-    EXPECT_EQ(BackupsOf("kr"), 1u);
-    // The primary copy registers next to the kept backup.
-    StorageObjectMetadata pm;
-    pm.data_size = 1024;
-    pm.transport_endpoint = SegName(other);
-    ASSERT_TRUE(service_->NotifyOffloadSuccess(other, *off, {pm}).has_value());
-    auto d = service_->DescribeSsdBackupsForAdmin({"kr"}, TenantId::Default());
-    EXPECT_NE(d[0].find("primary=" + UuidToString(other)), std::string::npos)
-        << d[0];
-    EXPECT_NE(d[0].find("backup=" + UuidToString(holder)), std::string::npos)
-        << d[0];
-}
-
-// A new DRAM owner without an SSD: the promotion still succeeds, with the
-// kept backup refreshed, no offload task and nothing left pinned.
-TEST_F(SsdBackupPromotionReuseTest, MemoryOnlyOwnerKeepsBackup) {
-    Mount(c_, "seg_c", 0x300000000);
-    Heartbeat(c_);
-    const auto [src, holder] = BackupOnly("km");
-    ASSERT_NE(holder, UUID{});
-    UUID other{};
-    for (const UUID& c : {a_, b_, c_}) {
-        if (c != src && c != holder) other = c;
-    }
-    ASSERT_TRUE(service_->UnmountLocalDiskSegment(other).has_value());
-    auto alloc = StartPromotion(holder, "km");
-    ASSERT_TRUE(alloc.has_value()) << alloc.error();
-    EXPECT_EQ(OwnerOf(alloc->memory_descriptor.get_memory_descriptor()
-                          .buffer_descriptor.transport_endpoint_),
-              other);
-    DrainBackupWork("km");
-    ASSERT_TRUE(
-        service_->NotifyPromotionSuccess(holder, "km", TenantId::Default())
-            .has_value());
-    auto off = service_->OffloadObjectHeartbeat(other, true);
-    EXPECT_TRUE(!off.has_value() || off->empty());
-    const auto [batches, refreshed] = DrainBackupWork("km");
-    EXPECT_EQ(batches, 0u);
-    EXPECT_EQ(refreshed, std::vector<UUID>{holder});
-    EXPECT_EQ(BackupsOf("km"), 1u);
-    // No offload task or pin left behind: the object can be removed.
-    EXPECT_TRUE(service_->Remove("km", TenantId::Default()).has_value());
-}
-
-// The backup is replaced during the promotion: completion follows the
-// backup present then, not the one the promotion read.
-TEST_F(SsdBackupPromotionReuseTest, ReplacedBackupOffHostIsRefreshed) {
-    Mount(c_, "seg_c", 0x300000000);
-    Heartbeat(c_);
-    const auto [src, holder] = BackupOnly("kx");
-    ASSERT_NE(holder, UUID{});
-    UUID other{};
-    for (const UUID& c : {a_, b_, c_}) {
-        if (c != src && c != holder) other = c;
-    }
-    auto alloc = StartPromotion(holder, "kx");
-    ASSERT_TRUE(alloc.has_value()) << alloc.error();
-    // src's SSD is back and now holds the object's backup.
-    ASSERT_TRUE(service_->MountLocalDiskSegment(src, true).has_value());
-    ASSERT_TRUE(service_->ReportSsdCapacity(src, 1 << 30).has_value());
-    ASSERT_TRUE(Register(src, /*batch_id=*/0));
-    DrainBackupWork("kx");
-    ASSERT_TRUE(
-        service_->NotifyPromotionSuccess(holder, "kx", TenantId::Default())
-            .has_value());
-    const auto [batches, refreshed] = DrainBackupWork("kx");
-    EXPECT_EQ(batches, 0u);
-    EXPECT_EQ(refreshed, std::vector<UUID>{src});  // not the replaced holder
-    auto off = service_->OffloadObjectHeartbeat(other, true);
-    ASSERT_TRUE(off.has_value());
-    EXPECT_EQ(off->size(), 1u);
-}
-
-TEST_F(SsdBackupPromotionReuseTest, ReplacedBackupOnDramHostGetsSuccessor) {
-    Mount(c_, "seg_c", 0x300000000);
-    Heartbeat(c_);
-    const auto [src, holder] = BackupOnly("ky");
-    ASSERT_NE(holder, UUID{});
-    UUID other{};
-    for (const UUID& c : {a_, b_, c_}) {
-        if (c != src && c != holder) other = c;
-    }
-    auto alloc = StartPromotion(holder, "ky");
-    ASSERT_TRUE(alloc.has_value()) << alloc.error();
-    // The backup now sits on the new DRAM owner: no off-host copy.
-    ASSERT_TRUE(Register(other, /*batch_id=*/0));
-    DrainBackupWork("ky");
-    ASSERT_TRUE(
-        service_->NotifyPromotionSuccess(holder, "ky", TenantId::Default())
-            .has_value());
-    const auto [batches, refreshed] = DrainBackupWork("ky");
-    EXPECT_TRUE(refreshed.empty());
-    ASSERT_EQ(batches, 1u) << "no off-host successor queued";
-    const auto& [to, batch] = last_batches_.at(0);
-    EXPECT_NE(to, other);
-    EXPECT_EQ(batch.source_client_id, other);
-    ASSERT_EQ(batch.tasks.size(), 1u);
-    EXPECT_EQ(batch.tasks[0].key, "ky");
-}
-
-// Segment names are not unique: the DRAM copy's owner comes from the
-// registration that holds it, not from the last client that registered the
-// name. Here `other` and a client on a fourth host share a segment name, the
-// DRAM copy lands on `other`'s registration, and the backup moves to `other`
-// meanwhile: no off-host copy is left, so a successor must be queued.
-TEST_F(SsdBackupPromotionReuseTest, DramOwnerFromRegistrationNotName) {
-    Mount(c_, "seg_c", 0x300000000);
-    Heartbeat(c_);
-    const auto [src, holder] = BackupOnly("kd");
-    ASSERT_NE(holder, UUID{});
-    UUID other{};
-    for (const UUID& c : {a_, b_, c_}) {
-        if (c != src && c != holder) other = c;
-    }
-    const UUID d{0xd, 0xd};
-    constexpr uintptr_t kDBase = 0x400000000;
-    Mount(d, SegName(other), kDBase, "host_d");  // registered last
-    // New allocations of the name only on `other`'s registration.
-    ASSERT_TRUE(
-        service_->SetSegmentStatus(SegName(other), SegmentStatus::DRAINING)
-            .has_value());
-    auto alloc = StartPromotion(holder, "kd");
-    ASSERT_TRUE(alloc.has_value()) << alloc.error();
-    const auto& buf =
-        alloc->memory_descriptor.get_memory_descriptor().buffer_descriptor;
-    ASSERT_EQ(buf.transport_endpoint_, SegName(other));
-    ASSERT_LT(buf.buffer_address_, kDBase) << "allocated on d's registration";
-    ASSERT_TRUE(Register(other, /*batch_id=*/0));
-    DrainBackupWork("kd");
-    ASSERT_TRUE(
-        service_->NotifyPromotionSuccess(holder, "kd", TenantId::Default())
-            .has_value());
-    const auto [batches, refreshed] = DrainBackupWork("kd");
-    EXPECT_TRUE(refreshed.empty());
-    ASSERT_EQ(batches, 1u) << "no off-host successor queued";
-    const auto [to, batch] = last_batches_.at(0);
-    EXPECT_NE(to, other);
-    EXPECT_EQ(batch.source_client_id, other);
-    // The primary SSD copy is queued on `other` too, not on d.
-    auto d_off = service_->OffloadObjectHeartbeat(d, true);
-    EXPECT_TRUE(!d_off.has_value() || d_off->empty());
-    auto off = service_->OffloadObjectHeartbeat(other, true);
-    ASSERT_TRUE(off.has_value());
-    ASSERT_EQ(off->size(), 1u);
-    EXPECT_EQ(off->at(0).key, "kd");
-    // Re-protection after the new backup's holder leaves reads from the same
-    // DRAM owner.
-    std::vector<StorageObjectMetadata> metas(batch.tasks.size());
-    for (auto& m : metas) {
-        m.data_size = 1024;
-        m.transport_endpoint = "x";
-    }
-    ASSERT_TRUE(
-        service_->NotifyBackupDone(to, batch.batch_id, batch.tasks, metas)
-            .has_value());
-    // src's SSD (unmounted by BackupOnly) comes back to take the re-queued
-    // backup: `to` was the only other off-host target.
-    ASSERT_TRUE(service_->MountLocalDiskSegment(src, true).has_value());
-    ASSERT_TRUE(service_->ReportSsdCapacity(src, 1 << 30).has_value());
-    Heartbeat(src);
-    ASSERT_TRUE(service_->UnmountLocalDiskSegment(to).has_value());
-    DrainBackupWork("kd");
-    ASSERT_EQ(last_batches_.size(), 1u) << "backup not re-queued";
-    EXPECT_EQ(last_batches_[0].second.source_client_id, other);
-}
-
-// No DRAM on any other host: the promotion fails instead of landing on the
-// holder's host, and the backup stays.
-TEST_F(SsdBackupPromotionReuseTest, NoOtherHostFailsAndKeepsBackup) {
-    const auto [src, holder] = BackupOnly("kn");
-    ASSERT_NE(holder, UUID{});
-    ExpectPromotionFailsKeepingBackup(holder, "kn");
-}
-
-// Every client on the holder's host is excluded, not just the holder.
-TEST_F(SsdBackupPromotionReuseTest, ExcludesEveryClientOnHolderHost) {
-    const auto [src, holder] = BackupOnly("ks");
-    ASSERT_NE(holder, UUID{});
-    Mount(c_, "seg_c", 0x300000000, "host_" + SegName(holder));
-    Heartbeat(c_);
-    ExpectPromotionFailsKeepingBackup(holder, "ks");
+    // The old backup on `holder` stays valid meanwhile.
+    EXPECT_EQ(ResidencyFor(holder, "kr"), BackupResidency::kInDram);
 }
 
 // PR #6 review: an object promoted from its primary SSD copy while it has no
@@ -4395,6 +4126,77 @@ TEST_F(SsdBackupRearmTest, PromotionFromPrimaryWithBackupQueuesNothing) {
     auto list = service_->GetReplicaList("kk", TenantId::Default());
     ASSERT_TRUE(list.has_value());
     EXPECT_EQ(CountBackups(*list), 0u);  // DRAM is readable: backup unlisted
+}
+
+// F7/R4: promotion lands DRAM on the backup's own holder. The holder gets a
+// normal primary offload task (its FileStorage drops the local backup entry
+// first and writes a real primary bucket), and a new backup is queued for
+// another host.
+TEST_F(SsdBackupPromotionTest, PromotionOntoHolderOffloadsToHolder) {
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(c_);
+    const UUID src = Put("kh");
+    PrimaryOffload(src, "kh");
+    const UUID holder = BackupDoneAnyHolder(src);
+    UUID other{};
+    for (const UUID& c : {a_, b_, c_}) {
+        if (c != src && c != holder) other = c;
+    }
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(other), other).has_value());
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(src), src).has_value());
+    ASSERT_TRUE(service_->UnmountLocalDiskSegment(src).has_value());
+    ASSERT_TRUE(
+        service_->GetReplicaList("kh", TenantId::Default()).has_value());
+    auto bq = service_->BatchGetBackupReplicaList({"kh"}, TenantId::Default());
+    ASSERT_TRUE(bq[0].has_value());
+    const ReplicaID backup_id = bq[0]->replicas.at(0).id;
+    auto tasks = service_->PromotionObjectHeartbeat(holder);
+    ASSERT_TRUE(tasks.has_value() && tasks->size() == 1);
+    ASSERT_TRUE(service_
+                    ->PromotionAllocStart(holder, "kh", TenantId::Default(),
+                                          tasks->at(0).size, {})
+                    .has_value());
+    ASSERT_TRUE(
+        service_->NotifyPromotionSuccess(holder, "kh", TenantId::Default())
+            .has_value());
+    auto off = service_->OffloadObjectHeartbeat(holder, true);
+    ASSERT_TRUE(off.has_value());
+    ASSERT_EQ(off->size(), 1u);
+    EXPECT_EQ(off->at(0).key, "kh");
+    // The holder registers its new primary copy.
+    StorageObjectMetadata pm;
+    pm.data_size = 1024;
+    pm.transport_endpoint =
+        holder == a_ ? "seg_a" : (holder == b_ ? "seg_b" : "seg_c");
+    ASSERT_TRUE(service_->NotifyOffloadSuccess(holder, *off, {pm}).has_value());
+    auto d = service_->DescribeSsdBackupsForAdmin({"kh"}, TenantId::Default());
+    EXPECT_NE(d[0].find("primary=" + UuidToString(holder)), std::string::npos)
+        << d[0];
+    // Review P2: a late conditional eviction of the old backup (same owner as
+    // the new primary) removes only that replica.
+    auto ev = service_->EvictDiskReplicaIfCurrent(
+        holder, "kh", TenantId::Default(), ReplicaType::LOCAL_DISK, backup_id);
+    ASSERT_TRUE(ev.has_value());
+    EXPECT_TRUE(ev.value());
+    d = service_->DescribeSsdBackupsForAdmin({"kh"}, TenantId::Default());
+    EXPECT_NE(d[0].find("primary=" + UuidToString(holder)), std::string::npos)
+        << d[0];
+    EXPECT_NE(d[0].find("backup=-"), std::string::npos) << d[0];
+    // The new backup goes to the other host.
+    auto resp = Heartbeat(other);
+    ASSERT_EQ(resp.batches.size(), 1u);
+    StorageObjectMetadata meta;
+    meta.data_size = 1024;
+    meta.transport_endpoint = "x";
+    auto done = service_->NotifyBackupDone(other, resp.batches[0].batch_id,
+                                           resp.batches[0].tasks, {meta});
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->empty());
+    d = service_->DescribeSsdBackupsForAdmin({"kh"}, TenantId::Default());
+    EXPECT_NE(d[0].find("backup=" + UuidToString(other)), std::string::npos)
+        << d[0];
+    EXPECT_NE(d[0].find("primary=" + UuidToString(holder)), std::string::npos)
+        << d[0];
 }
 
 // A leaving backup holder: objects whose primary is still in DRAM get a new
