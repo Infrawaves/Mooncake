@@ -1213,11 +1213,21 @@ TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {
     EXPECT_EQ(leased.error(), ErrorCode::OBJECT_HAS_LEASE);
     ASSERT_TRUE(service.Remove("b", TenantId::Default(), /*force=*/true));
 
-    // An abandoned write is reaped after the release timeout.
+    // An abandoned write is reaped after the release timeout. The eviction
+    // thread discards on its own 2 s cadence, which starts with the service
+    // and so lands within microseconds of this write's expiry: poll instead
+    // of sleeping a fixed multiple of it.
     ASSERT_TRUE(service.PutStart(writer, "c", TenantId::Default(), kSize,
                                  DfsOnlyConfig()));
-    std::this_thread::sleep_for(std::chrono::seconds(4));
+    std::this_thread::sleep_for(std::chrono::seconds(2));
     auto reaped = service.GetReplicaList("c", TenantId::Default());
+    // Up to 10 s more; each discard pass is 2 s apart.
+    for (int i = 0; i < 100 && !reaped.has_value() &&
+                    reaped.error() == ErrorCode::REPLICA_IS_NOT_READY;
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        reaped = service.GetReplicaList("c", TenantId::Default());
+    }
     ASSERT_FALSE(reaped.has_value());
     EXPECT_EQ(reaped.error(), ErrorCode::OBJECT_NOT_FOUND);
     auto reuse = service.PutStart(other, "d", TenantId::Default(), kSize,
