@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 #include <string>
 #include <thread>
@@ -71,6 +72,27 @@ class ConcurrentOffloadBackend : public BucketStorageBackend {
    private:
     std::unordered_set<std::string> duplicate_keys_;
     bool fail_write_;
+};
+
+// Records the keys of every primary bucket write.
+class RecordingOffloadBackend : public BucketStorageBackend {
+   public:
+    using BucketStorageBackend::BucketStorageBackend;
+
+    tl::expected<int64_t, ErrorCode> BatchOffload(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch,
+        std::function<ErrorCode(const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&)>
+            complete,
+        EvictionHandler eviction = nullptr) override {
+        std::vector<std::string> keys;
+        for (const auto& [key, _] : batch) keys.push_back(key);
+        written.push_back(std::move(keys));
+        return BucketStorageBackend::BatchOffload(batch, std::move(complete),
+                                                  std::move(eviction));
+    }
+
+    std::vector<std::vector<std::string>> written;
 };
 
 class FileStorageTest : public ::testing::Test {
@@ -490,6 +512,262 @@ class FileStorageTest : public ::testing::Test {
             }
         }
         EXPECT_EQ(persisted_count, capacity_limit ? 2u : 0u);
+        allocator.deallocate(buffer, kValueSize);
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    // A primary offload of a key whose SSD backup on this store is still
+    // being registered (the backup write keeps the key reserved meanwhile).
+    // The primary task must be kept and retried, not NACKed: PR #6 review
+    // r4797796180. Each mode drives real OffloadObjects calls against an
+    // in-process master from inside the backup's registration.
+    enum class BusyMode {
+        kRetriedAfterRegistration,  // retry after the backup resolves
+        kTailCarryKeepsBudget,      // retries interleave with tail carries
+        kRetryLimit,                // still busy after the last retry
+        kTimeBudget,                // budget runs out between calls
+        kDrain,                     // a drain releases the held task
+        // Times come from when a bucket is written, not from the start of
+        // the call (another bucket of the same call can take long):
+        kSlowCallRecordsBusyTime,  // first busy late in a long call
+        kDeadlineWithinCall,       // budget runs out during a call
+    };
+    void RunBusyPrimaryScenario(BusyMode mode) {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created.has_value());
+        auto client = created.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "busy-primary";
+        constexpr size_t kValueSize = 128;
+        void* buffer = allocator.allocate(kValueSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'p', kValueSize);
+        std::vector<Slice> slices{{buffer, kValueSize}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        // A second key, written in its own bucket, for the timing modes.
+        const bool timing = mode == BusyMode::kSlowCallRecordsBusyTime ||
+                            mode == BusyMode::kDeadlineWithinCall;
+        if (timing) {
+            ASSERT_TRUE(client->Put("busy-other", slices, replicate));
+        }
+        std::vector<OffloadTaskItem> drained;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, drained));
+        ASSERT_EQ(drained.size(), timing ? 2u : 1u);
+        std::vector<OffloadTaskItem> tasks, other_tasks;
+        for (const auto& task : drained) {
+            (task.key == key ? tasks : other_tasks).push_back(task);
+        }
+        ASSERT_EQ(tasks.size(), 1u);
+        const auto storage_key =
+            TenantId(tasks[0].tenant_id).MakeScopedKey(tasks[0].key);
+
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/busy_primary";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = timing ? 1 : 10;
+        bucket_config.flush_partial_buckets =
+            mode != BusyMode::kTailCarryKeepsBudget;
+        auto backend =
+            std::make_shared<RecordingOffloadBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        storage.enable_offloading_ = true;
+        if (mode == BusyMode::kTimeBudget || timing) {
+            storage.busy_offload_budget_ = std::chrono::milliseconds(50);
+        }
+        // Makes the first bucket written after it is set take 80 ms.
+        auto slow_first_bucket = [&] {
+            backend->SetBeforeCommitHookForTest([fired = false]() mutable {
+                if (fired) return;
+                fired = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            });
+        };
+
+        // The master still holds the offload task (it was not NACKed) while
+        // an overwrite of the key is refused.
+        auto task_held = [&] {
+            auto upsert = client->Upsert(key, slices, replicate);
+            return !upsert.has_value() &&
+                   upsert.error() == ErrorCode::OBJECT_HAS_REPLICATION_TASK;
+        };
+        auto disk_replicas = [&] {
+            auto query = client->Query(key);
+            EXPECT_TRUE(query.has_value());
+            if (!query) return size_t{0};
+            return static_cast<size_t>(std::count_if(
+                query->replicas.begin(), query->replicas.end(),
+                [](const auto& r) { return r.is_local_disk_replica(); }));
+        };
+        auto busy_retries = [&]() -> std::optional<uint32_t> {
+            auto it = storage.busy_offloads_.find(storage_key);
+            if (it == storage.busy_offloads_.end()) return std::nullopt;
+            return it->second.retries;
+        };
+
+        // The backup of the key, registering while the primary runs.
+        std::string backup_bytes(kValueSize, 'b');
+        std::unordered_map<std::string, std::vector<Slice>> backup_batch{
+            {storage_key, {Slice{backup_bytes.data(), backup_bytes.size()}}}};
+        auto during_registration = [&] {
+            switch (mode) {
+                case BusyMode::kRetriedAfterRegistration:
+                    ASSERT_TRUE(storage.OffloadObjects(tasks));
+                    EXPECT_EQ(busy_retries(), std::optional<uint32_t>(0));
+                    EXPECT_TRUE(task_held());
+                    EXPECT_EQ(disk_replicas(), 0u);
+                    break;
+                case BusyMode::kTailCarryKeepsBudget:
+                    // Call 1 pools the key as a tail; call 2 re-emits it and
+                    // finds it busy. From then on each retry first pools it
+                    // again (no attempt, no count) and then re-emits it.
+                    ASSERT_TRUE(storage.OffloadObjects(tasks));
+                    EXPECT_EQ(busy_retries(), std::nullopt);
+                    EXPECT_EQ(storage.deferred_task_by_storage_key_.size(), 1u);
+                    for (uint32_t retry = 0; retry < 3; ++retry) {
+                        ASSERT_TRUE(storage.OffloadObjects({}));
+                        EXPECT_EQ(busy_retries(),
+                                  std::optional<uint32_t>(retry));
+                        ASSERT_TRUE(storage.OffloadObjects({}));
+                        EXPECT_EQ(busy_retries(),
+                                  std::optional<uint32_t>(retry));
+                        EXPECT_EQ(storage.deferred_task_by_storage_key_.size(),
+                                  1u);
+                        EXPECT_EQ(backend->UngroupedOffloadingObjectsSize(),
+                                  1u);
+                        EXPECT_TRUE(task_held());
+                    }
+                    // Busy at the third retry: given up, nothing kept.
+                    ASSERT_TRUE(storage.OffloadObjects({}));
+                    EXPECT_EQ(busy_retries(), std::nullopt);
+                    EXPECT_TRUE(storage.deferred_task_by_storage_key_.empty());
+                    EXPECT_EQ(backend->UngroupedOffloadingObjectsSize(), 0u);
+                    break;
+                case BusyMode::kRetryLimit:
+                    ASSERT_TRUE(storage.OffloadObjects(tasks));
+                    for (uint32_t retry = 1; retry < 3; ++retry) {
+                        ASSERT_TRUE(storage.OffloadObjects({}));
+                        EXPECT_EQ(busy_retries(),
+                                  std::optional<uint32_t>(retry));
+                        EXPECT_TRUE(task_held());
+                    }
+                    ASSERT_TRUE(storage.OffloadObjects({}));
+                    EXPECT_EQ(busy_retries(), std::nullopt);
+                    break;
+                case BusyMode::kTimeBudget:
+                    ASSERT_TRUE(storage.OffloadObjects(tasks));
+                    EXPECT_EQ(busy_retries(), std::optional<uint32_t>(0));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    // Given up at the start of the call, before any attempt.
+                    ASSERT_TRUE(storage.OffloadObjects({}));
+                    EXPECT_EQ(busy_retries(), std::nullopt);
+                    break;
+                case BusyMode::kDrain:
+                    ASSERT_TRUE(storage.OffloadObjects(tasks));
+                    EXPECT_EQ(busy_retries(), std::optional<uint32_t>(0));
+                    storage.draining_.store(true);
+                    ASSERT_TRUE(storage.Heartbeat());
+                    EXPECT_TRUE(storage.busy_offloads_.empty());
+                    storage.draining_.store(false);
+                    break;
+                case BusyMode::kSlowCallRecordsBusyTime: {
+                    // Whichever bucket goes first takes 80 ms, beyond the
+                    // 50 ms budget, before the key is found busy: its budget
+                    // starts then, and the retry right after this call runs.
+                    slow_first_bucket();
+                    auto both = tasks;
+                    both.insert(both.end(), other_tasks.begin(),
+                                other_tasks.end());
+                    ASSERT_TRUE(storage.OffloadObjects(both));
+                    backend->SetBeforeCommitHookForTest(nullptr);
+                    EXPECT_EQ(busy_retries(), std::optional<uint32_t>(0));
+                    break;
+                }
+                case BusyMode::kDeadlineWithinCall:
+                    ASSERT_TRUE(storage.OffloadObjects(tasks));
+                    EXPECT_EQ(busy_retries(), std::optional<uint32_t>(0));
+                    // In budget when the next call starts, out of it when
+                    // the key's bucket comes up (another bucket of the call
+                    // took the time): given up before being written again.
+                    backend->written.clear();
+                    storage.offload_bucket_hook_for_test_ =
+                        [&](const std::vector<std::string>& keys) {
+                            if (std::find(keys.begin(), keys.end(),
+                                          storage_key) != keys.end()) {
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(80));
+                            }
+                        };
+                    ASSERT_TRUE(storage.OffloadObjects(other_tasks));
+                    storage.offload_bucket_hook_for_test_ = nullptr;
+                    for (const auto& keys : backend->written) {
+                        EXPECT_EQ(
+                            std::find(keys.begin(), keys.end(), storage_key),
+                            keys.end())
+                            << "the expired retry reached the backend";
+                    }
+                    // Given up; the checks after the backup resolves see the
+                    // task released.
+                    EXPECT_EQ(busy_retries(), std::nullopt);
+                    break;
+            }
+        };
+        ASSERT_TRUE(
+            backend
+                ->BatchOffloadBackup(backup_batch,
+                                     [&](const std::vector<std::string>&,
+                                         std::vector<StorageObjectMetadata>&) {
+                                         during_registration();
+                                         return ErrorCode::OK;
+                                     })
+                .has_value());
+
+        // The backup resolved and released the key. No new master task.
+        std::vector<OffloadTaskItem> none;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, none));
+        EXPECT_TRUE(none.empty());
+        ASSERT_TRUE(storage.OffloadObjects({}));
+        EXPECT_TRUE(storage.busy_offloads_.empty());
+        EXPECT_TRUE(storage.deferred_task_by_storage_key_.empty());
+        std::string stored(kValueSize, '\0');
+        std::unordered_map<std::string, Slice> read{
+            {storage_key, {stored.data(), stored.size()}}};
+        ASSERT_TRUE(backend->BatchLoad(read));
+        if (mode == BusyMode::kRetriedAfterRegistration ||
+            mode == BusyMode::kSlowCallRecordsBusyTime) {
+            // The retry took the key over as this store's primary copy.
+            EXPECT_EQ(stored, std::string(kValueSize, 'p'));
+            EXPECT_EQ(disk_replicas(), 1u);
+        } else {
+            // Given up: the master released the task; the backup stays.
+            EXPECT_EQ(stored, backup_bytes);
+            EXPECT_EQ(disk_replicas(), 0u);
+        }
+        EXPECT_FALSE(task_held());
         allocator.deallocate(buffer, kValueSize);
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
@@ -1462,6 +1740,34 @@ TEST_F(FileStorageTest,
 
 TEST_F(FileStorageTest, EmptyHeartbeatFlushesDeferredTail) {
     RunDeferredHeartbeatTailScenario();
+}
+
+TEST_F(FileStorageTest, BusyPrimaryRetriedAfterBackupRegistration) {
+    RunBusyPrimaryScenario(BusyMode::kRetriedAfterRegistration);
+}
+
+TEST_F(FileStorageTest, BusyPrimaryTailCarryKeepsRetryCount) {
+    RunBusyPrimaryScenario(BusyMode::kTailCarryKeepsBudget);
+}
+
+TEST_F(FileStorageTest, BusyPrimaryGivenUpAfterRetryLimit) {
+    RunBusyPrimaryScenario(BusyMode::kRetryLimit);
+}
+
+TEST_F(FileStorageTest, BusyPrimaryGivenUpAfterTimeBudget) {
+    RunBusyPrimaryScenario(BusyMode::kTimeBudget);
+}
+
+TEST_F(FileStorageTest, BusyPrimaryReleasedByDrain) {
+    RunBusyPrimaryScenario(BusyMode::kDrain);
+}
+
+TEST_F(FileStorageTest, BusyPrimaryBudgetStartsWhenFoundBusy) {
+    RunBusyPrimaryScenario(BusyMode::kSlowCallRecordsBusyTime);
+}
+
+TEST_F(FileStorageTest, BusyPrimaryBudgetCheckedBeforeEachBucket) {
+    RunBusyPrimaryScenario(BusyMode::kDeadlineWithinCall);
 }
 
 TEST_F(FileStorageTest, OffloadObjects_capacity_limit_releases_deferred_tasks) {
