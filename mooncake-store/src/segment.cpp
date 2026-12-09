@@ -149,6 +149,31 @@ std::set<std::string> ScopedAllocatorAccess::SegmentsNotKnownOffHost(
     return excluded;
 }
 
+std::set<std::string> ScopedAllocatorAccess::SegmentsNotAllowed(
+    const PlacementConstraint& constraint) const {
+    std::set<std::string> excluded;
+    for (const auto& copy : constraint.must_differ_from) {
+        // An unknown host cannot be avoided: nothing is provably off it.
+        if (copy.host.empty()) {
+            const auto& names = allocator_manager_.getNames();
+            return std::set<std::string>(names.begin(), names.end());
+        }
+        auto off = SegmentsNotKnownOffHost(copy.host);
+        excluded.insert(off.begin(), off.end());
+        // client_by_name_ keeps one owner per name, so this misses a name the
+        // client shares with another client's registration. The host check
+        // above still covers it unless that client has a registration on a
+        // host other than copy.host; exact per-registration owners are not
+        // visible here.
+        if (client_by_name_ != nullptr) {
+            for (const auto& [name, owner] : *client_by_name_) {
+                if (owner == copy.client) excluded.insert(name);
+            }
+        }
+    }
+    return excluded;
+}
+
 StorageUsageSnapshot SegmentManager::GetMemoryUsageSnapshot() const {
     std::shared_lock<std::shared_mutex> lock(segment_mutex_);
     StorageUsageSnapshot snapshot;

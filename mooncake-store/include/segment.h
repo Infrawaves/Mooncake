@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "placement/placement_constraint.h"
 #include "allocation_strategy.h"
 #include "allocator.h"
 #include "rpc_types.h"
@@ -337,6 +338,11 @@ class ScopedAllocatorAccess {
     // that host.
     std::set<std::string> SegmentsNotKnownOffHost(
         const std::string& host_id) const;
+    // As excluded_segments: names an allocation must not use under
+    // `constraint` (placement/placement_constraint.h), i.e. owned by one of
+    // its clients, or not known to be off every one of its hosts.
+    std::set<std::string> SegmentsNotAllowed(
+        const PlacementConstraint& constraint) const;
 
    private:
     const AllocatorManager& allocator_manager_;

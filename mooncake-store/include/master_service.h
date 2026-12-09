@@ -28,6 +28,7 @@
 #include <ylt/util/expected.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "placement/placement_constraint.h"
 #include "allocation_strategy.h"
 #include "background_worker.h"
 #include "client_liveness.h"
@@ -1727,22 +1728,41 @@ class MasterService {
     // readers skip it until the endpoint arrives.
     const Replica* OffHostBackup(const ObjectMetadata& metadata,
                                  const DramPlacement& dram);
-    // Whether a backup on `holder` is placed as dispatch places one: off the
-    // DRAM copy's client and host and off any primary SSD copy's owner and
-    // host, all hosts known.
-    bool BackupPlacementOk(const ObjectMetadata& metadata,
-                           const DramPlacement& dram, const UUID& holder);
-    // The same without a located DRAM copy (none readable): only the primary
-    // SSD copies and the holder's own host are checked.
+    // The copies a backup of this object must not share a machine with: its
+    // DRAM copy (when located) and every primary SSD copy that is complete
+    // or being written (a copy whose owner is unknown is listed with no
+    // client and no host, so the rule cannot pass). Backups are not listed:
+    // a new backup replaces the old one. Dispatch, registration and
+    // re-protection all build the constraint here (see
+    // placement/placement_constraint.h).
+    PlacementConstraint BackupConstraintFor(
+        const ObjectMetadata& metadata,
+        const std::optional<DramPlacement>& dram);
+    // CheckPlacement of a backup on `holder` against BackupConstraintFor.
+    PlacementVerdict BackupPlacement(const ObjectMetadata& metadata,
+                                     const std::optional<DramPlacement>& dram,
+                                     const UUID& holder);
     bool BackupPlacementOk(const ObjectMetadata& metadata,
                            const std::optional<DramPlacement>& dram,
-                           const UUID& holder);
-    // Queue a backup from the DRAM copy, away from its host and from a
-    // primary SSD copy's owner. Nothing when the DRAM host is unknown: the
-    // placement could not be checked.
+                           const UUID& holder) {
+        return BackupPlacement(metadata, dram, holder) ==
+               PlacementVerdict::kAllowed;
+    }
+    // Queue a backup from the DRAM copy, apart from BackupConstraintFor.
+    // Nothing when the DRAM host is unknown: the placement could not be
+    // checked.
     void QueueBackupFromDram(const ObjectIdentity& object_id,
                              const ObjectMetadata& metadata,
                              const DramPlacement& dram);
+    // After the object's copies changed (a promotion committed): keep a
+    // readable backup the rule still allows for the copies present now, and
+    // refresh its LRU when `refresh_kept`; otherwise queue one from the DRAM
+    // copy. The old backup stays until the new one registers and replaces
+    // it. Requires the key's lock.
+    enum class BackupReconcile { kNoDramCopy, kKept, kQueued };
+    BackupReconcile ReconcileBackup(const ObjectIdentity& object_id,
+                                    const ObjectMetadata& metadata,
+                                    bool refresh_kept);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false

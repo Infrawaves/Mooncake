@@ -8778,23 +8778,10 @@ void MasterService::ReprotectAfterBackupPromotion(
             MasterMetricManager::instance().inc_ssd_backup_reprotected();
         }
     }
-    // Backup: a readable backup on a host provably other than the DRAM
-    // owner's is kept and refreshed (an object has at most one: registering
-    // a backup replaces the previous one). Otherwise, including a backup on
-    // the DRAM owner's host or of unknown host, queue a new one from the
-    // DRAM copy; the coordinator places it off the DRAM owner's host, and
-    // once registered it replaces the old one, which is then evicted like
-    // any orphaned backup.
-    const auto dram = CurrentDramPlacement(metadata);
-    if (!dram) return;
-    if (const Replica* backup = OffHostBackup(metadata, *dram)) {
-        ssd_backup_.EnqueueRefresh(
-            *backup->get_local_disk_client_id(),
-            BackupRefreshItem{.tenant_id = object_id.tenant_id.value(),
-                              .key = object_id.user_key});
-        return;
-    }
-    QueueBackupFromDram(object_id, metadata, *dram);
+    // Backup: kept and refreshed if the rule still allows it for the copies
+    // present now, else a new one is queued from the DRAM copy (see
+    // ReconcileBackup).
+    (void)ReconcileBackup(object_id, metadata, /*refresh_kept=*/true);
 }
 
 auto MasterService::CurrentDramPlacement(const ObjectMetadata& metadata)
@@ -8820,7 +8807,6 @@ auto MasterService::CurrentDramPlacement(const ObjectMetadata& metadata)
 
 const Replica* MasterService::OffHostBackup(const ObjectMetadata& metadata,
                                             const DramPlacement& dram) {
-    if (dram.host_id.empty()) return nullptr;
     const Replica* backup = nullptr;
     metadata.VisitReplicas(&Replica::fn_is_local_disk_backup_replica,
                            [&](const Replica& r) {
@@ -8837,59 +8823,61 @@ const Replica* MasterService::OffHostBackup(const ObjectMetadata& metadata,
     return backup;
 }
 
-bool MasterService::BackupPlacementOk(const ObjectMetadata& metadata,
-                                      const DramPlacement& dram,
-                                      const UUID& holder) {
-    return BackupPlacementOk(metadata, std::optional<DramPlacement>(dram),
-                             holder);
-}
-
-bool MasterService::BackupPlacementOk(const ObjectMetadata& metadata,
-                                      const std::optional<DramPlacement>& dram,
-                                      const UUID& holder) {
-    // The rule dispatch follows (QueueBackupFromDram, and the coordinator's
-    // source host + also_avoid): off the DRAM copy's client and host when
-    // there is one, and off a primary SSD copy's owner and host. All hosts
-    // involved must be known.
-    const std::string holder_host = ssd_backup_.GetHost(holder);
-    if (holder_host.empty()) return false;
-    if (dram && (holder == dram->client_id || dram->host_id.empty() ||
-                 holder_host == dram->host_id)) {
-        return false;
-    }
-    bool ok = true;
+PlacementConstraint MasterService::BackupConstraintFor(
+    const ObjectMetadata& metadata, const std::optional<DramPlacement>& dram) {
+    PlacementConstraint constraint;
+    if (dram) constraint.Add({dram->client_id, dram->host_id});
     metadata.VisitReplicas(
         &Replica::fn_is_local_disk_replica, [&](const Replica& r) {
-            if (!ok || !r.is_completed()) return;
+            if (!r.is_completed() && !r.is_processing()) return;
             const auto owner = r.get_local_disk_client_id();
             if (!owner) {
-                ok = false;
+                // An owner that cannot be named cannot be avoided.
+                constraint.Add({UUID{}, std::string()});
                 return;
             }
-            const std::string host = ssd_backup_.GetHost(*owner);
-            ok = !host.empty() && host != holder_host;
+            constraint.Add({*owner, ssd_backup_.GetHost(*owner)});
         });
-    return ok;
+    constraint.Normalize();
+    return constraint;
+}
+
+PlacementVerdict MasterService::BackupPlacement(
+    const ObjectMetadata& metadata, const std::optional<DramPlacement>& dram,
+    const UUID& holder) {
+    return CheckPlacement({holder, ssd_backup_.GetHost(holder)},
+                          BackupConstraintFor(metadata, dram));
 }
 
 void MasterService::QueueBackupFromDram(const ObjectIdentity& object_id,
                                         const ObjectMetadata& metadata,
                                         const DramPlacement& dram) {
     if (dram.host_id.empty()) return;
-    std::optional<UUID> primary_ssd;
-    metadata.VisitReplicas(&Replica::fn_is_local_disk_replica,
-                           [&](const Replica& r) {
-                               if (!primary_ssd && r.is_completed()) {
-                                   primary_ssd = r.get_local_disk_client_id();
-                               }
-                           });
     ssd_backup_.OnPut(
         dram.client_id, dram.host_id,
         BackupTaskItem{.tenant_id = object_id.tenant_id.value(),
                        .key = object_id.user_key,
                        .size = static_cast<int64_t>(metadata.TotalLength()),
                        .version = BackupVersionOf(metadata)},
-        std::chrono::steady_clock::now(), primary_ssd);
+        std::chrono::steady_clock::now(), BackupConstraintFor(metadata, dram));
+}
+
+auto MasterService::ReconcileBackup(const ObjectIdentity& object_id,
+                                    const ObjectMetadata& metadata,
+                                    bool refresh_kept) -> BackupReconcile {
+    const auto dram = CurrentDramPlacement(metadata);
+    if (!dram) return BackupReconcile::kNoDramCopy;
+    if (const Replica* backup = OffHostBackup(metadata, *dram)) {
+        if (refresh_kept) {
+            ssd_backup_.EnqueueRefresh(
+                *backup->get_local_disk_client_id(),
+                BackupRefreshItem{.tenant_id = object_id.tenant_id.value(),
+                                  .key = object_id.user_key});
+        }
+        return BackupReconcile::kKept;
+    }
+    QueueBackupFromDram(object_id, metadata, *dram);
+    return BackupReconcile::kQueued;
 }
 
 std::optional<UUID> MasterService::MemoryReplicaOwner(const Replica& replica) {
@@ -8913,15 +8901,14 @@ void MasterService::RearmBackupAfterPrimaryPromotion(
         })) {
         return;
     }
-    // A backup that still is off-host protection for the new DRAM copy is
-    // kept as is. One that no longer is (the DRAM copy moved onto its host)
-    // or none at all: queue one from the DRAM copy, off its host and the
-    // primary SSD copy's. The old backup stays until the new one registers
-    // and replaces it.
-    const auto dram = CurrentDramPlacement(metadata);
-    if (!dram || OffHostBackup(metadata, *dram) != nullptr) return;
-    QueueBackupFromDram(object_id, metadata, *dram);
-    MasterMetricManager::instance().inc_ssd_backup_rearmed();
+    // A backup the rule still allows for the new DRAM copy is kept as is (the
+    // SSD read that triggered the promotion already refreshed it); one that
+    // is not (the DRAM copy moved onto its host), or none, is replaced from
+    // the DRAM copy.
+    if (ReconcileBackup(object_id, metadata, /*refresh_kept=*/false) ==
+        BackupReconcile::kQueued) {
+        MasterMetricManager::instance().inc_ssd_backup_rearmed();
+    }
 }
 
 void MasterService::RequeueBackupsHeldBy(const UUID& holder,
@@ -8933,7 +8920,6 @@ void MasterService::RequeueBackupsHeldBy(const UUID& holder,
             const auto& md = object.metadata();
             bool held = false;
             const Replica* mem = nullptr;
-            std::optional<UUID> primary_ssd;
             for (const auto& r : md.GetAllReplicas()) {
                 if (r.is_local_disk_backup_replica() &&
                     r.get_local_disk_client_id() == holder) {
@@ -8941,11 +8927,6 @@ void MasterService::RequeueBackupsHeldBy(const UUID& holder,
                 } else if (mem == nullptr && r.is_memory_replica() &&
                            IsReplicaReadable(r)) {
                     mem = &r;
-                } else if (r.is_local_disk_replica()) {
-                    // R5: also a primary that is only temporarily unreadable
-                    // (owner SUSPECTED): it may come back, and the new backup
-                    // must not share its machine then.
-                    primary_ssd = r.get_local_disk_client_id();
                 }
             }
             if (!held || mem == nullptr) continue;
@@ -8963,9 +8944,10 @@ void MasterService::RequeueBackupsHeldBy(const UUID& holder,
                                .size = static_cast<int64_t>(md.TotalLength()),
                                .version = BackupVersionOf(md)},
                 std::chrono::steady_clock::now(),
-                // F3: the new backup must not share a machine with the
-                // primary SSD copy either, when that is not the DRAM owner.
-                primary_ssd);
+                // F3, R5: apart from every primary SSD copy too, including
+                // one whose owner is only SUSPECTED (it may come back). The
+                // source is added by the coordinator, its host looked up.
+                BackupConstraintFor(md, std::nullopt));
             ++requeued;
         }
     });
@@ -10264,8 +10246,10 @@ auto MasterService::PromotionAllocStart(
     // no other room the promotion fails and the SSD copies stay. A backup of
     // unknown host fails it too: its host cannot be avoided, and placing the
     // DRAM copy next to it is what this check is for.
-    std::string avoid_host = from_backup ? holder_host : std::string();
-    if (!from_backup) {
+    PlacementConstraint apart_from;
+    if (from_backup) {
+        apart_from.Add({client_id, holder_host});
+    } else {
         const Replica* backup = nullptr;
         metadata.VisitReplicas(
             &Replica::fn_is_local_disk_backup_replica, [&](const Replica& r) {
@@ -10275,14 +10259,15 @@ auto MasterService::PromotionAllocStart(
             });
         if (backup != nullptr) {
             const auto holder = backup->get_local_disk_client_id();
-            if (!holder) {
-                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-            }
-            avoid_host = ssd_backup_.GetHost(*holder);
-            if (avoid_host.empty()) {
-                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-            }
+            apart_from.Add(
+                {holder.value_or(UUID{}),
+                 holder ? ssd_backup_.GetHost(*holder) : std::string()});
         }
+    }
+    if (std::any_of(apart_from.must_differ_from.begin(),
+                    apart_from.must_differ_from.end(),
+                    [](const ReplicaLocation& l) { return l.host.empty(); })) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
     if (auto grown = accessor.Grow(size); !grown) {
@@ -10310,10 +10295,7 @@ auto MasterService::PromotionAllocStart(
         ScopedAllocatorAccess allocator_access =
             segment_manager_.getAllocatorAccess();
         allocator_snapshot = allocator_access.SnapshotAllocatorManager();
-        if (!avoid_host.empty()) {
-            excluded_segments =
-                allocator_access.SegmentsNotKnownOffHost(avoid_host);
-        }
+        excluded_segments = allocator_access.SegmentsNotAllowed(apart_from);
     }
     auto allocation_result = allocation_strategy_->Allocate(
         allocator_snapshot, size, config.replica_num, preferred_segments,

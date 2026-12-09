@@ -111,9 +111,9 @@ SsdBackupCoordinator::SsdBackupCoordinator(Config config)
 }
 
 bool SsdBackupCoordinator::RemoveTaskFromWaitingSourceLocked(
-    const std::string& sk, int64_t version, const UUID& source,
-    std::optional<UUID> also_avoid, uint64_t group_id, WaitingTaskMeta* meta) {
-    auto sit = sources_.find({source, also_avoid.value_or(UUID{})});
+    const std::string& sk, int64_t version, const SourceKey& source_key,
+    uint64_t group_id, WaitingTaskMeta* meta) {
+    auto sit = sources_.find(source_key);
     if (sit == sources_.end()) return false;
     PendingSource& pending = sit->second;
     // Check forming batch first.
@@ -270,15 +270,66 @@ void SsdBackupCoordinator::ReleaseDispatchedMembersLocked(uint64_t batch_id) {
     dispatched_members_.erase(dmit);
 }
 
+SsdBackupCoordinator::SourceKey SsdBackupCoordinator::MakeSourceKey(
+    const UUID& source, const PlacementConstraint& apart_from) {
+    // The clients identify the constraint: a client's host is a fact looked
+    // up when the batch is placed, not part of what was asked.
+    std::vector<UUID> clients;
+    clients.reserve(apart_from.must_differ_from.size());
+    for (const auto& copy : apart_from.must_differ_from) {
+        if (copy.client != source) clients.push_back(copy.client);
+    }
+    std::sort(clients.begin(), clients.end());
+    clients.erase(std::unique(clients.begin(), clients.end()), clients.end());
+    SourceKey key =
+        std::to_string(source.first) + ":" + std::to_string(source.second);
+    for (const auto& c : clients) {
+        key += "|" + std::to_string(c.first) + ":" + std::to_string(c.second);
+    }
+    return key;
+}
+
+PlacementConstraint SsdBackupCoordinator::ResolveLocked(
+    const UUID& source, const std::string& source_host,
+    const PlacementConstraint& apart_from) const {
+    auto host_for = [&](const UUID& client, const std::string& saved) {
+        if (std::string current = HostOfLocked(client); !current.empty()) {
+            return current;
+        }
+        return saved;
+    };
+    PlacementConstraint resolved;
+    resolved.Add({source, host_for(source, source_host)});
+    for (const auto& copy : apart_from.must_differ_from) {
+        resolved.Add({copy.client, host_for(copy.client, copy.host)});
+    }
+    resolved.Normalize();
+    return resolved;
+}
+
 void SsdBackupCoordinator::OnPut(const UUID& source,
                                  const std::string& source_host,
                                  BackupTaskItem item, Clock::time_point now,
                                  std::optional<UUID> also_avoid) {
+    PlacementConstraint apart_from;
+    if (also_avoid) apart_from.Add({*also_avoid, std::string()});
+    OnPut(source, source_host, std::move(item), now, std::move(apart_from));
+}
+
+void SsdBackupCoordinator::OnPut(const UUID& source,
+                                 const std::string& source_host,
+                                 BackupTaskItem item, Clock::time_point now,
+                                 PlacementConstraint apart_from) {
     if (!config_.enabled || item.size <= 0) return;
-    if (also_avoid && *also_avoid == source) also_avoid.reset();
+    // The source is always added at placement; listing it here too changes
+    // nothing, so it is not part of the key.
+    std::erase_if(apart_from.must_differ_from,
+                  [&](const ReplicaLocation& l) { return l.client == source; });
+    apart_from.Normalize();
+    const SourceKey source_key = MakeSourceKey(source, apart_from);
     MutexLocker lock(&mutex_);
     const std::string sk = ScopedKey(item.tenant_id, item.key);
-    auto& pending = sources_[{source, also_avoid.value_or(UUID{})}];
+    auto& pending = sources_[source_key];
     if (pending.group_id == 0) {
         pending.group_id = next_group_id_++;
     }
@@ -288,9 +339,7 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
     if (auto ait = active_tasks_.find(sk); ait != active_tasks_.end()) {
         const auto& prev = ait->second;
         if (prev.version == item.version) {
-            const bool same_source = (prev.source == source);
-            const bool same_avoid = (prev.also_avoid == also_avoid);
-            if (same_source && same_avoid) {
+            if (prev.source_key == source_key) {
                 ++stats_.dedup_skipped;
                 return;
             }
@@ -299,9 +348,9 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
                 // changed: migrate it to the new source while preserving its
                 // original age/oldest_put.
                 WaitingTaskMeta meta;
-                if (RemoveTaskFromWaitingSourceLocked(
-                        sk, prev.version, prev.source, prev.also_avoid,
-                        prev.group_id, &meta)) {
+                if (RemoveTaskFromWaitingSourceLocked(sk, prev.version,
+                                                      prev.source_key,
+                                                      prev.group_id, &meta)) {
                     migrated_meta = meta;
                 }
             } else if (prev.batch_id != 0 && !prev.delivered) {
@@ -315,36 +364,23 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
                 }
             } else {
                 // Already delivered to a holder: keep deduplicating unless the
-                // old source is gone, the chosen holder violates also_avoid,
-                // or it sits on the new source's own client or host (the DRAM
-                // copy moved there, e.g. by a promotion): such a backup would
-                // be refused at registration, so this task takes over now
-                // instead of waiting for that holder's answer. The old batch
-                // keeps its own reservation; it settles on ACK or timeout.
-                const std::string src_host =
-                    source_host.empty() ? HostOfLocked(source) : source_host;
-                const std::string prev_holder_host = HostOfLocked(prev.holder);
-                const bool holder_on_source_host =
-                    prev.holder == source ||
-                    (!src_host.empty() && prev_holder_host == src_host);
+                // old source is gone or the chosen holder now conflicts with
+                // the new placement (the DRAM copy moved onto its client or
+                // host, e.g. by a promotion, or another copy is there): such
+                // a backup would be refused at registration, so this task
+                // takes over now instead of waiting for that holder's answer.
+                // An unknown host is not a conflict here; registration
+                // checks again. The old batch keeps its own reservation; it
+                // settles on ACK or timeout.
+                const PlacementConstraint now_apart =
+                    ResolveLocked(source, source_host, apart_from);
+                const bool holder_conflicts =
+                    CheckPlacement({prev.holder, HostOfLocked(prev.holder)},
+                                   now_apart) == PlacementVerdict::kConflict;
                 const bool prev_source_alive =
                     hosts_.find(prev.source) != hosts_.end() ||
                     clients_.find(prev.source) != clients_.end();
-                bool holder_violates_avoid = false;
-                if (also_avoid) {
-                    if (prev.holder == *also_avoid) {
-                        holder_violates_avoid = true;
-                    } else if (auto hcit = clients_.find(prev.holder);
-                               hcit != clients_.end()) {
-                        auto ahit = hosts_.find(*also_avoid);
-                        if (ahit != hosts_.end() && !ahit->second.empty() &&
-                            hcit->second.host == ahit->second) {
-                            holder_violates_avoid = true;
-                        }
-                    }
-                }
-                if (prev_source_alive && !holder_violates_avoid &&
-                    !holder_on_source_host) {
+                if (prev_source_alive && !holder_conflicts) {
                     ++stats_.dedup_skipped;
                     return;
                 }
@@ -356,7 +392,7 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
     active_tasks_[sk] = ActiveTask{
         .version = item.version,
         .source = source,
-        .also_avoid = also_avoid,
+        .source_key = source_key,
         .batch_id = 0,
         .group_id = forming_group_id,
         .holder = UUID{},
@@ -364,7 +400,19 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
     };
 
     pending.source = source;
-    pending.also_avoid = also_avoid;
+    // Same key, same clients: keep a host an earlier OnPut knew and this one
+    // does not.
+    for (auto& copy : apart_from.must_differ_from) {
+        if (!copy.host.empty()) continue;
+        for (const auto& known : pending.apart_from.must_differ_from) {
+            if (known.client == copy.client && !known.host.empty()) {
+                copy.host = known.host;
+                break;
+            }
+        }
+    }
+    apart_from.Normalize();
+    pending.apart_from = std::move(apart_from);
     if (pending.items.empty()) {
         pending.first_item_time =
             migrated_meta ? migrated_meta->oldest_put : now;
@@ -439,16 +487,12 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
             << " dropped_batch_keys=" << items.size();
         return;
     }
-    if (pending.also_avoid && pending.avoid_host.empty()) {
-        if (auto hit = hosts_.find(*pending.also_avoid); hit != hosts_.end()) {
-            pending.avoid_host = hit->second;
-        } else if (auto cit = clients_.find(*pending.also_avoid);
-                   cit != clients_.end()) {
-            pending.avoid_host = cit->second.host;
-        }
-    }
-    if (pending.also_avoid && pending.avoid_host.empty()) {
-        // Same fail-closed rule as for the source host.
+    // Every copy the backup must stay apart from needs a known host too:
+    // same fail-closed rule as for the source host.
+    pending.resolved = ResolveLocked(source, pending.host, pending.apart_from);
+    if (std::any_of(pending.resolved.must_differ_from.begin(),
+                    pending.resolved.must_differ_from.end(),
+                    [](const ReplicaLocation& l) { return l.host.empty(); })) {
         ReleaseActiveItemsLocked(items, group_id, 0);
         ++stats_.batches_unknown_host;
         stats_.objects_unplaced += items.size();
@@ -559,6 +603,28 @@ SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
     Clock::time_point now, Clock::time_point oldest_put,
     Clock::time_point since) {
     const UUID& source = pending.source;
+    // Hosts as known now, not when the batch was formed: a deferred or
+    // requeued batch may be placed much later, after a client moved. A host
+    // no longer known (its client was removed) keeps its last known value:
+    // that machine is still avoided. One never known fails the batch closed.
+    PlacementConstraint now_resolved =
+        ResolveLocked(source, pending.host, pending.apart_from);
+    for (auto& copy : now_resolved.must_differ_from) {
+        if (!copy.host.empty()) continue;
+        for (const auto& last : pending.resolved.must_differ_from) {
+            if (last.client == copy.client && !last.host.empty()) {
+                copy.host = last.host;
+                break;
+            }
+        }
+    }
+    pending.resolved = std::move(now_resolved);
+    if (std::any_of(pending.resolved.must_differ_from.begin(),
+                    pending.resolved.must_differ_from.end(),
+                    [](const ReplicaLocation& l) { return l.host.empty(); })) {
+        ++stats_.batches_unknown_host;
+        return PlaceResult::kNoCandidate;
+    }
     bool busy = false;
     auto target = PickBackupClient(pending, bytes, now, &busy);
     if (!target) {
@@ -577,7 +643,7 @@ SsdBackupCoordinator::PlaceResult SsdBackupCoordinator::PlaceBatch(
     info.bytes = bytes;
     info.tasks = batch.tasks.size();
     info.dispatched_at = now;
-    info.source_key = {source, pending.also_avoid.value_or(UUID{})};
+    info.source_key = MakeSourceKey(source, pending.apart_from);
     info.since = since;
     info.oldest_put = oldest_put;
     c.inflight[batch.batch_id] = info;
@@ -678,14 +744,9 @@ bool SsdBackupCoordinator::Eligible(const UUID& id, const Candidate& c,
                                     const PendingSource& pending,
                                     uint64_t batch_bytes, Clock::time_point now,
                                     bool* busy) const {
-    if (id == pending.source) return false;
-    if (c.host.empty() || c.host == pending.host) return false;
-    if (pending.also_avoid) {
-        // Unknown host of the client to avoid: fail closed on that client.
-        if (id == *pending.also_avoid) return false;
-        if (!pending.avoid_host.empty() && c.host == pending.avoid_host)
-            return false;
-    }
+    // The same rule registration applies (NotifyBackupDone): off the
+    // client and host of the source and of every other copy, all known.
+    if (!PlacementAllowed({id, c.host}, pending.resolved)) return false;
     if (c.capacity_bytes <= 0) return false;
     // A batch larger than the whole inflight budget never fits any client:
     // check this before temporary busy conditions (stale / cooldown) so an
@@ -849,7 +910,7 @@ void SsdBackupCoordinator::RequeueBatch(uint64_t old_batch_id,
             ait->second.batch_id == old_batch_id &&
             ait->second.version == item.version) {
             ait->second.source = pending.source;
-            ait->second.also_avoid = pending.also_avoid;
+            ait->second.source_key = info.source_key;
             ait->second.batch_id = 0;
             ait->second.group_id = group_id;
             ait->second.holder = UUID{};
@@ -1282,7 +1343,7 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
     // batches nor the one it is still forming can be read. Counted as
     // dropped (removed).
     for (auto it = sources_.begin(); it != sources_.end();) {
-        if (it->first.first == client) {
+        if (it->second.source == client) {
             while (!it->second.deferred.empty()) {
                 DropDeferredFront(it->second, &stats_.deferred_removed);
             }

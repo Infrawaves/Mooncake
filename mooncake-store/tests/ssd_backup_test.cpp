@@ -23,6 +23,7 @@
 
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
+#include "placement/placement_constraint.h"
 #include "common/network.h"
 #include "local_ssd/backup_coordinator.h"
 #include "master_client.h"
@@ -1055,6 +1056,224 @@ TEST(SsdBackupCoordinatorTest, AlsoAvoidExcludesPrimaryHost) {
     coord.OnPut(src, "", Item("u1"), SsdBackupCoordinator::Clock::now(),
                 unknown);
     EXPECT_EQ(coord.GetStats().batches_unknown_host, before + 1);
+}
+
+// The one placement rule: a shared client or a shared known host is a
+// conflict; otherwise any unknown host means it cannot be shown either way.
+TEST(PlacementConstraintTest, CheckPlacementVerdicts) {
+    const UUID a{1, 1}, b{2, 2}, c{3, 3};
+    PlacementConstraint apart;
+    apart.Add({a, "h1"});
+    apart.Add({b, "h2"});
+    EXPECT_EQ(CheckPlacement({c, "h3"}, apart), PlacementVerdict::kAllowed);
+    EXPECT_EQ(CheckPlacement({c, "h2"}, apart), PlacementVerdict::kConflict);
+    EXPECT_EQ(CheckPlacement({a, "h9"}, apart), PlacementVerdict::kConflict);
+    EXPECT_EQ(CheckPlacement({c, ""}, apart), PlacementVerdict::kUnknown);
+    // A known conflict wins over an unknown host.
+    EXPECT_EQ(CheckPlacement({a, ""}, apart), PlacementVerdict::kConflict);
+    apart.Add({c, ""});
+    EXPECT_EQ(CheckPlacement({UUID{4, 4}, "h4"}, apart),
+              PlacementVerdict::kUnknown);
+    EXPECT_EQ(CheckPlacement({UUID{4, 4}, "h1"}, apart),
+              PlacementVerdict::kConflict);
+    // A copy of unknown owner (zero client, no host) never matches a
+    // candidate by client, not even a zero one: the verdict is unknown.
+    PlacementConstraint unknown_owner;
+    unknown_owner.Add({UUID{}, ""});
+    EXPECT_EQ(CheckPlacement({UUID{}, "h3"}, unknown_owner),
+              PlacementVerdict::kUnknown);
+    EXPECT_EQ(CheckPlacement({c, "h3"}, unknown_owner),
+              PlacementVerdict::kUnknown);
+    // Nothing to stay apart from: only the candidate's own host matters.
+    EXPECT_EQ(CheckPlacement({c, "h3"}, PlacementConstraint{}),
+              PlacementVerdict::kAllowed);
+    EXPECT_EQ(CheckPlacement({c, ""}, PlacementConstraint{}),
+              PlacementVerdict::kUnknown);
+    // Order and duplicates do not matter once normalized.
+    PlacementConstraint x, y;
+    x.Add({a, "h1"});
+    x.Add({b, "h2"});
+    y.Add({b, "h2"});
+    y.Add({a, "h1"});
+    y.Add({a, "h1"});
+    x.Normalize();
+    y.Normalize();
+    EXPECT_EQ(x, y);
+}
+
+// More than one other copy to stay apart from (e.g. two primary SSD copies):
+// dispatch avoids all of them, which a single also_avoid could not express,
+// and every holder it picks passes the same rule registration applies.
+TEST(SsdBackupCoordinatorTest, ConstraintWithSeveralCopiesAvoidsAll) {
+    SsdBackupCoordinator coord(TestConfig());
+    const UUID src{1, 1}, p1{2, 2}, p2{3, 3}, on_p1{4, 4}, on_p2{5, 5},
+        free_c{6, 6};
+    coord.SetClientHost(src, "h1");
+    coord.SetClientHost(p1, "h2");
+    coord.SetClientHost(p2, "h3");
+    coord.OnHeartbeat(on_p1, "h2", "ep_1", 0, 1 << 30);
+    coord.OnHeartbeat(on_p2, "h3", "ep_2", 0, 1 << 30);
+    coord.OnHeartbeat(free_c, "h4", "ep_f", 0, 1 << 30);
+    PlacementConstraint apart;
+    apart.Add({p1, ""});
+    apart.Add({p2, ""});
+    for (int i = 0; i < 20; ++i) {
+        coord.OnPut(src, "", Item("m" + std::to_string(i)),
+                    SsdBackupCoordinator::Clock::now(), apart);
+    }
+    EXPECT_TRUE(
+        coord.OnHeartbeat(on_p1, "h2", "ep_1", 0, 1 << 30).batches.empty());
+    EXPECT_TRUE(
+        coord.OnHeartbeat(on_p2, "h3", "ep_2", 0, 1 << 30).batches.empty());
+    PlacementConstraint full = apart;
+    full.Add({src, "h1"});
+    full.must_differ_from[0].host = "h2";
+    full.must_differ_from[1].host = "h3";
+    size_t got = 0;
+    for (int i = 0; i < 5; ++i) {
+        const auto r = coord.OnHeartbeat(free_c, "h4", "ep_f", 0, 1 << 30);
+        got += r.batches.size();
+        if (!r.batches.empty()) {
+            EXPECT_EQ(CheckPlacement({free_c, coord.GetHost(free_c)}, full),
+                      PlacementVerdict::kAllowed);
+        }
+    }
+    EXPECT_EQ(got, 10u);
+}
+
+// The same rule at dispatch and at registration: whatever holder dispatch
+// picks, CheckPlacement against the source and the other copies allows it.
+TEST(SsdBackupCoordinatorTest, DispatchedHolderAlwaysPassesTheRule) {
+    for (int round = 0; round < 50; ++round) {
+        SCOPED_TRACE(round);
+        SsdBackupCoordinator coord(TestConfig());
+        const UUID src{1, 1}, other{2, 2};
+        const std::string src_host = "h" + std::to_string(round % 3);
+        const std::string other_host = "h" + std::to_string((round / 3) % 3);
+        coord.SetClientHost(src, src_host);
+        coord.SetClientHost(other, other_host);
+        std::vector<std::pair<UUID, std::string>> holders;
+        for (uint64_t i = 0; i < 6; ++i) {
+            holders.push_back(
+                {UUID{10 + i, 10 + i}, "h" + std::to_string((round + i) % 4)});
+            coord.OnHeartbeat(holders.back().first, holders.back().second, "ep",
+                              0, 1 << 30);
+        }
+        PlacementConstraint apart;
+        apart.Add({other, ""});
+        for (int i = 0; i < 2; ++i) {
+            coord.OnPut(src, "", Item("p" + std::to_string(i)),
+                        SsdBackupCoordinator::Clock::now(), apart);
+        }
+        PlacementConstraint full;
+        full.Add({src, src_host});
+        full.Add({other, other_host});
+        for (const auto& [id, host] : holders) {
+            if (!coord.OnHeartbeat(id, host, "ep", 0, 1 << 30)
+                     .batches.empty()) {
+                EXPECT_EQ(CheckPlacement({id, host}, full),
+                          PlacementVerdict::kAllowed)
+                    << host;
+            }
+        }
+    }
+}
+
+// Batches are kept apart per constraint: the same source with different
+// other copies forms separate batches.
+TEST(SsdBackupCoordinatorTest, DifferentConstraintsBatchSeparately) {
+    SsdBackupCoordinator coord(TestConfig());
+    const UUID src{1, 1}, p1{2, 2}, p2{3, 3}, free_c{4, 4};
+    coord.SetClientHost(src, "h1");
+    coord.SetClientHost(p1, "h2");
+    coord.SetClientHost(p2, "h3");
+    coord.OnHeartbeat(free_c, "h4", "ep_f", 0, 1 << 30);
+    PlacementConstraint one, two;
+    one.Add({p1, ""});
+    two.Add({p2, ""});
+    const auto now = SsdBackupCoordinator::Clock::now();
+    coord.OnPut(src, "", Item("a0"), now, one);
+    coord.OnPut(src, "", Item("b0"), now, two);
+    coord.OnPut(src, "", Item("a1"), now, one);  // fills the first batch
+    const auto r = coord.OnHeartbeat(free_c, "h4", "ep_f", 0, 1 << 30);
+    ASSERT_EQ(r.batches.size(), 1u);
+    ASSERT_EQ(r.batches[0].tasks.size(), 2u);
+    EXPECT_EQ(r.batches[0].tasks[0].key.substr(0, 1), "a");
+    EXPECT_EQ(r.batches[0].tasks[1].key.substr(0, 1), "a");
+}
+
+// A waiting batch is checked against the hosts known when it is placed, not
+// those at the time it was formed: here the other copy's client moves onto
+// the only candidate's host while the batch waits, so it is not placed there.
+TEST(SsdBackupCoordinatorTest, WaitingBatchUsesHostsKnownAtPlacement) {
+    auto cfg = TestConfig();
+    cfg.defer_max_age = std::chrono::seconds(600);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, other{2, 2}, b{3, 3};
+    const auto t0 = SsdBackupCoordinator::Clock::now();
+    coord.SetClientHost(src, "h1");
+    coord.SetClientHost(other, "h2");
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);  // full: the batch waits
+    PlacementConstraint apart;
+    apart.Add({other, ""});
+    coord.OnPut(src, "", Item("w0"), t0, apart);
+    coord.OnPut(src, "", Item("w1"), t0, apart);
+    ASSERT_EQ(coord.GetStats().waiting_batches, 1u);
+    coord.SetClientHost(other, "h3");
+    const auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30,
+                                       t0 + std::chrono::seconds(1));
+    EXPECT_TRUE(got.batches.empty());
+    EXPECT_EQ(coord.GetStats().waiting_batches, 0u);
+    EXPECT_EQ(coord.GetStats().deferred_no_candidate, 1u);
+}
+
+// Same when the caller passed non-empty hosts to OnPut (as QueueBackupFromDram
+// does): updated hosts known to the coordinator supersede the saved ones for
+// both the other copy and the DRAM source.
+TEST(SsdBackupCoordinatorTest, WaitingBatchPrefersUpdatedHostsOverSavedOnes) {
+    for (bool move_source : {false, true}) {
+        SCOPED_TRACE(move_source ? "move_source" : "move_other");
+        auto cfg = TestConfig();
+        cfg.defer_max_age = std::chrono::seconds(600);
+        SsdBackupCoordinator coord(cfg);
+        const UUID src{1, 1}, other{2, 2}, b{3, 3};
+        const auto t0 = SsdBackupCoordinator::Clock::now();
+        coord.SetClientHost(src, "h1");
+        coord.SetClientHost(other, "h2");
+        coord.OnHeartbeat(b, "h3", "ep_b", 99, 100, t0);  // full: waits
+        PlacementConstraint apart;
+        apart.Add({other, "h2"});
+        coord.OnPut(src, "h1", Item("w0"), t0, apart);
+        coord.OnPut(src, "h1", Item("w1"), t0, apart);
+        ASSERT_EQ(coord.GetStats().waiting_batches, 1u);
+        coord.SetClientHost(move_source ? src : other, "h3");
+        const auto got = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30,
+                                           t0 + std::chrono::seconds(1));
+        EXPECT_TRUE(got.batches.empty());
+        EXPECT_EQ(coord.GetStats().waiting_batches, 0u);
+        EXPECT_EQ(coord.GetStats().deferred_no_candidate, 1u);
+    }
+}
+
+// A later put of the same constraint that does not know a copy's host keeps
+// the host an earlier put gave, so the batch is still placed off it.
+TEST(SsdBackupCoordinatorTest, LaterPutKeepsKnownHostOfACopy) {
+    SsdBackupCoordinator coord(TestConfig());
+    const UUID src{1, 1}, other{2, 2}, on_other{3, 3}, free_c{4, 4};
+    coord.SetClientHost(src, "h1");  // `other`'s host is known only by caller
+    coord.OnHeartbeat(on_other, "h2", "ep_o", 0, 1 << 30);
+    coord.OnHeartbeat(free_c, "h4", "ep_f", 0, 1 << 30);
+    PlacementConstraint with_host, without_host;
+    with_host.Add({other, "h2"});
+    without_host.Add({other, ""});
+    const auto now = SsdBackupCoordinator::Clock::now();
+    coord.OnPut(src, "", Item("k0"), now, with_host);
+    coord.OnPut(src, "", Item("k1"), now, without_host);  // flushes the batch
+    EXPECT_TRUE(
+        coord.OnHeartbeat(on_other, "h2", "ep_o", 0, 1 << 30).batches.empty());
+    EXPECT_EQ(
+        coord.OnHeartbeat(free_c, "h4", "ep_f", 0, 1 << 30).batches.size(), 1u);
+    EXPECT_EQ(coord.GetStats().batches_unknown_host, 0u);
 }
 
 // F5: once removed, a client is never offered as a target again.
