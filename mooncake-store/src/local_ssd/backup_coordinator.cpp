@@ -315,7 +315,18 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
                 }
             } else {
                 // Already delivered to a holder: keep deduplicating unless the
-                // old source is gone or the chosen holder violates also_avoid.
+                // old source is gone, the chosen holder violates also_avoid,
+                // or it sits on the new source's own client or host (the DRAM
+                // copy moved there, e.g. by a promotion): such a backup would
+                // be refused at registration, so this task takes over now
+                // instead of waiting for that holder's answer. The old batch
+                // keeps its own reservation; it settles on ACK or timeout.
+                const std::string src_host =
+                    source_host.empty() ? HostOfLocked(source) : source_host;
+                const std::string prev_holder_host = HostOfLocked(prev.holder);
+                const bool holder_on_source_host =
+                    prev.holder == source ||
+                    (!src_host.empty() && prev_holder_host == src_host);
                 const bool prev_source_alive =
                     hosts_.find(prev.source) != hosts_.end() ||
                     clients_.find(prev.source) != clients_.end();
@@ -332,7 +343,8 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
                         }
                     }
                 }
-                if (prev_source_alive && !holder_violates_avoid) {
+                if (prev_source_alive && !holder_violates_avoid &&
+                    !holder_on_source_host) {
                     ++stats_.dedup_skipped;
                     return;
                 }
@@ -1246,6 +1258,19 @@ void SsdBackupCoordinator::RemoveBackupHolder(const UUID& client,
     // the source of and its host (for placing them and later re-protection)
     // stay.
     RequeueRemovedHolderLocked(RemoveHolderLocked(client), now);
+}
+
+std::string SsdBackupCoordinator::HostOfLocked(const UUID& client) const {
+    if (auto hit = hosts_.find(client); hit != hosts_.end()) {
+        return hit->second;
+    }
+    auto cit = clients_.find(client);
+    return cit == clients_.end() ? std::string() : cit->second.host;
+}
+
+std::string SsdBackupCoordinator::GetHost(const UUID& client) const {
+    MutexLocker lock(&mutex_);
+    return HostOfLocked(client);
 }
 
 void SsdBackupCoordinator::RemoveClient(const UUID& client,

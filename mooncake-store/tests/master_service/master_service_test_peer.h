@@ -36,6 +36,27 @@ class MasterServiceTestPeer {
     using PromotionTask = mooncake::PromotionTask;
     using NamespaceEvictionResult = MasterService::NamespaceEvictionResult;
 
+    // Make the SSD backup coordinator forget `client` (and its host) while
+    // the master keeps its mounts and replicas: its host is then unknown.
+    static void ForgetBackupClientHostForTesting(MasterService& service,
+                                                 const UUID& client) {
+        service.ssd_backup_.RemoveClient(client);
+    }
+
+    // Drop `client` from the segment manager's owner indexes (its mounts
+    // stay): buffer owner lookups for its segments then find no owner.
+    static void ForgetSegmentOwnerForTesting(MasterService& service,
+                                             const UUID& client) {
+        auto& segments = service.segment_manager_;
+        std::unique_lock<std::shared_mutex> lock(segments.segment_mutex_);
+        segments.client_segments_.erase(client);
+        for (auto it = segments.client_by_name_.begin();
+             it != segments.client_by_name_.end();) {
+            it = it->second == client ? segments.client_by_name_.erase(it)
+                                      : std::next(it);
+        }
+    }
+
     static constexpr auto kDynamicReplicationWindowEntryLimit =
         DynamicReplicationController::kWindowEntryLimit;
     static constexpr auto kMaxPromotionExecutionFailures =

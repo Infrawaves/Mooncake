@@ -196,7 +196,9 @@ class SsdBackupCoordinator {
     bool OnBatchDone(const UUID& client, uint64_t batch_id);
     // Release active-task index entries for one object version if they still
     // belong to `batch_id` (and `holder` when known). Call under the object
-    // lock right after registering the backup replica.
+    // lock once the batch's entry for the object is settled: its backup
+    // registered, or its registration refused (before queueing a successor,
+    // which this entry would otherwise deduplicate).
     void CompleteActiveTask(const std::string& tenant_id,
                             const std::string& key, int64_t version,
                             uint64_t batch_id,
@@ -220,6 +222,9 @@ class SsdBackupCoordinator {
     // filled in when a backup descriptor is handed to a reader. Empty when
     // the client has not sent a backup heartbeat to this master yet.
     [[nodiscard]] std::string GetEndpoint(const UUID& client) const;
+    // Physical host of `client` as known here (segment mount or backup
+    // heartbeat); empty when unknown. Safe under a key lock.
+    [[nodiscard]] std::string GetHost(const UUID& client) const;
 
     // Ask the holder of a backup to refresh its LRU time.
     void EnqueueRefresh(const UUID& holder, BackupRefreshItem item);
@@ -466,6 +471,8 @@ class SsdBackupCoordinator {
     // capacity before any re-queueing runs.
     void ExpireAllLocked(Clock::time_point now);
     uint64_t WaitingBytesLocked() const;
+    // GetHost for a caller holding mutex_.
+    std::string HostOfLocked(const UUID& client) const;
 };
 
 }  // namespace mooncake

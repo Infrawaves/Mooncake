@@ -21,6 +21,9 @@
 #include "types.h"
 
 namespace mooncake {
+namespace test {
+class MasterServiceTestPeer;
+}
 using HostSegmentIndex =
     std::map<std::string, std::map<std::string, std::set<UUID>>>;
 
@@ -328,6 +331,13 @@ class ScopedAllocatorAccess {
 
     std::optional<UUID> GetOwnerClientId(const std::string& segment_name) const;
 
+    // Names of allocatable segments not known to be on a host other than
+    // `host_id`: a name is listed if any of its registrations is on that host
+    // or has no known host. As excluded_segments, keeps an allocation off
+    // that host.
+    std::set<std::string> SegmentsNotKnownOffHost(
+        const std::string& host_id) const;
+
    private:
     const AllocatorManager& allocator_manager_;
     const HostSegmentIndex* segments_by_host_{nullptr};
@@ -374,6 +384,15 @@ class SegmentManager {
         return ScopedAllocatorAccess(allocator_manager_, segments_by_host_,
                                      client_by_name_, segment_mutex_);
     }
+
+    // The client and host of the mounted segment whose registration owns
+    // `buffer` (segment names are not unique, so not looked up by name).
+    // Host empty when the segment did not report one.
+    struct BufferOwner {
+        UUID client_id;
+        std::string host_id;
+    };
+    std::optional<BufferOwner> FindBufferOwner(const AllocatedBuffer& buffer);
 
     /**
      * @brief Return current DRAM usage derived from mounted allocators.
@@ -430,6 +449,7 @@ class SegmentManager {
                                          // ids for allocatable segments
     friend class ScopedSegmentAccess;
     friend class SegmentTest;  // for unit tests
+    friend class test::MasterServiceTestPeer;
 };
 
 class NoFSegmentManager {

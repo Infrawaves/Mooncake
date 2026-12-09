@@ -8466,7 +8466,7 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // erased -- and when that disk replica was the key's only one, the key
     // itself. An owner-id predicate cannot misclassify a concurrent mount,
     // whatever the interleaving.
-    RequeueBackupsHeldBy(client_id);
+    RequeueBackupsHeldBy(client_id, /*holder_dram_stays=*/true);
     ClearLocalDiskHandlesOwnedBy(client_id);
 
     LOG(INFO) << "client_id=" << client_id
@@ -8758,75 +8758,174 @@ void MasterService::ReprotectAfterBackupPromotion(
     route::ObjectState& state, Replica& memory_replica) {
     if (!ssd_backup_.Enabled() || !enable_offload_ || offload_on_evict_ ||
         !memory_replica.is_memory_replica() || !memory_replica.is_completed() ||
-        state.offloading_task ||
-        metadata.HasReplica(&Replica::fn_is_local_disk_replica) ||
-        !metadata.HasReplica(&Replica::fn_is_local_disk_backup_replica)) {
+        metadata.HasReplica(&Replica::fn_is_local_disk_replica)) {
         return;
     }
-    // Same steps as PutEnd: offload to the new DRAM owner's SSD, then queue a
-    // backup elsewhere. The old backup stays until the new one replaces it.
-    // When the DRAM owner is the backup's own holder (promotion's default
-    // bias), that holder writes a real primary bucket; its local backup
-    // mapping for the key is replaced only once that bucket commits
-    // (BucketStorageBackend::BatchOffloadImpl), so a failed write keeps the
-    // backup, and local role, marker, restart and re-registration all match
-    // a primary afterwards.
-    std::vector<UUID> mirror_clients;
-    if (!PushOffloadingQueue(object_id, memory_replica, &mirror_clients)) {
+    // The primary SSD copy and the backup are handled independently, both
+    // from the new DRAM copy and from the replicas present now (not those
+    // at admission: the backup read may have been removed or replaced
+    // meanwhile).
+    //
+    // Primary: offered to the DRAM owner's SSD. A client without an SSD, or
+    // a refused queue, just leaves it without one.
+    if (!state.offloading_task) {
+        std::vector<UUID> mirror_clients;
+        if (PushOffloadingQueue(object_id, memory_replica, &mirror_clients)) {
+            memory_replica.inc_refcnt();
+            state.offloading_task = OffloadingTask{
+                memory_replica.id(), std::chrono::system_clock::now(),
+                std::move(mirror_clients)};
+            MasterMetricManager::instance().inc_ssd_backup_reprotected();
+        }
+    }
+    // Backup: a readable backup on a host provably other than the DRAM
+    // owner's is kept and refreshed (an object has at most one: registering
+    // a backup replaces the previous one). Otherwise, including a backup on
+    // the DRAM owner's host or of unknown host, queue a new one from the
+    // DRAM copy; the coordinator places it off the DRAM owner's host, and
+    // once registered it replaces the old one, which is then evicted like
+    // any orphaned backup.
+    const auto dram = CurrentDramPlacement(metadata);
+    if (!dram) return;
+    if (const Replica* backup = OffHostBackup(metadata, *dram)) {
+        ssd_backup_.EnqueueRefresh(
+            *backup->get_local_disk_client_id(),
+            BackupRefreshItem{.tenant_id = object_id.tenant_id.value(),
+                              .key = object_id.user_key});
         return;
     }
-    memory_replica.inc_refcnt();
-    if (!mirror_clients.empty()) {
-        ssd_backup_.OnPut(
-            mirror_clients[0], std::string(),
-            BackupTaskItem{.tenant_id = object_id.tenant_id.value(),
-                           .key = object_id.user_key,
-                           .size = static_cast<int64_t>(metadata.TotalLength()),
-                           .version = BackupVersionOf(metadata)});
+    QueueBackupFromDram(object_id, metadata, *dram);
+}
+
+auto MasterService::CurrentDramPlacement(const ObjectMetadata& metadata)
+    -> std::optional<DramPlacement> {
+    const Replica* dram = nullptr;
+    metadata.VisitReplicas(&Replica::fn_is_memory_replica,
+                           [&](const Replica& r) {
+                               if (dram == nullptr && IsReplicaReadable(r)) {
+                                   dram = &r;
+                               }
+                           });
+    const AllocatedBuffer* buffer =
+        dram != nullptr ? dram->get_memory_buffer() : nullptr;
+    if (buffer == nullptr) return std::nullopt;
+    auto owner = segment_manager_.FindBufferOwner(*buffer);
+    if (!owner) return std::nullopt;
+    DramPlacement placement{owner->client_id, std::move(owner->host_id)};
+    if (placement.host_id.empty()) {
+        placement.host_id = ssd_backup_.GetHost(placement.client_id);
     }
-    state.offloading_task =
-        OffloadingTask{memory_replica.id(), std::chrono::system_clock::now(),
-                       std::move(mirror_clients)};
-    MasterMetricManager::instance().inc_ssd_backup_reprotected();
+    return placement;
+}
+
+const Replica* MasterService::OffHostBackup(const ObjectMetadata& metadata,
+                                            const DramPlacement& dram) {
+    if (dram.host_id.empty()) return nullptr;
+    const Replica* backup = nullptr;
+    metadata.VisitReplicas(&Replica::fn_is_local_disk_backup_replica,
+                           [&](const Replica& r) {
+                               if (backup == nullptr && IsReplicaReadable(r)) {
+                                   backup = &r;
+                               }
+                           });
+    if (backup == nullptr) return nullptr;
+    const auto holder = backup->get_local_disk_client_id();
+    if (!holder || !HasMountedLocalDiskSegment(*holder) ||
+        !BackupPlacementOk(metadata, dram, *holder)) {
+        return nullptr;
+    }
+    return backup;
+}
+
+bool MasterService::BackupPlacementOk(const ObjectMetadata& metadata,
+                                      const DramPlacement& dram,
+                                      const UUID& holder) {
+    return BackupPlacementOk(metadata, std::optional<DramPlacement>(dram),
+                             holder);
+}
+
+bool MasterService::BackupPlacementOk(const ObjectMetadata& metadata,
+                                      const std::optional<DramPlacement>& dram,
+                                      const UUID& holder) {
+    // The rule dispatch follows (QueueBackupFromDram, and the coordinator's
+    // source host + also_avoid): off the DRAM copy's client and host when
+    // there is one, and off a primary SSD copy's owner and host. All hosts
+    // involved must be known.
+    const std::string holder_host = ssd_backup_.GetHost(holder);
+    if (holder_host.empty()) return false;
+    if (dram && (holder == dram->client_id || dram->host_id.empty() ||
+                 holder_host == dram->host_id)) {
+        return false;
+    }
+    bool ok = true;
+    metadata.VisitReplicas(
+        &Replica::fn_is_local_disk_replica, [&](const Replica& r) {
+            if (!ok || !r.is_completed()) return;
+            const auto owner = r.get_local_disk_client_id();
+            if (!owner) {
+                ok = false;
+                return;
+            }
+            const std::string host = ssd_backup_.GetHost(*owner);
+            ok = !host.empty() && host != holder_host;
+        });
+    return ok;
+}
+
+void MasterService::QueueBackupFromDram(const ObjectIdentity& object_id,
+                                        const ObjectMetadata& metadata,
+                                        const DramPlacement& dram) {
+    if (dram.host_id.empty()) return;
+    std::optional<UUID> primary_ssd;
+    metadata.VisitReplicas(&Replica::fn_is_local_disk_replica,
+                           [&](const Replica& r) {
+                               if (!primary_ssd && r.is_completed()) {
+                                   primary_ssd = r.get_local_disk_client_id();
+                               }
+                           });
+    ssd_backup_.OnPut(
+        dram.client_id, dram.host_id,
+        BackupTaskItem{.tenant_id = object_id.tenant_id.value(),
+                       .key = object_id.user_key,
+                       .size = static_cast<int64_t>(metadata.TotalLength()),
+                       .version = BackupVersionOf(metadata)},
+        std::chrono::steady_clock::now(), primary_ssd);
+}
+
+std::optional<UUID> MasterService::MemoryReplicaOwner(const Replica& replica) {
+    const AllocatedBuffer* buffer = replica.get_memory_buffer();
+    if (buffer == nullptr) return std::nullopt;
+    const auto owner = segment_manager_.FindBufferOwner(*buffer);
+    return owner ? std::optional<UUID>(owner->client_id) : std::nullopt;
 }
 
 void MasterService::RearmBackupAfterPrimaryPromotion(
     const ObjectIdentity& object_id, const ObjectMetadata& metadata,
     const Replica& memory_replica) {
     if (!ssd_backup_.Enabled() || !enable_offload_ || offload_on_evict_ ||
-        !memory_replica.is_memory_replica() || !memory_replica.is_completed() ||
-        metadata.HasReplica(&Replica::fn_is_local_disk_backup_replica)) {
+        !memory_replica.is_memory_replica() || !memory_replica.is_completed()) {
         return;
     }
-    // Only a promotion from the primary SSD copy: the new backup must not
-    // share that copy's machine (as RequeueBackupsHeldBy).
-    std::optional<UUID> primary_ssd;
-    for (const auto& r : metadata.GetAllReplicas()) {
-        if (r.is_local_disk_replica() && r.is_completed()) {
-            primary_ssd = r.get_local_disk_client_id();
-            break;
-        }
+    // Only a promotion from the primary SSD copy (from a backup, see
+    // ReprotectAfterBackupPromotion).
+    if (!metadata.HasReplica([](const Replica& r) {
+            return r.is_local_disk_replica() && r.is_completed();
+        })) {
+        return;
     }
-    if (!primary_ssd) return;
-    std::optional<UUID> source;
-    for (const auto& name : memory_replica.get_segment_names()) {
-        if (!name) continue;
-        auto allocator_access = segment_manager_.getAllocatorAccess();
-        source = allocator_access.GetOwnerClientId(*name);
-        break;
-    }
-    if (!source) return;
-    ssd_backup_.OnPut(
-        *source, std::string(),
-        BackupTaskItem{.tenant_id = object_id.tenant_id.value(),
-                       .key = object_id.user_key,
-                       .size = static_cast<int64_t>(metadata.TotalLength()),
-                       .version = BackupVersionOf(metadata)},
-        std::chrono::steady_clock::now(), primary_ssd);
+    // A backup that still is off-host protection for the new DRAM copy is
+    // kept as is. One that no longer is (the DRAM copy moved onto its host)
+    // or none at all: queue one from the DRAM copy, off its host and the
+    // primary SSD copy's. The old backup stays until the new one registers
+    // and replaces it.
+    const auto dram = CurrentDramPlacement(metadata);
+    if (!dram || OffHostBackup(metadata, *dram) != nullptr) return;
+    QueueBackupFromDram(object_id, metadata, *dram);
     MasterMetricManager::instance().inc_ssd_backup_rearmed();
 }
 
-void MasterService::RequeueBackupsHeldBy(const UUID& holder) {
+void MasterService::RequeueBackupsHeldBy(const UUID& holder,
+                                         bool holder_dram_stays) {
     if (!ssd_backup_.Enabled()) return;
     uint64_t requeued = 0;
     VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
@@ -8850,14 +8949,11 @@ void MasterService::RequeueBackupsHeldBy(const UUID& holder) {
                 }
             }
             if (!held || mem == nullptr) continue;
-            std::optional<UUID> source;
-            for (const auto& name : mem->get_segment_names()) {
-                if (!name) continue;
-                auto allocator_access = segment_manager_.getAllocatorAccess();
-                source = allocator_access.GetOwnerClientId(*name);
-                break;
-            }
-            if (!source || *source == holder) continue;
+            const std::optional<UUID> source = MemoryReplicaOwner(*mem);
+            // The holder's own DRAM copy is a source only while the holder
+            // stays (its SSD alone was unmounted); the coordinator places
+            // the new backup off its host.
+            if (!source || (*source == holder && !holder_dram_stays)) continue;
             ssd_backup_.OnPut(
                 *source, std::string(),
                 BackupTaskItem{.tenant_id = tenant_id.value(),
@@ -9045,15 +9141,64 @@ auto MasterService::NotifyBackupDone(
             ++stale_count;
             continue;
         }
-        const bool conflict =
-            obj_metadata.HasReplica([&client_id](const Replica& rep) {
-                if (!rep.has_local_disk_data()) return false;
-                // Already this client's backup, or never next to its own
-                // primary SSD copy.
-                return rep.get_local_disk_client_id() == client_id;
+        // Placement is checked against the replicas present now, not those
+        // the batch was placed for: the DRAM copy may have moved since (a
+        // late ACK of a timed-out batch, after a promotion).
+        const auto dram = CurrentDramPlacement(obj_metadata);
+        // A readable DRAM copy whose owner cannot be located still counts:
+        // the placement cannot be checked against it.
+        const bool dram_readable =
+            dram || obj_metadata.HasReplica([this](const Replica& r) {
+                return r.is_memory_replica() && IsReplicaReadable(r);
             });
-        if (conflict) {
+        const Replica* registered_backup = nullptr;
+        obj_metadata.VisitReplicas(
+            &Replica::fn_is_local_disk_backup_replica, [&](const Replica& r) {
+                if (registered_backup == nullptr && IsReplicaReadable(r) &&
+                    r.get_local_disk_client_id() &&
+                    HasMountedLocalDiskSegment(*r.get_local_disk_client_id()) &&
+                    BackupPlacementOk(obj_metadata, dram,
+                                      *r.get_local_disk_client_id())) {
+                    registered_backup = &r;
+                }
+            });
+        // Settle this batch's entry, then queue a successor from the DRAM
+        // copy if the object is left without a backup off its host. Done in
+        // this order so the entry does not deduplicate the successor.
+        const auto settle_and_repair = [&] {
+            ssd_backup_.CompleteActiveTask(task.tenant_id, task.key,
+                                           task.version, batch_id, client_id);
+            if (dram && registered_backup == nullptr) {
+                QueueBackupFromDram(object_id, obj_metadata, *dram);
+            }
+        };
+        const auto holds = [&](bool backup) {
+            return obj_metadata.HasReplica([&](const Replica& rep) {
+                return rep.has_local_disk_data() &&
+                       rep.is_local_disk_backup_replica() == backup &&
+                       rep.get_local_disk_client_id() == client_id;
+            });
+        };
+        if (holds(/*backup=*/true) || holds(/*backup=*/false)) {
+            // Already this client's backup (a resent ACK: not refused, its
+            // mapping stays), or never next to its own primary SSD copy
+            // (that copy is left alone). Either way the object may still
+            // lack an off-host backup.
             ++skipped;
+            settle_and_repair();
+            continue;
+        }
+        // Never accept a backup that cannot be proven to avoid all existing
+        // replica hosts, or replace an already valid backup. With no other
+        // replica, a known holder host is sufficient for the first backup.
+        const bool placement_ok =
+            (!dram_readable || dram.has_value()) &&
+            BackupPlacementOk(obj_metadata, dram, client_id);
+        if (!placement_ok || registered_backup != nullptr) {
+            ++skipped;
+            stale.push_back(static_cast<uint32_t>(i));
+            ++stale_count;
+            settle_and_repair();
             continue;
         }
         // A re-protection backup replaces an older backup held elsewhere;
@@ -9213,12 +9358,7 @@ MasterService::ScanSsdBackupCoverageForAdmin() {
                 if (!IsReplicaReadable(r)) continue;
                 std::optional<UUID> owner;
                 if (r.is_memory_replica()) {
-                    for (const auto& name : r.get_segment_names()) {
-                        if (!name) continue;
-                        auto access = segment_manager_.getAllocatorAccess();
-                        owner = access.GetOwnerClientId(*name);
-                        break;
-                    }
+                    owner = MemoryReplicaOwner(r);
                 } else if (r.has_local_disk_data()) {
                     owner = r.get_local_disk_client_id();
                     if (r.is_local_disk_backup_replica()) backup = true;
@@ -9357,12 +9497,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
         if (!segment_name_it.has_value()) {
             continue;
         }
-        std::optional<UUID> client_id;
-        {
-            auto allocator_access = segment_manager_.getAllocatorAccess();
-            client_id =
-                allocator_access.GetOwnerClientId(segment_name_it.value());
-        }
+        // The client whose registration holds the buffer: segment names are
+        // not unique across clients.
+        const std::optional<UUID> client_id = MemoryReplicaOwner(replica);
         if (!client_id) {
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         }
@@ -9373,9 +9510,7 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        auto allocator_access = segment_manager_.getAllocatorAccess();
-        const auto current_owner =
-            allocator_access.GetOwnerClientId(segment_name_it.value());
+        const auto current_owner = MemoryReplicaOwner(replica);
         if (!current_owner || *current_owner != *client_id ||
             !TryGetReadableReplicaDescriptor(replica, source_descriptor)) {
             return tl::make_unexpected(
@@ -9925,7 +10060,8 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
                       .object_size = object_size,
                       .start_time = std::chrono::system_clock::now(),
                       .holder_id = holder_id,
-                      .execution_failures = execution_failures};
+                      .execution_failures = execution_failures,
+                      .from_backup = source->is_local_disk_backup_replica()};
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_admitted();
@@ -10026,7 +10162,8 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
                       .start_time = std::chrono::system_clock::now(),
                       .holder_id = holder_id.value(),
                       .execution_failures = execution_failures,
-                      .from_prefetch = true};
+                      .from_prefetch = true,
+                      .from_backup = source->is_local_disk_backup_replica()};
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     VLOG(1) << "prefetch_task_registered key=" << object_id.user_key
@@ -10059,6 +10196,9 @@ auto MasterService::PromotionAllocStart(
     uint64_t size, const std::vector<std::string>& preferred_segments)
     -> tl::expected<PromotionAllocStartResponse, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    // The holder's host, for a promotion from an SSD backup (see below).
+    // Read first: client_mutex_ is ordered before the guard and key lock.
+    const std::string holder_host = GetClientHostId(client_id);
     const auto record = FindClientRecord(client_id);
     auto serving_guard =
         record ? record->TryAcquireServingGuard() : std::nullopt;
@@ -10110,13 +10250,47 @@ auto MasterService::PromotionAllocStart(
     if (promotion_task->alloc_id != 0) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
+    // From an SSD backup the DRAM copy goes to another host than the
+    // backup's holder (the only client allowed here), so the backup stays
+    // the object's off-host copy. Without the holder's host that cannot be
+    // ensured: fail like a full cluster and keep the backup.
+    const bool from_backup = promotion_task->from_backup;
+    if (from_backup && holder_host.empty()) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    // From the primary SSD copy, the DRAM copy also stays off the host of
+    // the object's registered backup, so that backup keeps protecting it
+    // (no successor to write, no time with both copies on one host). With
+    // no other room the promotion fails and the SSD copies stay. A backup of
+    // unknown host fails it too: its host cannot be avoided, and placing the
+    // DRAM copy next to it is what this check is for.
+    std::string avoid_host = from_backup ? holder_host : std::string();
+    if (!from_backup) {
+        const Replica* backup = nullptr;
+        metadata.VisitReplicas(
+            &Replica::fn_is_local_disk_backup_replica, [&](const Replica& r) {
+                if (backup == nullptr && IsReplicaReadable(r)) {
+                    backup = &r;
+                }
+            });
+        if (backup != nullptr) {
+            const auto holder = backup->get_local_disk_client_id();
+            if (!holder) {
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            }
+            avoid_host = ssd_backup_.GetHost(*holder);
+            if (avoid_host.empty()) {
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            }
+        }
+    }
 
     if (auto grown = accessor.Grow(size); !grown) {
         return tl::make_unexpected(grown.error());
     }
 
     // Allocate a single MEMORY replica via the existing strategy, biased to
-    // the holder's mem segment when possible.
+    // the caller's preferred segments when they are not excluded.
     ReplicateConfig config;
     config.replica_num = 1;
     if (!preferred_segments.empty()) {
@@ -10131,13 +10305,19 @@ auto MasterService::PromotionAllocStart(
     // replica and task state are committed or rolled back.
     serving_guard.reset();
     AllocatorManager allocator_snapshot;
+    std::set<std::string> excluded_segments;
     {
         ScopedAllocatorAccess allocator_access =
             segment_manager_.getAllocatorAccess();
         allocator_snapshot = allocator_access.SnapshotAllocatorManager();
+        if (!avoid_host.empty()) {
+            excluded_segments =
+                allocator_access.SegmentsNotKnownOffHost(avoid_host);
+        }
     }
     auto allocation_result = allocation_strategy_->Allocate(
-        allocator_snapshot, size, config.replica_num, preferred_segments);
+        allocator_snapshot, size, config.replica_num, preferred_segments,
+        excluded_segments);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }

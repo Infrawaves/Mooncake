@@ -730,6 +730,12 @@ class Replica {
         return false;
     }
 
+    // The buffer of a memory replica; nullptr for other kinds.
+    [[nodiscard]] const AllocatedBuffer* get_memory_buffer() const {
+        const auto* data = std::get_if<MemoryReplicaData>(&data_);
+        return data != nullptr ? data->buffer.get() : nullptr;
+    }
+
     [[nodiscard]] size_t get_memory_buffer_size() const {
         if (is_memory_replica()) {
             const auto& mem_data = std::get<MemoryReplicaData>(data_);
