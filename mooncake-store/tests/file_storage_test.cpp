@@ -820,7 +820,7 @@ class FileStorageTest : public ::testing::Test {
                     storage.draining_.store(true);
                     ASSERT_TRUE(storage.Heartbeat());
                     EXPECT_TRUE(storage.busy_offloads_.empty());
-                    storage.draining_.store(false);
+                    // Drain remains latched; PR9 retries actual SSD unmount.
                     break;
                 case BusyMode::kSlowCallRecordsBusyTime: {
                     // Whichever bucket goes first takes 80 ms, beyond the
@@ -876,7 +876,13 @@ class FileStorageTest : public ::testing::Test {
 
         // The backup resolved and released the key. No new master task.
         std::vector<OffloadTaskItem> none;
-        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, none));
+        auto heartbeat = client->OffloadObjectHeartbeat(true, none);
+        if (mode == BusyMode::kDrain) {
+            ASSERT_FALSE(heartbeat);
+            EXPECT_EQ(heartbeat.error(), ErrorCode::SEGMENT_NOT_FOUND);
+        } else {
+            ASSERT_TRUE(heartbeat);
+        }
         EXPECT_TRUE(none.empty());
         ASSERT_TRUE(storage.OffloadObjects({}));
         EXPECT_TRUE(storage.busy_offloads_.empty());
@@ -1353,6 +1359,120 @@ class FileStorageTest : public ::testing::Test {
             if (root.fd >= 0) ::close(root.fd);
             root.fd = -1;
         }
+    }
+
+    // Combined PR5 busy retention + PR9 fencing: one carry item may also
+    // have busy budget metadata. The fence must NACK it only once.
+    void RunFenceBusyCarryRecreationScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        auto& service = master.service()->GetMasterServiceForTest();
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> c_segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        std::unique_ptr<void, decltype(&std::free)> d_segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(c_segment, nullptr);
+        ASSERT_NE(d_segment, nullptr);
+        SimpleAllocator c_allocator(kSegmentSize), d_allocator(kSegmentSize);
+        const auto c_endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        const auto d_endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto c_created =
+            Client::Create(c_endpoint, master.metadata_url(), "tcp",
+                           std::nullopt, master.master_address());
+        auto d_created =
+            Client::Create(d_endpoint, master.metadata_url(), "tcp",
+                           std::nullopt, master.master_address());
+        ASSERT_TRUE(c_created);
+        ASSERT_TRUE(d_created);
+        auto c = *c_created;
+        auto d = *d_created;
+        ASSERT_TRUE(c->MountSegment(c_segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(d->MountSegment(d_segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(c->RegisterLocalMemory(c_allocator.getBase(), kSegmentSize,
+                                           "cpu:0", false, false));
+        ASSERT_TRUE(d->RegisterLocalMemory(d_allocator.getBase(), kSegmentSize,
+                                           "cpu:0", false, false));
+        ASSERT_TRUE(c->MountLocalDiskSegment(true));
+        ASSERT_TRUE(d->MountLocalDiskSegment(true));
+        void* c_data = c_allocator.allocate(128);
+        void* d_data = d_allocator.allocate(128);
+        ASSERT_NE(c_data, nullptr);
+        ASSERT_NE(d_data, nullptr);
+        std::memset(c_data, 'c', 128);
+        std::memset(d_data, 'd', 128);
+        const std::string key = "fence_busy_carry_recreated";
+        ReplicateConfig config_c;
+        config_c.replica_num = 1;
+        config_c.preferred_segments = {c_endpoint};
+        ReplicateConfig config_d = config_c;
+        config_d.preferred_segments = {d_endpoint};
+        std::vector<Slice> c_slices{{c_data, 128}};
+        std::vector<Slice> d_slices{{d_data, 128}};
+        ASSERT_TRUE(c->Put(key, c_slices, config_c));
+        std::vector<OffloadTaskItem> c_tasks;
+        ASSERT_TRUE(c->OffloadObjectHeartbeat(true, c_tasks));
+        ASSERT_EQ(c_tasks.size(), 1u);
+        const auto storage_key =
+            TenantId(c_tasks[0].tenant_id).MakeScopedKey(key);
+        auto has_offload = [&] {
+            auto object = test::MasterServiceTestPeer::ReadObject(
+                service, {TenantId::Default(), key});
+            return object && object->state().offloading_task.has_value();
+        };
+        ASSERT_TRUE(has_offload());
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/fence_busy_carry";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, c, c_endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 2;
+        bucket_config.flush_partial_buckets = false;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        storage.enable_offloading_ = true;
+        ASSERT_TRUE(storage.OffloadObjects(c_tasks));
+        ASSERT_EQ(storage.deferred_task_by_storage_key_.size(), 1u);
+        // Reproduce the valid busy->ordinary carry state. Existing
+        // BusyPrimaryTailCarryKeepsBudget exercises how it arises.
+        storage.busy_offloads_[storage_key] = FileStorage::BusyOffload{
+            c_tasks[0], std::chrono::steady_clock::now(), 0};
+        storage.OnDiskError(ENODEV, "preadv");
+        storage.ApplyDiskFence();
+        ASSERT_FALSE(has_offload());  // first NACK released old generation
+        ASSERT_TRUE(storage.deferred_task_by_storage_key_.empty());
+        ASSERT_TRUE(storage.busy_offloads_.empty());
+
+        // Another request can recreate K after that first NACK. Use a
+        // different healthy client, so C's unmount cannot clear D's task.
+        ASSERT_TRUE(c->Remove(key));
+        ASSERT_TRUE(d->Put(key, d_slices, config_d));
+        std::vector<OffloadTaskItem> d_tasks;
+        ASSERT_TRUE(d->OffloadObjectHeartbeat(true, d_tasks));
+        ASSERT_EQ(d_tasks.size(), 1u);
+        ASSERT_TRUE(has_offload());
+        // Continue the draining half of the same heartbeat. There must be
+        // no old held-task record left to NACK K a second time.
+        ASSERT_TRUE(storage.Heartbeat());
+        EXPECT_TRUE(has_offload()) << "fence NACKed the same carry/busy item "
+                                      "twice and erased D's new task";
+        std::vector<StorageObjectMetadata> nack{
+            StorageObjectMetadata{-1, 0, 0, -1, ""}};
+        EXPECT_TRUE(d->NotifyOffloadSuccess(d_tasks, nack));
+        c_allocator.deallocate(c_data, 128);
+        d_allocator.deallocate(d_data, 128);
+        EXPECT_TRUE(c->UnmountSegment(c_segment.get(), kSegmentSize));
+        EXPECT_TRUE(d->UnmountSegment(d_segment.get(), kSegmentSize));
+        EXPECT_TRUE(c->unregisterLocalMemory(c_allocator.getBase()));
+        EXPECT_TRUE(d->unregisterLocalMemory(d_allocator.getBase()));
     }
 
     struct DiskFenceOutcome {
@@ -3136,6 +3256,13 @@ TEST_F(FileStorageTest, DiskFenceReopensRootWhenHeldFdUnavailable) {
     // a tier-wide fence; the reopened fd is scoped to the check.
     InjectDiskError(file_storage, EIO, "pwritev");
     EXPECT_FALSE(IsDiskFenced(file_storage));
+}
+
+// A carried task that is also a busy retry is one task: the fence NACKs it
+// once, so a later NACK cannot release a new task of the key (all-PR
+// review, P2-1).
+TEST_F(FileStorageTest, DiskFenceDoesNotNackCarriedBusyTwice) {
+    RunFenceBusyCarryRecreationScenario();
 }
 
 // A task carried across a bucket deferral (#3006) is NACKed by the fence:

@@ -754,8 +754,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         if (disk_fenced_.load()) {
             // Not yet in all_bucket_keys, so the sweep below NACKs the rest,
             // except carried keys (this cycle's deferrals and the pool's
-            // carryover in the first bucket): those stay carried, and
-            // ApplyDiskFence NACKs every carried task on the next tick.
+            // carryover in the first bucket) and busy retries: those stay
+            // held, and ApplyDiskFence releases all of them once on the next
+            // tick.
             abort_error = ErrorCode::FILE_WRITE_FAIL;
             break;
         }
@@ -1047,6 +1048,12 @@ void FileStorage::NackOffloadTasks(const std::vector<OffloadTaskItem>& tasks) {
 }
 
 void FileStorage::AbandonDeferredOffloads() {
+    // The pool's keys are re-emitted only by a later OffloadObjects call,
+    // which no longer comes: drop them even with no task left to report.
+    if (auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        bucket_backend->ClearUngroupedOffloadingObjects();
+    }
     if (deferred_task_by_storage_key_.empty() && busy_offloads_.empty()) {
         return;
     }
@@ -1062,10 +1069,6 @@ void FileStorage::AbandonDeferredOffloads() {
     }
     deferred_task_by_storage_key_.clear();
     busy_offloads_.clear();
-    if (auto bucket_backend =
-            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
-        bucket_backend->ClearUngroupedOffloadingObjects();
-    }
     LOG(INFO) << "[OFFLOAD] Releasing " << tasks.size()
               << " held offload task(s): offloading stopped";
     NackOffloadTasks(tasks);
@@ -1169,11 +1172,11 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Ping on the storage heartbeat thread, not here, so the client stays
     // alive for its memory segments. A disk fence latches the same way.
     if (draining_.load()) {
+        UnmountLocalDiskIfPending();
         // Nothing is offloaded while draining: release what is held across
         // calls (also what a tick that was in flight when the drain latched
         // kept) instead of leaving it to the master's task timeout.
         AbandonDeferredOffloads();
-        UnmountLocalDiskIfPending();
         return {};
     }
 
@@ -1603,7 +1606,12 @@ void FileStorage::ApplyDiskFence() {
     // Like DrainLocalDiskSegment: the SSD backup worker stops on draining_,
     // but a paced write or tick wait only notices once woken.
     WakeBackupWorker();
-    NackCarriedOffloadTasks();
+    // No OffloadObjects call follows a fence, so nothing would re-emit the
+    // pool's keys or retry busy tasks; their tasks would pin the source
+    // replicas until the master's TTL reaper. One pass over the carried and
+    // the busy tasks reports each once (the draining branch of the heartbeat
+    // then finds nothing left).
+    AbandonDeferredOffloads();
     if (local_disk_unmounted_) return;  // a drain already deregistered
     // Unmounting drops the master's queue of offload tasks for this store but
     // not the source-replica references those tasks hold, which would pin the
@@ -1613,29 +1621,6 @@ void FileStorage::ApplyDiskFence() {
     auto result = client_->OffloadObjectHeartbeat(false, discarded);
     LOG(INFO) << "action=release_offload_queue, result="
               << (result ? ErrorCode::OK : result.error());
-}
-
-void FileStorage::NackCarriedOffloadTasks() {
-    // No OffloadObjects call follows a fence, so nothing would re-emit the
-    // pool's keys; their carried tasks would pin the source replicas until
-    // the master's TTL reaper. A NACK is handled whether or not the segment
-    // is still mounted.
-    if (auto bucket_backend =
-            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
-        bucket_backend->ClearUngroupedOffloadingObjects();
-    }
-    if (deferred_task_by_storage_key_.empty()) return;
-    std::vector<OffloadTaskItem> tasks;
-    tasks.reserve(deferred_task_by_storage_key_.size());
-    for (const auto& [_, task] : deferred_task_by_storage_key_) {
-        tasks.push_back(task);
-    }
-    deferred_task_by_storage_key_.clear();
-    std::vector<StorageObjectMetadata> nacks(
-        tasks.size(), StorageObjectMetadata{-1, 0, 0, -1, ""});
-    auto result = client_->NotifyOffloadSuccess(tasks, nacks);
-    LOG(INFO) << "action=nack_carried_offload_tasks, count=" << tasks.size()
-              << ", result=" << (result ? ErrorCode::OK : result.error());
 }
 
 void FileStorage::UnmountLocalDiskIfPending() {

@@ -331,9 +331,6 @@ class FileStorage {
     int CheckFilesystem(bool sync_first) const;
     // Heartbeat: latch the drain and hand pending offload work back.
     void ApplyDiskFence();
-    // Heartbeat thread: NACK the tasks carried for the backend's ungrouped
-    // pool and drop the pool (see deferred_task_by_storage_key_).
-    void NackCarriedOffloadTasks();
     // Heartbeat, while draining_: unmount until the master acknowledges it
     // (the master treats an already-unmounted segment as success).
     void UnmountLocalDiskIfPending();
@@ -448,9 +445,10 @@ class FileStorage {
     // Report `tasks` to the master as not offloaded (data_size = -1), so it
     // releases their offloading tasks and source refcounts.
     void NackOffloadTasks(const std::vector<OffloadTaskItem>& tasks);
-    // Give up every task held across calls (carried tails and busy retries),
-    // e.g. once a drain stopped offloading: NACK them and clear the
-    // backend's ungrouped pool with them.
+    // Give up every task held across calls (carried tails and busy retries)
+    // once a drain or a disk fence stopped offloading: NACK each task once
+    // (a busy retry waiting as a carried tail is one task) and clear the
+    // backend's ungrouped pool. Heartbeat thread only.
     void AbandonDeferredOffloads();
 
     mutable Mutex offloading_mutex_;
