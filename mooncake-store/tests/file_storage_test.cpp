@@ -19,6 +19,7 @@
 #include "client_metric.h"
 #include "common/network.h"
 #include "file_storage.h"
+#include "master_service/master_service_test_peer.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
 #include "test_server_helpers.h"
@@ -410,6 +411,80 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(client->OffloadObjectHeartbeat(true, remaining));
         EXPECT_TRUE(remaining.empty());
         EXPECT_TRUE(client->Upsert("heartbeat-tail", slices, replicate));
+    }
+
+    // The primary SSD offload reads its source through FileStorage's own
+    // query, which must not count as a foreground read on the master
+    // (refresh_disk_on_evict); a later client query does.
+    void RunPrimaryOffloadLeavesUserReadUnmarkedScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        test::MasterServiceTestPeer peer(
+            master.service()->GetMasterServiceForTest());
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = created.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+        void* buffer = allocator.allocate(128);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'u', 128);
+        std::vector<Slice> slices{{buffer, 128}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        const std::string key = "offload-not-user-read";
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        ASSERT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(false));
+
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/offload_not_user_read";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 10;
+        bucket_config.flush_partial_buckets = false;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(storage.RegisterLocalMemory());
+        storage.enable_offloading_ = true;
+        // The first tick defers the lone key; the second writes it.
+        ASSERT_TRUE(storage.Heartbeat());
+        ASSERT_TRUE(storage.Heartbeat());
+        ASSERT_TRUE(storage.deferred_task_by_storage_key_.empty());
+
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(false))
+            << "the primary offload's source query counted as a user read";
+
+        // Control: a client read through the ordinary query marks it.
+        auto query = client->Query(key);
+        ASSERT_TRUE(query);
+        EXPECT_EQ(1u,
+                  std::count_if(query->replicas.begin(), query->replicas.end(),
+                                [](const auto& replica) {
+                                    return replica.is_local_disk_replica();
+                                }))
+            << "the offload did not land";
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(true));
     }
 
     void RunDeferredOffloadFailureScenario(bool capacity_limit) {
@@ -951,6 +1026,72 @@ class FileStorageTest : public ::testing::Test {
                              const std::vector<int64_t>& sizes) {
         return fileStorage.AllocateBatch(keys, sizes,
                                          *fileStorage.client_buffer_allocator_);
+    }
+
+    void RunOrdinaryRestoreCapacityRecovery(bool refresh) {
+        constexpr size_t kValueSize = 16 * 1024;
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + (refresh ? "/refresh" : "/plain");
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.local_buffer_size = 4 * kValueSize;
+        config.use_uring = false;
+        config.client_buffer_gc_ttl_ms = 60000;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, nullptr, "localhost:9003");
+        BucketBackendConfig bucket_config;
+        bucket_config.eviction_policy = BucketEvictionPolicy::LRU;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());  // No background workers or automatic GC.
+
+        const std::vector<std::string> keys = {"a", "b", "c", "d"};
+        std::vector<std::string> values(keys.size(),
+                                        std::string(kValueSize, '\0'));
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            for (size_t j = 0; j < kValueSize; ++j) {
+                values[i][j] = static_cast<char>((i + j) % 251);
+            }
+            batch.emplace(keys[i],
+                          std::vector<Slice>{{values[i].data(), kValueSize}});
+        }
+        ASSERT_TRUE(backend->BatchOffload(batch, nullptr));
+
+        // A live restore retains three quarters of the ordinary arena.
+        auto held = storage.BatchGet({"a", "b", "c"},
+                                     {kValueSize, kValueSize, kValueSize});
+        ASSERT_TRUE(held);
+        ASSERT_EQ(held->pointers.size(), 3u);
+        if (refresh) EXPECT_EQ(backend->RefreshKeys(keys), keys.size());
+
+        // One allocation fits, the second does not. Failure must give back
+        // that partial allocation without reclaiming the live restore.
+        auto failed = storage.BatchGet({"a", "d"}, {kValueSize, kValueSize});
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error(), ErrorCode::BUFFER_OVERFLOW);
+        for (size_t i = 0; i < held->pointers.size(); ++i) {
+            EXPECT_EQ(std::string(reinterpret_cast<char*>(held->pointers[i]),
+                                  kValueSize),
+                      values[i]);
+        }
+        EXPECT_TRUE(storage.ReleaseBuffer(held->batch_id));
+        EXPECT_FALSE(storage.ReleaseBuffer(held->batch_id));
+        if (refresh) EXPECT_EQ(backend->RefreshKeys(keys), keys.size());
+
+        // Filling the whole arena proves both the failed partial allocation
+        // and the released live batch were reclaimed, with or without refresh.
+        auto recovered = storage.BatchGet(
+            keys, std::vector<int64_t>(keys.size(), kValueSize));
+        ASSERT_TRUE(recovered);
+        ASSERT_EQ(recovered->pointers.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(
+                std::string(reinterpret_cast<char*>(recovered->pointers[i]),
+                            kValueSize),
+                values[i]);
+        }
+        EXPECT_TRUE(storage.ReleaseBuffer(recovered->batch_id));
     }
 
     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
@@ -1576,6 +1717,14 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     }
 }
 
+TEST_F(FileStorageTest, OrdinaryRestoreCapacityRecoversAfterRelease) {
+    RunOrdinaryRestoreCapacityRecovery(false);
+}
+
+TEST_F(FileStorageTest, PrimaryRefreshDoesNotRetainOrdinaryRestoreCapacity) {
+    RunOrdinaryRestoreCapacityRecovery(true);
+}
+
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
     std::unordered_map<std::string, int64_t> offloading_objects;
     for (size_t i = 0; i < 35; i++) {
@@ -1768,6 +1917,10 @@ TEST_F(FileStorageTest, BusyPrimaryBudgetStartsWhenFoundBusy) {
 
 TEST_F(FileStorageTest, BusyPrimaryBudgetCheckedBeforeEachBucket) {
     RunBusyPrimaryScenario(BusyMode::kDeadlineWithinCall);
+}
+
+TEST_F(FileStorageTest, PrimaryOffloadLeavesUserReadUnmarked) {
+    RunPrimaryOffloadLeavesUserReadUnmarkedScenario();
 }
 
 TEST_F(FileStorageTest, OffloadObjects_capacity_limit_releases_deferred_tasks) {

@@ -3859,6 +3859,29 @@ TEST_F(SsdBackupMasterTest, ReorderedGenerationAcks) {
               dst2);
 }
 
+// The backup read fallback follows a failed user read, so it marks the
+// object as read since its put (refresh_disk_on_evict). Writing and backing
+// it up does not.
+TEST_F(SsdBackupMasterTest, BackupReadFallbackMarksUserRead) {
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(service_->PutStart(a_, "kf", TenantId::Default(), 1024, config)
+                    .has_value());
+    ASSERT_TRUE(
+        service_->PutEnd(a_, "kf", TenantId::Default(), ReplicaType::MEMORY)
+            .has_value());
+    BackupDoneAnyHolder(UUID{});
+    MasterServiceTestPeer peer(*service_);
+    EXPECT_EQ(peer.UserReadSincePutForTesting("kf"),
+              std::optional<bool>(false));
+
+    auto backups =
+        service_->BatchGetBackupReplicaList({"kf"}, TenantId::Default());
+    ASSERT_EQ(backups.size(), 1u);
+    ASSERT_TRUE(backups[0].has_value());
+    EXPECT_EQ(peer.UserReadSincePutForTesting("kf"), std::optional<bool>(true));
+}
+
 // RPC-03: malformed or out-of-place backup requests and their defined
 // results (BackupObjectHeartbeat, NotifyBackupDone, QueryBackupResidency,
 // BatchGetBackupReplicaList).

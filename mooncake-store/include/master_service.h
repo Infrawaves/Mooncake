@@ -1273,7 +1273,7 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
         const std::vector<std::string>& keys, const TenantId& tenant_id,
-        bool grant_lease);
+        bool grant_lease, bool refresh_disk = false);
 
     // One pool-wide round of memory eviction (see eviction::Evictor), after
     // the housekeeping that frees expired writes and deferred releases. Each
@@ -1770,6 +1770,13 @@ class MasterService {
     BackupReconcile ReconcileBackup(const ObjectIdentity& object_id,
                                     const ObjectMetadata& metadata,
                                     bool refresh_kept);
+
+    // Queues a refresh of `object_id`'s LRU time on `disk_client`, which holds
+    // its LOCAL_DISK replica (refresh_disk_on_evict). Best effort: dropped
+    // when the client's mailbox is half full, so refreshes never crowd out
+    // offloads.
+    void PushLocalDiskRefresh(const ObjectIdentity& object_id,
+                              const UUID& disk_client);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false

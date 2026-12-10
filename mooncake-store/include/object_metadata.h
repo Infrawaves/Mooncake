@@ -14,6 +14,7 @@
 // the envelope can read either without them tearing.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -160,6 +161,23 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
+    // Whether a foreground read (get, exist, put of an existing object,
+    // backup read fallback) saw this version since it was written. A
+    // runtime hint for refresh_disk_on_evict only: it is not in the OpLog,
+    // snapshots or any RPC, so a restored object starts out false. Kept on
+    // the object, not the shared Lease, so a read of one group member does
+    // not mark the others.
+    mutable std::atomic<bool> user_read_since_put{false};
+
+    void MarkUserReadSincePut() const {
+        user_read_since_put.store(true, std::memory_order_relaxed);
+    }
+    void ClearUserReadSincePut() {
+        user_read_since_put.store(false, std::memory_order_relaxed);
+    }
+    bool WasUserReadSincePut() const {
+        return user_read_since_put.load(std::memory_order_relaxed);
+    }
 
     struct DynamicReplicaRecord {
         std::chrono::system_clock::time_point created_at;

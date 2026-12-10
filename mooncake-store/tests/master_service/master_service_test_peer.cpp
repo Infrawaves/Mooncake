@@ -42,6 +42,17 @@ void MasterServiceTestPeer::RunBatchEvictForTesting(
     service_.BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
 }
 
+std::optional<bool> MasterServiceTestPeer::UserReadSincePutForTesting(
+    const std::string& key) {
+    MasterService::MetadataAccessorRW accessor(
+        &service_, MasterService::ObjectIdentity{
+                       .tenant_id = TenantId::Default(), .user_key = key});
+    if (!accessor.Exists()) {
+        return std::nullopt;
+    }
+    return accessor.Get().WasUserReadSincePut();
+}
+
 void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
     double evict_ratio_target, double evict_ratio_lowerbound) {
     service_.NoFBatchEvict(evict_ratio_target, evict_ratio_lowerbound);

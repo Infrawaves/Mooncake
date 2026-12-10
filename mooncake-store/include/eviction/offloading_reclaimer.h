@@ -16,6 +16,15 @@
 // - When no offload can be queued, the object waits for a later run, unless
 //   force_evict lets it go without one. With force_evict, a run that has
 //   queued `cap` offloads lets the rest go without one too.
+//
+// Two options change this for a master that offloads at PutEnd too:
+//
+// - Without offload_missing, an object with no local-disk replica goes
+//   through the inner reclaimer as it is: only the PutEnd offload keeps it.
+// - With refresh_disk, an object whose completed local-disk replica it
+//   leaves alone, and that a foreground read saw since its put, has that
+//   replica's owner asked to refresh its LRU time, so data still in use is
+//   not the first the disk evicts.
 
 #include <string>
 #include <vector>
@@ -38,6 +47,15 @@ class OffloadQueue {
     // destinations are appended to `mirror_clients`.
     virtual bool Push(const TenantId& tenant_id, const std::string& key,
                       Replica& source, std::vector<UUID>* mirror_clients) = 0;
+    // Asks `disk_client`, which holds the object's local-disk replica, to
+    // refresh its LRU time. Best effort: a refresh that cannot be queued is
+    // dropped.
+    virtual void Refresh(const TenantId& tenant_id, const std::string& key,
+                         const UUID& disk_client) {
+        (void)tenant_id;
+        (void)key;
+        (void)disk_client;
+    }
 
    protected:
     ~OffloadQueue() = default;
@@ -50,6 +68,11 @@ class OffloadingReclaimer final : public Reclaimer {
         long cap = 0;
         // Let an object go without its offload rather than keep it.
         bool force_evict = false;
+        // Offload an object that has no local-disk replica.
+        bool offload_missing = true;
+        // Refresh the local-disk replica of an object a foreground read saw
+        // since its put (ObjectMetadata::WasUserReadSincePut).
+        bool refresh_disk = false;
     };
 
     // `inner` and `queue` outlive the reclaimer.
@@ -63,6 +86,12 @@ class OffloadingReclaimer final : public Reclaimer {
     void TearDown(metadata::Namespace& ns,
                   const route::WriteGuard& hold) override {
         inner_.TearDown(ns, hold);
+    }
+    // Offloading counts queued offloads against `cap` across the run, which
+    // range workers do not share, so only a refresh-only reclaimer runs in
+    // parallel. Refresh enqueues go through a locked mailbox.
+    bool SupportsParallel() const override {
+        return !options_.offload_missing && inner_.SupportsParallel();
     }
 
    private:

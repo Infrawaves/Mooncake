@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <utility>
 
 #include "master_service.h"
@@ -120,6 +121,10 @@ class MasterServiceTestPeer {
     // Drive one eviction cycle synchronously, without the periodic worker.
     void RunBatchEvictForTesting(double evict_ratio_target,
                                  double evict_ratio_lowerbound);
+
+    // Whether a foreground read saw `key` (default tenant) since its put;
+    // nullopt when the key does not exist.
+    std::optional<bool> UserReadSincePutForTesting(const std::string& key);
 
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);

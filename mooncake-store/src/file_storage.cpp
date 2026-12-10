@@ -1206,6 +1206,28 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
+    // LRU refreshes (refresh_disk_on_evict) write nothing and pin nothing on
+    // the master: refresh the keys on disk and drop them from the offload
+    // batch, so they are neither written nor NACKed.
+    {
+        std::vector<std::string> refresh_keys;
+        std::erase_if(offloading_objects,
+                      [&refresh_keys](const OffloadTaskItem& task) {
+                          if (task.size != kLocalDiskRefreshTaskSize) {
+                              return false;
+                          }
+                          refresh_keys.push_back(
+                              TenantId(task.tenant_id).MakeScopedKey(task.key));
+                          return true;
+                      });
+        if (!refresh_keys.empty() && storage_backend_) {
+            const size_t refreshed =
+                storage_backend_->RefreshKeys(refresh_keys);
+            VLOG(1) << "Refreshed LRU time of " << refreshed << " of "
+                    << refresh_keys.size() << " key(s) on local disk";
+        }
+    }
+
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
@@ -1611,7 +1633,9 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-    auto batched_query_results = client_->BatchQuery(keys, tenant_id);
+    // A leased source query that does not count as a user read, so the
+    // primary offload does not mark the object for refresh_disk_on_evict.
+    auto batched_query_results = client_->BatchQueryForBackup(keys, tenant_id);
     if (batched_query_results.empty()) {
         return {};
     }

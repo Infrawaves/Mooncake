@@ -2706,6 +2706,8 @@ PYBIND11_MODULE(_store, m) {
                     lease_policy.lease_mode = ProbeLeaseMode::None;
                 } else if (policy == "LastHitOnly") {
                     lease_policy.lease_mode = ProbeLeaseMode::LastHitOnly;
+                } else if (policy == "RefreshDisk") {
+                    lease_policy.lease_mode = ProbeLeaseMode::RefreshDisk;
                 } else {
                     throw py::value_error("Unknown batch_probe_key policy: " +
                                           policy);
@@ -2723,7 +2725,9 @@ PYBIND11_MODULE(_store, m) {
             "Per-key existence results: 1 if readable, 0 if missing, and "
             "negative values on error. none grants no leases. LastHitOnly "
             "leases the last all-1 group of candidate_size results; failed "
-            "candidates may retain partial leases after a concurrent eviction.")
+            "candidates may retain partial leases after a concurrent eviction. "
+            "RefreshDisk leases every readable hit and requests a best-effort "
+            "primary SSD LRU refresh; candidate_size is ignored.")
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {

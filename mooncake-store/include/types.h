@@ -21,10 +21,15 @@
 
 namespace mooncake {
 
-enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1 };
+enum class ProbeLeaseMode : uint8_t {
+    None = 0,
+    LastHitOnly = 1,
+    RefreshDisk = 2,  // Lease every hit and refresh its primary SSD copy.
+};
 
 // Candidates are consecutive groups of candidate_size keys in caller order.
-// None preserves the lease-free existence probe and ignores candidate_size.
+// None preserves the lease-free existence probe. None and RefreshDisk ignore
+// candidate_size; RefreshDisk otherwise has the same lease semantics as exists.
 struct GrantLeasePolicy {
     ProbeLeaseMode lease_mode{ProbeLeaseMode::None};
     uint64_t candidate_size{1};
@@ -280,6 +285,12 @@ struct OffloadTaskItem {
     }
 };
 YLT_REFL(OffloadTaskItem, tenant_id, key, size);
+
+// An OffloadTaskItem with this size asks the LOCAL_DISK owner to refresh the
+// object's LRU time instead of writing it: the object already has a disk
+// replica. Sent at DRAM eviction with refresh_disk_on_evict, and on hits of a
+// RefreshDisk probe; both need SSD holders that understand it.
+inline constexpr int64_t kLocalDiskRefreshTaskSize = -1;
 
 struct PromotionTaskItem {
     std::string tenant_id;
