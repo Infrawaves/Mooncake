@@ -1276,6 +1276,47 @@ TEST(SsdBackupCoordinatorTest, LaterPutKeepsKnownHostOfACopy) {
     EXPECT_EQ(coord.GetStats().batches_unknown_host, 0u);
 }
 
+// Empty PendingSource entries are pruned once flushed and no longer referenced
+// by any undelivered queued batch, bounding sources_ under cross-node churn;
+// an entry still referenced by an undelivered batch stays until delivered so
+// holder loss can requeue it.
+TEST(SsdBackupCoordinatorTest, EmptyPendingSourcesArePruned) {
+    auto cfg = TestConfig();
+    cfg.defer_max_age = std::chrono::seconds(600);
+    SsdBackupCoordinator coord(cfg);
+    const UUID src{1, 1}, b{2, 2}, c{3, 3};
+    const auto t0 = SsdBackupCoordinator::Clock::now();
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(b, "h2", "ep_b", 0, 1 << 30, t0);
+    coord.OnHeartbeat(c, "h3", "ep_c", 0, 1 << 30, t0);
+
+    // Create 20 distinct (src, primary_i) constraints and flush each of them.
+    for (uint64_t i = 0; i < 20; ++i) {
+        const UUID primary{100 + i, 100 + i};
+        coord.SetClientHost(primary, "hp" + std::to_string(i));
+        PlacementConstraint apart;
+        apart.Add({primary, ""});
+        coord.OnPut(src, "", Item("p" + std::to_string(i) + "_0"), t0, apart);
+        coord.OnPut(src, "", Item("p" + std::to_string(i) + "_1"), t0, apart);
+    }
+    EXPECT_EQ(coord.PendingSourceCountForTest(), 20u);
+
+    // While batches sit undelivered in holders' queues, their source_keys stay
+    // so RemoveBackupHolder can still requeue them.
+    coord.RemoveBackupHolder(b, t0 + std::chrono::seconds(1));
+    EXPECT_EQ(coord.GetStats().deferred_removed, 0u);
+    EXPECT_EQ(coord.PendingSourceCountForTest(), 20u);
+
+    // Drain every queued batch via heartbeats: once delivered, empty entries
+    // are pruned.
+    auto t = t0 + std::chrono::seconds(2);
+    for (int i = 0; i < 10; ++i) {
+        (void)coord.OnHeartbeat(c, "h3", "ep_c", 0, 1 << 30, t);
+        t += std::chrono::seconds(1);
+    }
+    EXPECT_EQ(coord.PendingSourceCountForTest(), 0u);
+}
+
 // F5: once removed, a client is never offered as a target again.
 TEST(SsdBackupCoordinatorTest, RemovedClientNotChosen) {
     SsdBackupCoordinator coord(TestConfig());
@@ -4241,6 +4282,65 @@ class SsdBackupPromotionTest : public SsdBackupMasterTest {
 
 // Backup registration checks the placement against the DRAM copy present at
 // ACK time (one DRAM copy per object), not at dispatch.
+// Allocation strategy for the promotion tries: fails the first `fail_first`
+// calls with NO_AVAILABLE_HANDLE, then defers to the real strategy. Records the
+// excluded segments of every call.
+class ScriptedPromotionStrategy : public AllocationStrategy {
+   public:
+    ScriptedPromotionStrategy(std::shared_ptr<AllocationStrategy> real,
+                              int fail_first)
+        : real_(std::move(real)), fail_first_(fail_first) {}
+    using AllocationStrategy::Allocate;
+    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
+        const AllocatorManager& manager, const size_t slice_length,
+        const size_t replica_num,
+        const std::vector<std::string>& preferred_segments,
+        const std::set<std::string>& excluded_segments,
+        const ReplicaType replica_type) override {
+        excluded.push_back(excluded_segments);
+        if (static_cast<int>(excluded.size()) <= fail_first_) {
+            succeeded.push_back(false);
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        auto result = real_->Allocate(manager, slice_length, replica_num,
+                                      preferred_segments, excluded_segments,
+                                      replica_type);
+        succeeded.push_back(result.has_value());
+        return result;
+    }
+    tl::expected<Replica, ErrorCode> AllocateFrom(
+        const AllocatorManager& manager, const size_t slice_length,
+        const std::string& segment_name) override {
+        return real_->AllocateFrom(manager, slice_length, segment_name);
+    }
+    std::vector<std::set<std::string>> excluded;
+    std::vector<bool> succeeded;
+
+   private:
+    std::shared_ptr<AllocationStrategy> real_;
+    int fail_first_;
+};
+
+// Installs a ScriptedPromotionStrategy on `service` for its lifetime.
+class ScopedScriptedStrategy {
+   public:
+    ScopedScriptedStrategy(MasterService& service, int fail_first)
+        : slot_(MasterServiceTestPeer::AllocationStrategy(service)),
+          saved_(slot_),
+          scripted_(
+              std::make_shared<ScriptedPromotionStrategy>(saved_, fail_first)) {
+        slot_ = scripted_;
+    }
+    ~ScopedScriptedStrategy() { slot_ = saved_; }
+    ScriptedPromotionStrategy& operator*() { return *scripted_; }
+    ScriptedPromotionStrategy* operator->() { return scripted_.get(); }
+
+   private:
+    std::shared_ptr<AllocationStrategy>& slot_;
+    std::shared_ptr<AllocationStrategy> saved_;
+    std::shared_ptr<ScriptedPromotionStrategy> scripted_;
+};
+
 class SsdBackupAckPlacementTest : public SsdBackupPromotionTest {
    protected:
     void SetUp() override {
@@ -4314,6 +4414,33 @@ class SsdBackupAckPlacementTest : public SsdBackupPromotionTest {
     std::string Describe(const std::string& key) {
         return service_->DescribeSsdBackupsForAdmin({key}, TenantId::Default())
             .at(0);
+    }
+    // d: another host whose SSD takes backups but whose DRAM takes no new
+    // allocation (draining).
+    UUID MountSsdOnlyD() {
+        const UUID d = generate_uuid();
+        Mount(d, "seg_d", 0x400000000, "host_d");
+        EXPECT_TRUE(service_->SetSegmentStatus("seg_d", SegmentStatus::DRAINING)
+                        .has_value());
+        EXPECT_TRUE(service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30)
+                        .has_value());
+        return d;
+    }
+    // d takes the one backup batch for `key` now and ACKs it as written; it
+    // must register.
+    void AckOnD(const UUID& d, const std::string& key) {
+        auto r = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+        ASSERT_TRUE(r.has_value());
+        ASSERT_EQ(r->batches.size(), 1u) << Describe(key);
+        ASSERT_EQ(r->batches[0].tasks.size(), 1u);
+        EXPECT_EQ(r->batches[0].tasks[0].key, key);
+        std::vector<StorageObjectMetadata> metas(1);
+        metas[0].data_size = 1024;
+        metas[0].transport_endpoint = "seg_d";
+        auto done = service_->NotifyBackupDone(d, r->batches[0].batch_id,
+                                               r->batches[0].tasks, metas);
+        ASSERT_TRUE(done.has_value());
+        EXPECT_TRUE(done->empty()) << Describe(key);
     }
 
     enum class OldTask { kNoAck, kEmptyAck, kLateAck, kTimeout };
@@ -4456,44 +4583,294 @@ TEST_F(SsdBackupAckPlacementTest, PromotionFromPrimaryAvoidsBackupHost) {
         << Describe("kv");
 }
 
-// No DRAM room off the backup's host: the promotion fails instead of
-// landing next to the backup, and both SSD copies stay readable.
-TEST_F(SsdBackupAckPlacementTest, PromotionFromPrimaryWithOnlyBackupHostFails) {
+// No DRAM room off the backup's host: promotion falls back to unconstrained
+// allocation so it succeeds whenever DRAM is free (avoiding false cluster-wide
+// DRAM pressure in PrefetchKeys), and ReconcileBackup repairs protection once
+// another host exists.
+TEST_F(SsdBackupAckPlacementTest,
+       PromotionFromPrimaryFallsBackWhenOnlyBackupHostHasDram) {
     PutOn(a_, "kx2");
     PrimaryOffload(a_, "kx2");
     ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
     auto alloc = StartPromotion(a_, "kx2", b_);  // a's DRAM is gone, b only
-    ASSERT_FALSE(alloc.has_value());
-    EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    ASSERT_TRUE(service_->NotifyPromotionFailure(a_, "kx2", TenantId::Default())
-                    .has_value());
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(EndpointOf(*alloc), "seg_b");
+    FinishPromotion(a_, "kx2");
     const std::string d = Describe("kx2");
-    EXPECT_NE(d.find("mem=-"), std::string::npos) << d;
+    EXPECT_NE(d.find("mem=seg_b"), std::string::npos) << d;
     EXPECT_NE(d.find("primary=" + UuidToString(a_)), std::string::npos) << d;
     EXPECT_NE(d.find("backup=" + UuidToString(b_)), std::string::npos) << d;
-    EXPECT_TRUE(
-        service_->GetReplicaList("kx2", TenantId::Default()).has_value());
 }
 
-// The registered backup's host is unknown: it cannot be avoided, so a
-// promotion from the primary SSD copy fails rather than risk landing next to
-// it; both SSD copies stay.
+// The registered backup's host is unknown: promotion still avoids the backup's
+// client_id best-effort and succeeds onto another segment instead of returning
+// NO_AVAILABLE_HANDLE.
 TEST_F(SsdBackupAckPlacementTest,
-       PromotionFromPrimaryWithUnknownBackupHostFails) {
+       PromotionFromPrimaryWithUnknownBackupHostAvoidsClientAndSucceeds) {
     PutOn(a_, "kh2");
     PrimaryOffload(a_, "kh2");
     ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
     Mount(c_, "seg_c", 0x300000000);  // room off b's host exists
     MasterServiceTestPeer::ForgetBackupClientHostForTesting(*service_, b_);
-    auto alloc = StartPromotion(a_, "kh2", c_);
-    ASSERT_FALSE(alloc.has_value());
-    EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    ASSERT_TRUE(service_->NotifyPromotionFailure(a_, "kh2", TenantId::Default())
-                    .has_value());
+    auto alloc = StartPromotion(a_, "kh2", b_);  // b preferred, excluded by id
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(EndpointOf(*alloc), "seg_c");
+    FinishPromotion(a_, "kh2");
     const std::string d = Describe("kh2");
-    EXPECT_NE(d.find("mem=-"), std::string::npos) << d;
+    EXPECT_NE(d.find("mem=seg_c"), std::string::npos) << d;
     EXPECT_NE(d.find("primary=" + UuidToString(a_)), std::string::npos) << d;
     EXPECT_NE(d.find("backup=" + UuidToString(b_)), std::string::npos) << d;
+}
+
+// From the primary SSD copy, no DRAM off the backup's host, but another client
+// on that host has room: the DRAM copy goes there (try 2), never onto the
+// backup holder. The backup, now on the DRAM copy's host, is kept until an
+// off-host successor on d registers and replaces it.
+TEST_F(SsdBackupAckPlacementTest,
+       PromotionFromPrimarySameHostClientThenOffHostSuccessor) {
+    PutOn(a_, "kp2");
+    PrimaryOffload(a_, "kp2");
+    ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
+    Mount(c_, "seg_c", 0x300000000, "host_seg_b");
+    Heartbeat(c_);
+    const UUID d = MountSsdOnlyD();
+    auto alloc = StartPromotion(a_, "kp2", b_);  // b preferred, but avoided
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(EndpointOf(*alloc), "seg_c");
+    FinishPromotion(a_, "kp2");
+    EXPECT_NE(Describe("kp2").find("backup=" + UuidToString(b_)),
+              std::string::npos)
+        << "old backup kept until the successor registers";
+    AckOnD(d, "kp2");
+    const std::string desc = Describe("kp2");
+    EXPECT_NE(desc.find("backup=" + UuidToString(d)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+// From the primary SSD copy, room only on the backup holder itself: the
+// unconstrained try (3) puts the DRAM copy there. That is temporary: the
+// backup shares the DRAM copy's machine until the off-host successor on d is
+// written and ACKed, which then replaces it.
+TEST_F(SsdBackupAckPlacementTest,
+       PromotionFromPrimaryOnHolderThenOffHostSuccessor) {
+    PutOn(a_, "kp3");
+    PrimaryOffload(a_, "kp3");
+    ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
+    const UUID d = MountSsdOnlyD();
+    auto alloc = StartPromotion(a_, "kp3", b_);
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(EndpointOf(*alloc), "seg_b");
+    FinishPromotion(a_, "kp3");
+    std::string desc = Describe("kp3");
+    EXPECT_NE(desc.find("mem=seg_b"), std::string::npos) << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    AckOnD(d, "kp3");
+    desc = Describe("kp3");
+    EXPECT_NE(desc.find("backup=" + UuidToString(d)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+}
+
+// Offboarding window: primary SSD owner `a_` is already terminally OFFLINE and
+// its coordinator host was erased by RemoveClient, while ClearStaleHandles has
+// not swept its replica yet. BackupConstraintFor skips the OFFLINE primary so
+// a healthy in-flight ACK is accepted and new backups are not dropped.
+// A SUSPECTED primary with an unknown host still fails closed (R5).
+TEST_F(SsdBackupAckPlacementTest,
+       OfflinePrimarySkippedInConstraintWhileSuspectedStillConstrained) {
+    // Put and offload on a_; the backup task goes to b_, the only other
+    // holder (c_ is mounted after, so the pick is not random).
+    PutOn(a_, "koff");
+    PrimaryOffload(a_, "koff");
+    const BackupBatch batch = TakeBatch(b_);
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(c_);
+    // Promote onto c_ (DRAM on c_, primary SSD still on a_).
+    auto alloc = StartPromotion(a_, "koff", c_);
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    ASSERT_EQ(EndpointOf(*alloc), "seg_c");
+    FinishPromotion(a_, "koff");
+    // Drain any backup queued during promotion.
+    (void)Heartbeat(b_);
+    (void)Heartbeat(c_);
+
+    // Case 1: a_ is only SUSPECTED and its host is unknown -> fail closed (R5).
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::SUSPECTED);
+    MasterServiceTestPeer::ForgetBackupClientHostForTesting(*service_, a_);
+    BackupBatch while_suspected = batch;
+    while_suspected.batch_id = 0;
+    auto res_suspected = Ack(b_, while_suspected);
+    ASSERT_TRUE(res_suspected.has_value());
+    EXPECT_EQ(*res_suspected, std::vector<uint32_t>{0});
+
+    // Case 2: a_ becomes terminally OFFLINE (still unswept) -> skipped in
+    // BackupConstraintFor, so b_'s off-host backup ACK is accepted.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::OFFLINE);
+    // The window as offboarding leaves it: the coordinator forgot a_ (done
+    // above, as RemoveClient does), and a_'s unswept primary SSD copy still
+    // carries a_'s own liveness record, now OFFLINE.
+    const auto a_record = MasterServiceTestPeer(*service_).FindClientRecord(a_);
+    ASSERT_NE(a_record, nullptr);
+    {
+        const auto carried =
+            MasterServiceTestPeer::PrimarySsdLivenessForTesting(*service_,
+                                                                "koff", a_);
+        ASSERT_TRUE(carried.has_value());
+        ASSERT_EQ(*carried, a_record);
+        EXPECT_EQ((*carried)->state(), ClientLivenessState::OFFLINE);
+    }
+    BackupBatch while_offline = batch;
+    while_offline.batch_id = 0;
+    auto res_offline = Ack(b_, while_offline);
+    ASSERT_TRUE(res_offline.has_value());
+    EXPECT_TRUE(res_offline->empty()) << Describe("koff");
+    EXPECT_NE(Describe("koff").find("backup=" + UuidToString(b_)),
+              std::string::npos)
+        << Describe("koff");
+
+    // Still in the window: b_'s SSD goes away, so the backup is re-queued from
+    // the DRAM copy on c_. The OFFLINE primary does not make it unknown: it is
+    // dispatched to the healthy holder d instead of being dropped.
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    const auto unknown_before =
+        service_->GetSsdBackupStatsForTest().batches_unknown_host;
+    ASSERT_TRUE(service_->UnmountLocalDiskSegment(b_).has_value());
+    auto r = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->batches.size(), 1u);
+    ASSERT_EQ(r->batches[0].tasks.size(), 1u);
+    EXPECT_EQ(r->batches[0].tasks[0].key, "koff");
+    EXPECT_EQ(r->batches[0].source_client_id, c_);
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_unknown_host,
+              unknown_before);
+    // d writes it and ACKs: the new backup registers on d.
+    std::vector<StorageObjectMetadata> metas(r->batches[0].tasks.size());
+    for (auto& m : metas) {
+        m.data_size = 1024;
+        m.transport_endpoint = "seg_d";
+    }
+    auto done = service_->NotifyBackupDone(d, r->batches[0].batch_id,
+                                           r->batches[0].tasks, metas);
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->empty()) << Describe("koff");
+    EXPECT_NE(Describe("koff").find("backup=" + UuidToString(d)),
+              std::string::npos)
+        << Describe("koff");
+
+    // a_'s offboarding then runs to the end (RemoveClient,
+    // RequeueBackupsHeldBy, ClearStaleHandles): its copy is swept and the
+    // object is left with DRAM on c_ and the off-host backup on d.
+    ClientOffboardingJob job;
+    job.client_id = a_;
+    job.liveness = a_record;
+    ASSERT_TRUE(
+        MasterServiceTestPeer(*service_).ProcessClientOffboardingJob(job));
+    EXPECT_FALSE(MasterServiceTestPeer::PrimarySsdLivenessForTesting(*service_,
+                                                                     "koff", a_)
+                     .has_value());
+    const std::string desc = Describe("koff");
+    EXPECT_NE(desc.find("mem=seg_c\t"), std::string::npos) << desc;
+    EXPECT_NE(desc.find("primary=-"), std::string::npos) << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(d) + "\t"), std::string::npos)
+        << desc;
+}
+
+// Promotion source selection skips a primary SSD copy whose client is
+// terminally OFFLINE (awaiting offboarding) and promotes from the readable
+// backup instead, on the read-hit path and on the prefetch path.
+TEST_F(SsdBackupAckPlacementTest, PromotionSkipsOfflinePrimaryForBackup) {
+    // Backed up on b_ while it is the only other host.
+    for (const std::string key : {"kso_hit", "kso_pf"}) {
+        PutOn(a_, key);
+        PrimaryOffload(a_, key);
+        ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
+    }
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(c_);
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(a_), a_).has_value());
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::OFFLINE);
+
+    // Read hit: queued on the backup holder b_, from its backup.
+    ASSERT_TRUE(
+        service_->GetReplicaList("kso_hit", TenantId::Default()).has_value());
+    auto tasks = service_->PromotionObjectHeartbeat(b_);
+    ASSERT_TRUE(tasks.has_value());
+    ASSERT_EQ(tasks->size(), 1u) << Describe("kso_hit");
+    EXPECT_EQ(tasks->at(0).key, "kso_hit");
+    auto alloc = service_->PromotionAllocStart(
+        b_, "kso_hit", TenantId::Default(), tasks->at(0).size, {});
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(EndpointOf(*alloc), "seg_c");  // off the holder's host
+
+    // Prefetch: the backup holder may register it; a_ may not.
+    EXPECT_TRUE(
+        service_->RegisterPrefetchTask(b_, "kso_pf", TenantId::Default())
+            .has_value());
+}
+
+// From the primary SSD copy, no room in any try: NO_AVAILABLE_HANDLE, after
+// the three tries (off the holder's host, off the holder, unconstrained).
+TEST_F(SsdBackupAckPlacementTest,
+       PromotionFromPrimaryNoRoomAnywhereIsPressure) {
+    PutOn(a_, "kpn");
+    PrimaryOffload(a_, "kpn");
+    ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
+    Mount(c_, "seg_c", 0x300000000, "host_seg_b");
+    Heartbeat(c_);
+    ScopedScriptedStrategy scripted(*service_, /*fail_first=*/100);
+    auto alloc = StartPromotion(a_, "kpn", b_);
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_EQ(scripted->excluded.size(), 3u);
+    EXPECT_EQ(scripted->excluded[0], (std::set<std::string>{"seg_b", "seg_c"}));
+    EXPECT_EQ(scripted->excluded[1], (std::set<std::string>{"seg_b"}));
+    EXPECT_TRUE(scripted->excluded[2].empty());
+}
+
+// Only NO_AVAILABLE_HANDLE moves on to the next try: any other allocator
+// error is returned as is, after one call.
+TEST_F(SsdBackupAckPlacementTest, PromotionPassesThroughOtherAllocErrors) {
+    class FailingStrategy : public AllocationStrategy {
+       public:
+        using AllocationStrategy::Allocate;
+        tl::expected<std::vector<Replica>, ErrorCode> Allocate(
+            const AllocatorManager&, const size_t, const size_t,
+            const std::vector<std::string>&, const std::set<std::string>&,
+            const ReplicaType) override {
+            ++calls;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        tl::expected<Replica, ErrorCode> AllocateFrom(
+            const AllocatorManager&, const size_t,
+            const std::string&) override {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        int calls = 0;
+    };
+    PutOn(a_, "kpe");
+    PrimaryOffload(a_, "kpe");
+    ASSERT_TRUE(Ack(b_, TakeBatch(b_)).has_value());
+    auto failing = std::make_shared<FailingStrategy>();
+    auto& strategy = MasterServiceTestPeer::AllocationStrategy(*service_);
+    const auto saved = strategy;
+    strategy = failing;
+    auto alloc = StartPromotion(a_, "kpe", b_);
+    strategy = saved;
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(failing->calls, 1);
 }
 
 // Fallback after the promotion: the backup moved onto the new DRAM copy's
@@ -4853,19 +5230,6 @@ class SsdBackupPromotionReuseTest : public SsdBackupPromotionTest {
         return service_->PromotionAllocStart(holder, key, TenantId::Default(),
                                              tasks->at(0).size, {});
     }
-    void ExpectPromotionFailsKeepingBackup(const UUID& holder,
-                                           const std::string& key) {
-        auto alloc = StartPromotion(holder, key);
-        ASSERT_FALSE(alloc.has_value());
-        EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-        ASSERT_TRUE(
-            service_->NotifyPromotionFailure(holder, key, TenantId::Default())
-                .has_value());
-        EXPECT_EQ(BackupsOf(key), 1u);
-        auto list = service_->GetReplicaList(key, TenantId::Default());
-        ASSERT_TRUE(list.has_value());
-        EXPECT_EQ(CountBackups(*list), 1u);
-    }
     // Register `backup_tasks_` (the put-time backup task) as written by
     // `holder`, replacing any backup the object has.
     bool Register(const UUID& holder, uint64_t batch_id) {
@@ -5084,21 +5448,218 @@ TEST_F(SsdBackupPromotionReuseTest, DramOwnerFromRegistrationNotName) {
     EXPECT_EQ(last_batches_[0].second.source_client_id, other);
 }
 
-// No DRAM on any other host: the promotion fails instead of landing on the
-// holder's host, and the backup stays.
-TEST_F(SsdBackupPromotionReuseTest, NoOtherHostFailsAndKeepsBackup) {
+// Room only on the holder itself: a promotion from the backup does not take
+// it (its DRAM copy would be offloaded next to its own backup of the key). It
+// fails with UNAVAILABLE_IN_CURRENT_STATUS, not NO_AVAILABLE_HANDLE, so
+// PrefetchKeys does not stop the batch for DRAM pressure; the backup stays.
+TEST_F(SsdBackupPromotionReuseTest,
+       NoOtherClientFailsWithNonPressureAndKeepsBackup) {
     const auto [src, holder] = BackupOnly("kn");
     ASSERT_NE(holder, UUID{});
-    ExpectPromotionFailsKeepingBackup(holder, "kn");
+    auto alloc = StartPromotion(holder, "kn");
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ASSERT_TRUE(
+        service_->NotifyPromotionFailure(holder, "kn", TenantId::Default())
+            .has_value());
+    EXPECT_EQ(BackupsOf("kn"), 1u);
+    auto list = service_->GetReplicaList("kn", TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    EXPECT_EQ(CountBackups(*list), 1u);
 }
 
-// Every client on the holder's host is excluded, not just the holder.
+// From a backup, no serving DRAM anywhere (the holder's is draining, the
+// source's is gone): real pressure, reported as NO_AVAILABLE_HANDLE although
+// the holder was excluded.
+TEST_F(SsdBackupPromotionReuseTest, NoRoomEvenUnconstrainedIsPressure) {
+    const auto [src, holder] = BackupOnly("kq");
+    ASSERT_NE(holder, UUID{});
+    ASSERT_TRUE(
+        service_->SetSegmentStatus(SegName(holder), SegmentStatus::DRAINING)
+            .has_value());
+    auto alloc = StartPromotion(holder, "kq");
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_TRUE(
+        service_->NotifyPromotionFailure(holder, "kq", TenantId::Default())
+            .has_value());
+    EXPECT_EQ(BackupsOf("kq"), 1u);
+}
+
+// From a backup, every try fails (the scripted allocator): NO_AVAILABLE_HANDLE
+// after the three tries, even though the constraint excluded the holder.
+TEST_F(SsdBackupPromotionReuseTest, EveryTryFailingIsPressure) {
+    const auto [src, holder] = BackupOnly("kf");
+    ASSERT_NE(holder, UUID{});
+    Mount(c_, "seg_c", 0x300000000, "host_" + SegName(holder));
+    Heartbeat(c_);
+    ScopedScriptedStrategy scripted(*service_, /*fail_first=*/100);
+    auto alloc = StartPromotion(holder, "kf");
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_EQ(scripted->excluded.size(), 3u);
+    EXPECT_EQ(scripted->excluded[0],
+              (std::set<std::string>{SegName(holder), "seg_c"}));
+    EXPECT_EQ(scripted->excluded[1], (std::set<std::string>{SegName(holder)}));
+    EXPECT_TRUE(scripted->excluded[2].empty());
+}
+
+// From a backup, try 2 (off the holder) fails as well, and the unconstrained
+// try finds room only on the holder: a placement refusal, not pressure.
+TEST_F(SsdBackupPromotionReuseTest, RoomOnlyOnHolderAfterTry2IsRefusal) {
+    const auto [src, holder] = BackupOnly("kh");
+    ASSERT_NE(holder, UUID{});
+    Mount(c_, "seg_c", 0x300000000, "host_" + SegName(holder));
+    Heartbeat(c_);
+    // c_ stays in the allocator's view (so try 2 runs, without the holder)
+    // but cannot allocate: its client is not serving.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, c_, ClientLivenessState::SUSPECTED);
+    const auto before = service_->QuerySegments(SegName(holder));
+    ASSERT_TRUE(before.has_value());
+    ScopedScriptedStrategy scripted(*service_, /*fail_first=*/0);
+    auto alloc = StartPromotion(holder, "kh");
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    // Tries 1 and 2 found no room; the probe allocated on the holder and was
+    // freed: the holder's segment is back to its usage before the call.
+    EXPECT_EQ(scripted->succeeded, (std::vector<bool>{false, false, true}));
+    ASSERT_EQ(scripted->excluded.size(), 3u);
+    EXPECT_EQ(scripted->excluded[1], (std::set<std::string>{SegName(holder)}));
+    const auto after = service_->QuerySegments(SegName(holder));
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(*after, *before);
+    ASSERT_TRUE(
+        service_->NotifyPromotionFailure(holder, "kh", TenantId::Default())
+            .has_value());
+    EXPECT_EQ(BackupsOf("kh"), 1u);
+}
+
+// From a backup, the constrained try gave up although there was room off the
+// holder (allocator retry limit): the unconstrained try lands there and is
+// kept, not reported as a refusal.
+TEST_F(SsdBackupPromotionReuseTest, UnconstrainedCopyOffHolderIsKept) {
+    const auto [src, holder] = BackupOnly("kg");
+    ASSERT_NE(holder, UUID{});
+    Mount(c_, "seg_c", 0x300000000);  // its own host
+    Heartbeat(c_);
+    ASSERT_TRUE(
+        service_->SetSegmentStatus(SegName(holder), SegmentStatus::DRAINING)
+            .has_value());
+    ScopedScriptedStrategy scripted(*service_, /*fail_first=*/1);
+    auto alloc = StartPromotion(holder, "kg");
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(alloc->memory_descriptor.get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "seg_c");
+    ASSERT_EQ(scripted->excluded.size(), 2u);  // try 2 equals try 1: skipped
+    EXPECT_TRUE(scripted->excluded[1].empty());
+}
+
+// The holder shares its segment name with another client c_, which the name
+// index now points to, so the name-based exclusions do not cover the
+// holder's registration. c_ is not serving: the only room under that name is
+// the holder's. The buffer's owner, not the name, decides: refused, freed.
+TEST_F(SsdBackupPromotionReuseTest, SharedSegmentNameResolvedByBufferOwner) {
+    const auto [src, holder] = BackupOnly("kn2");
+    ASSERT_NE(holder, UUID{});
+    Mount(c_, SegName(holder), 0x300000000, "host_other");
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, c_, ClientLivenessState::SUSPECTED);
+    const auto& segments = MasterServiceTestPeer::SegmentManager(*service_);
+    const size_t used_before = segments.GetMemoryUsage().used_bytes;
+    ScopedScriptedStrategy scripted(*service_, /*fail_first=*/0);
+    auto alloc = StartPromotion(holder, "kn2");
+    // Try 1 excluded the shared name (on the holder's host) and found no
+    // room. Try 2 excluded what the name index says the holder owns: nothing,
+    // so it allocated, and only the holder's registration could serve it.
+    ASSERT_EQ(scripted->succeeded, (std::vector<bool>{false, true}));
+    EXPECT_EQ(scripted->excluded[0], (std::set<std::string>{SegName(holder)}));
+    EXPECT_TRUE(scripted->excluded[1].empty());
+    // The owner check refused that copy and freed it.
+    ASSERT_FALSE(alloc.has_value());
+    EXPECT_EQ(alloc.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(segments.GetMemoryUsage().used_bytes, used_before);
+    ASSERT_TRUE(
+        service_->NotifyPromotionFailure(holder, "kn2", TenantId::Default())
+            .has_value());
+    EXPECT_EQ(BackupsOf("kn2"), 1u);
+    auto list = service_->GetReplicaList("kn2", TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    EXPECT_EQ(CountBackups(*list), 1u);
+    EXPECT_FALSE(
+        std::any_of(list->replicas.begin(), list->replicas.end(),
+                    [](const auto& r) { return r.is_memory_replica(); }));
+}
+
+// No DRAM on another host, but another client on the holder's host has room:
+// the promotion takes it (not the holder), and the backup, now on the DRAM
+// copy's host, gets an off-host successor that replaces it once registered.
+TEST_F(SsdBackupPromotionReuseTest,
+       SameHostOtherClientThenSuccessorRestoresOffHostBackup) {
+    const auto [src, holder] = BackupOnly("kt");
+    ASSERT_NE(holder, UUID{});
+    Mount(c_, "seg_c", 0x300000000, "host_" + SegName(holder));
+    Heartbeat(c_);
+    // d: another host with an SSD for backups but no DRAM to allocate from.
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    ASSERT_TRUE(service_->SetSegmentStatus("seg_d", SegmentStatus::DRAINING)
+                    .has_value());
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    auto alloc = StartPromotion(holder, "kt");
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(alloc->memory_descriptor.get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "seg_c");
+    ASSERT_TRUE(
+        service_->NotifyPromotionSuccess(holder, "kt", TenantId::Default())
+            .has_value());
+    EXPECT_EQ(BackupsOf("kt"), 1u);  // the old one stays meanwhile
+    auto r = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->batches.size(), 1u);
+    const auto& batch = r->batches[0];
+    ASSERT_EQ(batch.tasks.size(), 1u);
+    EXPECT_EQ(batch.tasks[0].key, "kt");
+    EXPECT_EQ(batch.source_client_id, c_);
+    std::vector<StorageObjectMetadata> metas(batch.tasks.size());
+    for (auto& m : metas) {
+        m.data_size = 1024;
+        m.transport_endpoint = "x";
+    }
+    auto done =
+        service_->NotifyBackupDone(d, batch.batch_id, batch.tasks, metas);
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->empty());
+    auto bq = service_->BatchGetBackupReplicaList({"kt"}, TenantId::Default());
+    ASSERT_EQ(bq.size(), 1u);
+    ASSERT_TRUE(bq[0].has_value());
+    ASSERT_EQ(bq[0]->replicas.size(), 1u);
+    EXPECT_EQ(bq[0]->replicas[0].get_local_disk_descriptor().client_id, d);
+}
+
+// Every client on the holder's host is avoided when another host has DRAM.
 TEST_F(SsdBackupPromotionReuseTest, ExcludesEveryClientOnHolderHost) {
     const auto [src, holder] = BackupOnly("ks");
     ASSERT_NE(holder, UUID{});
     Mount(c_, "seg_c", 0x300000000, "host_" + SegName(holder));
     Heartbeat(c_);
-    ExpectPromotionFailsKeepingBackup(holder, "ks");
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    Heartbeat(d);
+    auto alloc = StartPromotion(holder, "ks");
+    ASSERT_TRUE(alloc.has_value()) << alloc.error();
+    EXPECT_EQ(alloc->memory_descriptor.get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "seg_d");
+    ASSERT_TRUE(
+        service_->NotifyPromotionSuccess(holder, "ks", TenantId::Default())
+            .has_value());
+    const auto [batches, refreshed] = DrainBackupWork("ks");
+    EXPECT_EQ(batches, 0u);
+    EXPECT_EQ(refreshed, std::vector<UUID>{holder});
 }
 
 // PR #6 review: an object promoted from its primary SSD copy while it has no

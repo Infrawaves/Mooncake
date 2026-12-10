@@ -149,6 +149,17 @@ std::set<std::string> ScopedAllocatorAccess::SegmentsNotKnownOffHost(
     return excluded;
 }
 
+std::set<std::string> ScopedAllocatorAccess::SegmentsOwnedByClient(
+    const UUID& client_id) const {
+    std::set<std::string> excluded;
+    if (client_by_name_ != nullptr && client_id != UUID{}) {
+        for (const auto& [name, owner] : *client_by_name_) {
+            if (owner == client_id) excluded.insert(name);
+        }
+    }
+    return excluded;
+}
+
 std::set<std::string> ScopedAllocatorAccess::SegmentsNotAllowed(
     const PlacementConstraint& constraint) const {
     std::set<std::string> excluded;
@@ -165,11 +176,8 @@ std::set<std::string> ScopedAllocatorAccess::SegmentsNotAllowed(
         // above still covers it unless that client has a registration on a
         // host other than copy.host; exact per-registration owners are not
         // visible here.
-        if (client_by_name_ != nullptr) {
-            for (const auto& [name, owner] : *client_by_name_) {
-                if (owner == copy.client) excluded.insert(name);
-            }
-        }
+        auto owned = SegmentsOwnedByClient(copy.client);
+        excluded.insert(owned.begin(), owned.end());
     }
     return excluded;
 }

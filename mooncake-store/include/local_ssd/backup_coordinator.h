@@ -267,6 +267,8 @@ class SsdBackupCoordinator {
     };
     [[nodiscard]] std::optional<ClientSnapshot> SnapshotForTest(
         const UUID& client) const;
+    // Tests: number of PendingSource entries currently held in sources_.
+    [[nodiscard]] size_t PendingSourceCountForTest() const;
 
    private:
     // Batches of one source that share one constraint: the source plus the
@@ -486,6 +488,10 @@ class SsdBackupCoordinator {
     uint64_t WaitingBytesLocked() const;
     // GetHost for a caller holding mutex_.
     std::string HostOfLocked(const UUID& client) const;
+    // Drop empty PendingSource entries that are no longer referenced by any
+    // undelivered queued batch, bounding sources_ growth across cross-node
+    // promotions and client churn.
+    void PruneEmptySourcesLocked();
     // `source` (at `source_host`, if known) and `apart_from`, with each
     // empty host looked up. Some hosts may still be empty.
     PlacementConstraint ResolveLocked(

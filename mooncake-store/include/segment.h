@@ -343,6 +343,9 @@ class ScopedAllocatorAccess {
     // its clients, or not known to be off every one of its hosts.
     std::set<std::string> SegmentsNotAllowed(
         const PlacementConstraint& constraint) const;
+    // Names of segments indexed to `client_id` (best-effort fallback when the
+    // client's host is unknown).
+    std::set<std::string> SegmentsOwnedByClient(const UUID& client_id) const;
 
    private:
     const AllocatorManager& allocator_manager_;

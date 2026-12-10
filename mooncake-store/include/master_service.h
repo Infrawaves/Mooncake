@@ -918,12 +918,19 @@ class MasterService {
     /**
      * @brief Stage a PROCESSING MEMORY replica for an existing key. Allocates
      * DRAM via the existing AllocationStrategy, optionally biased toward the
-     * caller's local memory segment via preferred_segments. A promotion from
-     * an SSD backup never allocates on the backup holder's host, nor on a
-     * segment whose host is unknown; one from the primary SSD copy avoids
-     * the host of the object's registered backup the same way, when known. The
-     * new replica is invisible to readers until NotifyPromotionSuccess flips it
-     * to COMPLETE.
+     * caller's local memory segment via preferred_segments. Prefers DRAM off
+     * the backup holder's host, then off the holder's client only (another
+     * client on its host), then unconstrained. A promotion from an SSD backup
+     * never keeps a copy on the holder itself: when only the unconstrained try
+     * finds room and that room is on the holder, the probe copy is freed and
+     * the call fails with UNAVAILABLE_IN_CURRENT_STATUS, so PrefetchKeys does
+     * not read a placement refusal as cluster-wide DRAM pressure. When even the
+     * unconstrained try finds no room it fails with NO_AVAILABLE_HANDLE, as
+     * any allocation would. Only the allocator's own errors are returned
+     * otherwise; a try moves on only after NO_AVAILABLE_HANDLE. A copy that
+     * lands on the backup's host gets an off-host successor backup from
+     * ReconcileBackup after commit. The new replica is invisible to readers
+     * until NotifyPromotionSuccess flips it to COMPLETE.
      *
      * Only the holder client (the one owning the source LOCAL_DISK replica)
      * is authorized to call this. Other clients receive INVALID_PARAMS.

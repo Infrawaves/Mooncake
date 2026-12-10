@@ -1030,6 +1030,7 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
         RetryAllDeferred(now);
     }
     FlushAgedSources(now);
+    PruneEmptySourcesLocked();
     MaybeLogSummary(now);
     while (!c.queued.empty() &&
            response.batches.size() < config_.max_batches_per_heartbeat) {
@@ -1363,6 +1364,36 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
     // After both: a batch whose source was this client too is dropped, and
     // the client cannot be picked again.
     RequeueRemovedHolderLocked(std::move(undelivered), now);
+    PruneEmptySourcesLocked();
+}
+
+void SsdBackupCoordinator::PruneEmptySourcesLocked() {
+    if (sources_.empty()) return;
+    // Collect source_keys still referenced by undelivered queued batches:
+    // RequeueBatch looks them up if their holder stalls or is removed.
+    std::unordered_set<SourceKey> referenced;
+    for (const auto& [id, cand] : clients_) {
+        for (const auto& batch : cand.queued) {
+            if (auto it = cand.inflight.find(batch.batch_id);
+                it != cand.inflight.end()) {
+                referenced.insert(it->second.source_key);
+            }
+        }
+    }
+    for (auto it = sources_.begin(); it != sources_.end();) {
+        const auto& pending = it->second;
+        if (pending.items.empty() && pending.deferred.empty() &&
+            referenced.find(it->first) == referenced.end()) {
+            it = sources_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t SsdBackupCoordinator::PendingSourceCountForTest() const {
+    MutexLocker lock(&mutex_);
+    return sources_.size();
 }
 
 uint64_t SsdBackupCoordinator::WaitingBytesLocked() const {

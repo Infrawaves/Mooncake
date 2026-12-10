@@ -8823,6 +8823,16 @@ const Replica* MasterService::OffHostBackup(const ObjectMetadata& metadata,
     return backup;
 }
 
+namespace {
+// The client of this SSD copy is terminally OFFLINE: offboarding will sweep the
+// copy. A copy without a liveness record, or whose client is only SUSPECTED,
+// is not.
+bool OwnerIsTerminallyOffline(const Replica& r) {
+    const auto liveness = r.getClientLiveness();
+    return liveness != nullptr && !liveness->ShouldRetainResources();
+}
+}  // namespace
+
 PlacementConstraint MasterService::BackupConstraintFor(
     const ObjectMetadata& metadata, const std::optional<DramPlacement>& dram) {
     PlacementConstraint constraint;
@@ -8830,6 +8840,11 @@ PlacementConstraint MasterService::BackupConstraintFor(
     metadata.VisitReplicas(
         &Replica::fn_is_local_disk_replica, [&](const Replica& r) {
             if (!r.is_completed() && !r.is_processing()) return;
+            // Skip replicas whose client is already terminally OFFLINE:
+            // RemoveClient has erased its host while ClearStaleHandles is
+            // still sweeping its replicas. SUSPECTED owners keep
+            // ShouldRetainResources() == true and stay constrained (R5).
+            if (OwnerIsTerminallyOffline(r)) return;
             const auto owner = r.get_local_disk_client_id();
             if (!owner) {
                 // An owner that cannot be named cannot be avoided.
@@ -9956,16 +9971,20 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         return PromotionQueueResult::kMemoryReplicaPresent;
     }
 
-    // Find the LOCAL_DISK source replica.
+    // Find the LOCAL_DISK source replica. A primary SSD copy whose client is
+    // terminally OFFLINE is awaiting offboarding and cannot be read; skip it
+    // so the backup can be used instead.
     Replica* source = nullptr;
-    metadata.VisitReplicas(&Replica::fn_is_local_disk_replica,
-                           [&source](Replica& r) {
-                               if (source == nullptr) source = &r;
-                           });
+    metadata.VisitReplicas(
+        &Replica::fn_is_local_disk_replica, [&source](Replica& r) {
+            if (source == nullptr && !OwnerIsTerminallyOffline(r)) {
+                source = &r;
+            }
+        });
     if (source == nullptr) {
-        // No primary SSD copy (its owner is gone): fall back to a completed
-        // SSD backup. The holder-only gate then routes the task to the
-        // backup's owner, which reads its own disk like any other holder.
+        // No usable primary SSD copy (its owner is gone): fall back to a
+        // completed SSD backup. The holder-only gate then routes the task to
+        // the backup's owner, which reads its own disk like any other holder.
         metadata.VisitReplicas(&Replica::fn_is_local_disk_backup_replica,
                                [&source](Replica& r) {
                                    if (source == nullptr && r.is_completed()) {
@@ -10086,11 +10105,13 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
     }
 
     // Find a COMPLETE LOCAL_DISK source replica. A still-PROCESSING disk
-    // replica (offload in flight) is not readable yet.
+    // replica (offload in flight) is not readable yet, nor is one whose
+    // client is terminally OFFLINE.
     Replica* source = nullptr;
     metadata.VisitReplicas(&Replica::fn_is_local_disk_replica,
                            [&source](Replica& r) {
-                               if (source == nullptr && r.is_completed()) {
+                               if (source == nullptr && r.is_completed() &&
+                                   !OwnerIsTerminallyOffline(r)) {
                                    source = &r;
                                }
                            });
@@ -10232,23 +10253,36 @@ auto MasterService::PromotionAllocStart(
     if (promotion_task->alloc_id != 0) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
-    // From an SSD backup the DRAM copy goes to another host than the
-    // backup's holder (the only client allowed here), so the backup stays
-    // the object's off-host copy. Without the holder's host that cannot be
-    // ensured: fail like a full cluster and keep the backup.
+    // Keep the promoted DRAM copy off the backup holder's host when there is
+    // room, so the backup keeps protecting it; promotion speeds up reads and
+    // must not fail just because of that preference. Three tries:
+    //   1. off the holder's host and client (only the client if its host is
+    //      unknown);
+    //   2. off the holder's client only (another client on the same host);
+    //   3. unconstrained.
+    // A promotion from a backup never keeps a copy on the holder itself: the
+    // holder is the caller, preferred and likely to win, and its DRAM copy
+    // would then be offloaded to the same SSD that holds the backup of the
+    // same key. For it the third try only tells why the first ones failed:
+    //   - no room even unconstrained: NO_AVAILABLE_HANDLE, real DRAM pressure;
+    //   - room only on the holder: the probe copy is freed at once and the
+    //     call fails with UNAVAILABLE_IN_CURRENT_STATUS, a refusal that
+    //     PrefetchKeys must not read as cluster-wide pressure;
+    //   - room off the holder (the allocator gave up early before): kept. It
+    //     avoids the holder client (try 2) but not necessarily its host
+    //     (try 1); ReconcileBackup then queues an off-host successor.
+    // Whether a copy is on the holder is decided by its buffer's owning
+    // registration, for every try: segment names may be shared between
+    // clients, so the name-based exclusions can miss one of the holder's.
+    // Where the copy lands on the backup's host, ReconcileBackup in
+    // NotifyPromotionSuccess queues an off-host successor.
     const bool from_backup = promotion_task->from_backup;
-    if (from_backup && holder_host.empty()) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    // From the primary SSD copy, the DRAM copy also stays off the host of
-    // the object's registered backup, so that backup keeps protecting it
-    // (no successor to write, no time with both copies on one host). With
-    // no other room the promotion fails and the SSD copies stay. A backup of
-    // unknown host fails it too: its host cannot be avoided, and placing the
-    // DRAM copy next to it is what this check is for.
-    PlacementConstraint apart_from;
+    // The backup holder to keep the copy away from, and its host if known.
+    std::optional<UUID> avoid_holder;
+    std::string avoid_host;
     if (from_backup) {
-        apart_from.Add({client_id, holder_host});
+        avoid_holder = client_id;
+        avoid_host = holder_host;
     } else {
         const Replica* backup = nullptr;
         metadata.VisitReplicas(
@@ -10258,16 +10292,9 @@ auto MasterService::PromotionAllocStart(
                 }
             });
         if (backup != nullptr) {
-            const auto holder = backup->get_local_disk_client_id();
-            apart_from.Add(
-                {holder.value_or(UUID{}),
-                 holder ? ssd_backup_.GetHost(*holder) : std::string()});
+            avoid_holder = backup->get_local_disk_client_id();
+            if (avoid_holder) avoid_host = ssd_backup_.GetHost(*avoid_holder);
         }
-    }
-    if (std::any_of(apart_from.must_differ_from.begin(),
-                    apart_from.must_differ_from.end(),
-                    [](const ReplicaLocation& l) { return l.host.empty(); })) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
     if (auto grown = accessor.Grow(size); !grown) {
@@ -10290,16 +10317,56 @@ auto MasterService::PromotionAllocStart(
     // replica and task state are committed or rolled back.
     serving_guard.reset();
     AllocatorManager allocator_snapshot;
-    std::set<std::string> excluded_segments;
+    std::set<std::string> excluded_segments;         // try 1
+    std::set<std::string> client_excluded_segments;  // try 2
     {
         ScopedAllocatorAccess allocator_access =
             segment_manager_.getAllocatorAccess();
         allocator_snapshot = allocator_access.SnapshotAllocatorManager();
-        excluded_segments = allocator_access.SegmentsNotAllowed(apart_from);
+        if (avoid_holder) {
+            // Try 2 avoids the holder alone, never other clients on its host.
+            client_excluded_segments =
+                allocator_access.SegmentsOwnedByClient(*avoid_holder);
+            if (!avoid_host.empty()) {
+                PlacementConstraint apart_from;
+                apart_from.Add({*avoid_holder, avoid_host});
+                excluded_segments =
+                    allocator_access.SegmentsNotAllowed(apart_from);
+            } else {
+                excluded_segments = client_excluded_segments;
+            }
+        }
     }
+    const auto no_room = [](const auto& result) {
+        return !result && result.error() == ErrorCode::NO_AVAILABLE_HANDLE;
+    };
     auto allocation_result = allocation_strategy_->Allocate(
         allocator_snapshot, size, config.replica_num, preferred_segments,
         excluded_segments);
+    if (no_room(allocation_result) &&
+        client_excluded_segments != excluded_segments) {
+        allocation_result = allocation_strategy_->Allocate(
+            allocator_snapshot, size, config.replica_num, preferred_segments,
+            client_excluded_segments);
+    }
+    if (no_room(allocation_result) && !excluded_segments.empty()) {
+        allocation_result = allocation_strategy_->Allocate(
+            allocator_snapshot, size, config.replica_num, preferred_segments);
+    }
+    if (from_backup && allocation_result && !allocation_result->empty()) {
+        const AllocatedBuffer* buffer =
+            allocation_result->front().get_memory_buffer();
+        const auto owner = buffer != nullptr
+                               ? segment_manager_.FindBufferOwner(*buffer)
+                               : std::nullopt;
+        if (!owner || owner->client_id == client_id) {
+            // On the holder, or not provably off it. Destroying the replica
+            // returns its buffer to the allocator (~AllocatedBuffer).
+            allocation_result->clear();
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+    }
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
