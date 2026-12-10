@@ -2,6 +2,7 @@
 
 #include "master_metric_manager.h"
 
+#include <algorithm>
 #include <functional>
 namespace mooncake {
 namespace {
@@ -118,6 +119,67 @@ std::vector<std::string> ScopedAllocatorAccess::GetHostOrderedSegments(
         return {};
     }
     return BuildHostOrderedSegments(*segments_by_host_, writer_host_id, key);
+}
+
+std::set<std::string> ScopedAllocatorAccess::SegmentsNotKnownOffHost(
+    const std::string& host_id) const {
+    // The allocator picks among all registrations of a name, so a name is
+    // safe only if every one of them is known to be on another host.
+    std::map<std::string, size_t> off_host_registrations;
+    std::set<std::string> excluded;
+    if (segments_by_host_ != nullptr) {
+        for (const auto& [host, segments_by_name] : *segments_by_host_) {
+            for (const auto& [name, segment_ids] : segments_by_name) {
+                if (host == host_id) {
+                    excluded.insert(name);
+                } else {
+                    off_host_registrations[name] += segment_ids.size();
+                }
+            }
+        }
+    }
+    for (const auto& name : allocator_manager_.getNames()) {
+        const auto* registrations = allocator_manager_.getAllocators(name);
+        const size_t total = registrations ? registrations->size() : 0;
+        const auto it = off_host_registrations.find(name);
+        if (it == off_host_registrations.end() || it->second < total) {
+            excluded.insert(name);  // some registration's host is unknown
+        }
+    }
+    return excluded;
+}
+
+std::set<std::string> ScopedAllocatorAccess::SegmentsOwnedByClient(
+    const UUID& client_id) const {
+    std::set<std::string> excluded;
+    if (client_by_name_ != nullptr && client_id != UUID{}) {
+        for (const auto& [name, owner] : *client_by_name_) {
+            if (owner == client_id) excluded.insert(name);
+        }
+    }
+    return excluded;
+}
+
+std::set<std::string> ScopedAllocatorAccess::SegmentsNotAllowed(
+    const PlacementConstraint& constraint) const {
+    std::set<std::string> excluded;
+    for (const auto& copy : constraint.must_differ_from) {
+        // An unknown host cannot be avoided: nothing is provably off it.
+        if (copy.host.empty()) {
+            const auto& names = allocator_manager_.getNames();
+            return std::set<std::string>(names.begin(), names.end());
+        }
+        auto off = SegmentsNotKnownOffHost(copy.host);
+        excluded.insert(off.begin(), off.end());
+        // client_by_name_ keeps one owner per name, so this misses a name the
+        // client shares with another client's registration. The host check
+        // above still covers it unless that client has a registration on a
+        // host other than copy.host; exact per-registration owners are not
+        // visible here.
+        auto owned = SegmentsOwnedByClient(copy.client);
+        excluded.insert(owned.begin(), owned.end());
+    }
+    return excluded;
 }
 
 StorageUsageSnapshot SegmentManager::GetMemoryUsageSnapshot() const {
@@ -305,6 +367,51 @@ void ScopedSegmentAccess::BindBufferToSegment(const UUID& segment_id,
                                               AllocatedBuffer& buffer) {
     segment_manager_->mounted_segments_.at(segment_id)
         .allocator_registration->BindBuffer(buffer);
+}
+
+std::optional<SegmentManager::BufferOwner> SegmentManager::FindBufferOwner(
+    const AllocatedBuffer& buffer) {
+    std::shared_lock<std::shared_mutex> lock(segment_mutex_);
+    // Fast path: the segment the name is indexed to, when the buffer is its
+    // own or the same client's (all of a client's registrations share its
+    // liveness record; several segments of one client may share a name).
+    const std::string name = buffer.getSegmentName();
+    if (auto id_it = segment_id_by_name_.find(name);
+        id_it != segment_id_by_name_.end()) {
+        auto mounted_it = mounted_segments_.find(id_it->second);
+        auto client_it = client_by_name_.find(name);
+        if (mounted_it != mounted_segments_.end() &&
+            client_it != client_by_name_.end() &&
+            mounted_it->second.allocator_registration) {
+            const auto& registration =
+                *mounted_it->second.allocator_registration;
+            const auto record = buffer.getClientLiveness();
+            if (registration.OwnsBuffer(buffer) ||
+                (record != nullptr &&
+                 record ==
+                     std::atomic_load_explicit(&registration.client_liveness_,
+                                               std::memory_order_acquire))) {
+                return BufferOwner{client_it->second,
+                                   mounted_it->second.segment.host_id};
+            }
+        }
+    }
+    // Another client registered a segment of the same name: find the
+    // registration that holds the buffer.
+    for (const auto& [segment_id, mounted] : mounted_segments_) {
+        if (!mounted.allocator_registration ||
+            !mounted.allocator_registration->OwnsBuffer(buffer)) {
+            continue;
+        }
+        for (const auto& [client_id, segment_ids] : client_segments_) {
+            if (std::find(segment_ids.begin(), segment_ids.end(), segment_id) !=
+                segment_ids.end()) {
+                return BufferOwner{client_id, mounted.segment.host_id};
+            }
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 bool ScopedSegmentAccess::RebindBufferToOwningSegment(AllocatedBuffer& buffer) {

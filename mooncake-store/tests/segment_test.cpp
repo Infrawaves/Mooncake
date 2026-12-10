@@ -1311,4 +1311,74 @@ TEST_F(SegmentTest, QuerySegments) {
     ASSERT_EQ(capacity, 0);
 }
 
+// Host exclusion for a promotion from an SSD backup: a name is excluded if
+// any of its registrations is on the holder's host or has no known host,
+// since the allocator may pick any registration of the name.
+TEST_F(SegmentTest, SegmentsNotKnownOffHostCoversEveryRegistration) {
+    SegmentManager segment_manager;
+    uintptr_t base = 0x100000000;
+    auto mount = [&](const std::string& name, const std::string& host) {
+        auto segment_access = segment_manager.getSegmentAccess();
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = name;
+        segment.size = 1024 * 1024 * 16;
+        segment.base = base;
+        segment.host_id = host;
+        base += segment.size;
+        ASSERT_EQ(segment_access.MountSegment(segment, generate_uuid(),
+                                              client_liveness_),
+                  ErrorCode::OK);
+    };
+    mount("remote", "h_remote");
+    mount("holder", "h_holder");
+    mount("unknown", "");
+    mount("mixed_unknown", "h_remote");
+    mount("mixed_unknown", "");
+    mount("mixed_holder", "h_remote");
+    mount("mixed_holder", "h_holder");
+    mount("remote_twice", "h_remote");
+    mount("remote_twice", "h_other");
+
+    auto allocator_access = segment_manager.getAllocatorAccess();
+    EXPECT_EQ(allocator_access.SegmentsNotKnownOffHost("h_holder"),
+              (std::set<std::string>{"holder", "unknown", "mixed_unknown",
+                                     "mixed_holder"}));
+}
+
+TEST_F(SegmentTest, SegmentsNotAllowedFollowsThePlacementRule) {
+    SegmentManager segment_manager;
+    uintptr_t base = 0x100000000;
+    const UUID owner_a = generate_uuid();
+    auto mount = [&](const std::string& name, const std::string& host,
+                     const UUID& client) {
+        auto segment_access = segment_manager.getSegmentAccess();
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = name;
+        segment.size = 1024 * 1024 * 16;
+        segment.base = base;
+        segment.host_id = host;
+        base += segment.size;
+        ASSERT_EQ(
+            segment_access.MountSegment(segment, client, client_liveness_),
+            ErrorCode::OK);
+    };
+    mount("a_seg", "h_a", owner_a);
+    mount("b_seg", "h_b", generate_uuid());
+    mount("c_seg", "h_c", generate_uuid());
+    mount("unknown", "", generate_uuid());
+    auto allocator_access = segment_manager.getAllocatorAccess();
+    PlacementConstraint none;
+    EXPECT_TRUE(allocator_access.SegmentsNotAllowed(none).empty());
+    PlacementConstraint apart;
+    apart.Add({owner_a, "h_a"});
+    apart.Add({generate_uuid(), "h_b"});
+    EXPECT_EQ(allocator_access.SegmentsNotAllowed(apart),
+              (std::set<std::string>{"a_seg", "b_seg", "unknown"}));
+    // A copy of unknown host: no segment is provably apart from it.
+    apart.Add({generate_uuid(), ""});
+    EXPECT_EQ(allocator_access.SegmentsNotAllowed(apart).size(), 4u);
+}
+
 }  // namespace mooncake

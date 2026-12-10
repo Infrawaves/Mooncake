@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "mutex.h"
+#include "placement/placement_constraint.h"
 #include "types.h"
 
 namespace mooncake {
@@ -172,9 +173,16 @@ class SsdBackupCoordinator {
     [[nodiscard]] const Config& GetConfig() const { return config_; }
 
     // Record a newly written object whose DRAM copy lives on `source`.
-    // `also_avoid`: another client whose machine must not hold the backup
-    // either (e.g. the primary SSD owner when it differs from the DRAM
-    // source). Items with different `also_avoid` are batched separately.
+    // `apart_from`: the object's other copies the backup must not share a
+    // machine with (see placement/placement_constraint.h), e.g. its primary
+    // SSD copy. The source itself is always added. A copy whose host is
+    // empty here is looked up when the batch is placed; one still unknown
+    // then fails the batch closed. Items are batched per (source, the
+    // clients in `apart_from`).
+    void OnPut(const UUID& source, const std::string& source_host,
+               BackupTaskItem item, Clock::time_point now,
+               PlacementConstraint apart_from);
+    // Same, with at most one other client to stay apart from.
     void OnPut(const UUID& source, const std::string& source_host,
                BackupTaskItem item, Clock::time_point now = Clock::now(),
                std::optional<UUID> also_avoid = std::nullopt);
@@ -196,7 +204,9 @@ class SsdBackupCoordinator {
     bool OnBatchDone(const UUID& client, uint64_t batch_id);
     // Release active-task index entries for one object version if they still
     // belong to `batch_id` (and `holder` when known). Call under the object
-    // lock right after registering the backup replica.
+    // lock once the batch's entry for the object is settled: its backup
+    // registered, or its registration refused (before queueing a successor,
+    // which this entry would otherwise deduplicate).
     void CompleteActiveTask(const std::string& tenant_id,
                             const std::string& key, int64_t version,
                             uint64_t batch_id,
@@ -220,6 +230,9 @@ class SsdBackupCoordinator {
     // filled in when a backup descriptor is handed to a reader. Empty when
     // the client has not sent a backup heartbeat to this master yet.
     [[nodiscard]] std::string GetEndpoint(const UUID& client) const;
+    // Physical host of `client` as known here (segment mount or backup
+    // heartbeat); empty when unknown. Safe under a key lock.
+    [[nodiscard]] std::string GetHost(const UUID& client) const;
 
     // Ask the holder of a backup to refresh its LRU time.
     void EnqueueRefresh(const UUID& holder, BackupRefreshItem item);
@@ -254,14 +267,24 @@ class SsdBackupCoordinator {
     };
     [[nodiscard]] std::optional<ClientSnapshot> SnapshotForTest(
         const UUID& client) const;
+    // Tests: number of PendingSource entries currently held in sources_.
+    [[nodiscard]] size_t PendingSourceCountForTest() const;
 
    private:
+    // Batches of one source that share one constraint: the source plus the
+    // clients its backups must stay apart from.
+    using SourceKey = std::string;
+    static SourceKey MakeSourceKey(const UUID& source,
+                                   const PlacementConstraint& apart_from);
+
     struct PendingSource {
         uint64_t group_id = 0;
         UUID source{};
-        std::optional<UUID> also_avoid;
         std::string host;
-        std::string avoid_host;
+        // The other copies, as given to OnPut (hosts may be empty).
+        PlacementConstraint apart_from;
+        // At flush: the source and apart_from with every host filled in.
+        PlacementConstraint resolved;
         std::vector<BackupTaskItem> items;
         // Position in `items` of each pending tenant/key: a later put of the
         // same key replaces its task (one task identity per key and batch).
@@ -284,7 +307,7 @@ class SsdBackupCoordinator {
     struct ActiveTask {
         int64_t version = 0;
         UUID source{};
-        std::optional<UUID> also_avoid;
+        SourceKey source_key;
         uint64_t batch_id = 0;   // > 0 when placed/dispatched, else 0
         uint64_t group_id = 0;   // > 0 while forming or deferred, else 0
         UUID holder{};           // set once placed on a candidate
@@ -314,8 +337,8 @@ class SsdBackupCoordinator {
         Clock::time_point oldest_put{};
     };
     bool RemoveTaskFromWaitingSourceLocked(const std::string& sk,
-                                           int64_t version, const UUID& source,
-                                           std::optional<UUID> also_avoid,
+                                           int64_t version,
+                                           const SourceKey& source_key,
                                            uint64_t group_id,
                                            WaitingTaskMeta* meta = nullptr);
     bool RemoveTaskFromQueuedBatchLocked(const std::string& sk, int64_t version,
@@ -334,10 +357,10 @@ class SsdBackupCoordinator {
         // batches time out (R8-Q2); a queued one waits for its heartbeat, or
         // is moved to another client if this one goes stale or is removed.
         bool delivered = false;
-        // To place a queued batch again: its source entry (source,
-        // also_avoid), when it first waited or was queued (its age), and
-        // its oldest put (latency measurement).
-        std::pair<UUID, UUID> source_key{};
+        // To place a queued batch again: its source entry, when it first
+        // waited or was queued (its age), and its oldest put (latency
+        // measurement).
+        SourceKey source_key;
         Clock::time_point since{};
         Clock::time_point oldest_put{};
     };
@@ -408,10 +431,7 @@ class SsdBackupCoordinator {
 
     const Config config_;
     mutable Mutex mutex_;
-    // Keyed by (source, also_avoid or zero UUID).
-    std::unordered_map<std::pair<UUID, UUID>, PendingSource,
-                       boost::hash<std::pair<UUID, UUID>>>
-        sources_ GUARDED_BY(mutex_);
+    std::unordered_map<SourceKey, PendingSource> sources_ GUARDED_BY(mutex_);
     ClientMap clients_ GUARDED_BY(mutex_);
     uint64_t next_batch_id_ GUARDED_BY(mutex_) = 1;
     Stats stats_ GUARDED_BY(mutex_);
@@ -466,6 +486,17 @@ class SsdBackupCoordinator {
     // capacity before any re-queueing runs.
     void ExpireAllLocked(Clock::time_point now);
     uint64_t WaitingBytesLocked() const;
+    // GetHost for a caller holding mutex_.
+    std::string HostOfLocked(const UUID& client) const;
+    // Drop empty PendingSource entries that are no longer referenced by any
+    // undelivered queued batch, bounding sources_ growth across cross-node
+    // promotions and client churn.
+    void PruneEmptySourcesLocked();
+    // `source` (at `source_host`, if known) and `apart_from`, with each
+    // empty host looked up. Some hosts may still be empty.
+    PlacementConstraint ResolveLocked(
+        const UUID& source, const std::string& source_host,
+        const PlacementConstraint& apart_from) const;
 };
 
 }  // namespace mooncake

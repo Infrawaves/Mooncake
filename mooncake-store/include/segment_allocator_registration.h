@@ -32,6 +32,7 @@ class SegmentAllocatorRegistration {
     friend class AllocatorManager;
     friend class ScopedNoFSegmentAccess;
     friend class ScopedSegmentAccess;
+    friend class SegmentManager;  // FindBufferOwner
 };
 
 }  // namespace mooncake

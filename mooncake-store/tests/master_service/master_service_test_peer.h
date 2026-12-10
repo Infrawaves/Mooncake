@@ -36,6 +36,65 @@ class MasterServiceTestPeer {
     using PromotionTask = mooncake::PromotionTask;
     using NamespaceEvictionResult = MasterService::NamespaceEvictionResult;
 
+    // Make the SSD backup coordinator forget `client` (and its host) while
+    // the master keeps its mounts and replicas: its host is then unknown.
+    static void ForgetBackupClientHostForTesting(MasterService& service,
+                                                 const UUID& client) {
+        service.ssd_backup_.RemoveClient(client);
+    }
+
+    // Transition `client`'s liveness record to SUSPECTED or terminally OFFLINE
+    // without sweeping its replicas yet (simulating the window between
+    // RemoveClient and ClearStaleHandles during client offboarding).
+    static void SetClientLivenessForTesting(MasterService& service,
+                                            const UUID& client,
+                                            ClientLivenessState target) {
+        const auto record = service.FindClientRecord(client);
+        if (!record) return;
+        const auto now = ClientLivenessRecord::Clock::now();
+        const auto zero = ClientLivenessRecord::Clock::duration::zero();
+        if (target == ClientLivenessState::SUSPECTED ||
+            target == ClientLivenessState::OFFLINE) {
+            (void)record->Evaluate(now, zero, zero);
+        }
+        if (target == ClientLivenessState::OFFLINE) {
+            (void)record->Evaluate(now, zero, zero);
+        }
+    }
+
+    // The liveness record carried by `owner`'s primary SSD copy of `key`, or
+    // nullopt when there is no such copy.
+    static std::optional<std::shared_ptr<ClientLivenessRecord>>
+    PrimarySsdLivenessForTesting(MasterService& service, const std::string& key,
+                                 const UUID& owner) {
+        std::shared_lock<std::shared_mutex> lock(service.master_state_mutex_);
+        MasterService::MetadataAccessorRO accessor(&service,
+                                                   TenantId::Default(), key);
+        if (!accessor.Exists()) return std::nullopt;
+        std::optional<std::shared_ptr<ClientLivenessRecord>> found;
+        accessor.Get().VisitReplicas(
+            &Replica::fn_is_local_disk_replica, [&](const Replica& r) {
+                if (!found && r.get_local_disk_client_id() == owner) {
+                    found = r.getClientLiveness();
+                }
+            });
+        return found;
+    }
+
+    // Drop `client` from the segment manager's owner indexes (its mounts
+    // stay): buffer owner lookups for its segments then find no owner.
+    static void ForgetSegmentOwnerForTesting(MasterService& service,
+                                             const UUID& client) {
+        auto& segments = service.segment_manager_;
+        std::unique_lock<std::shared_mutex> lock(segments.segment_mutex_);
+        segments.client_segments_.erase(client);
+        for (auto it = segments.client_by_name_.begin();
+             it != segments.client_by_name_.end();) {
+            it = it->second == client ? segments.client_by_name_.erase(it)
+                                      : std::next(it);
+        }
+    }
+
     static constexpr auto kDynamicReplicationWindowEntryLimit =
         DynamicReplicationController::kWindowEntryLimit;
     static constexpr auto kMaxPromotionExecutionFailures =

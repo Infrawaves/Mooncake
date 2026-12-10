@@ -730,6 +730,9 @@ class CxlAllocationStrategy : public AllocationStrategy {
         }
 
         const std::string& cxl_segment_name = preferred_segments[0];
+        if (excluded_segments.contains(cxl_segment_name)) {
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
 
         VLOG(1) << "Do cxl allocate, overwritten segment=" << cxl_segment_name;
 

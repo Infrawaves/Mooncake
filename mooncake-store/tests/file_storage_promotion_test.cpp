@@ -433,6 +433,28 @@ TEST_F(FileStoragePromotionTest, PrefetchKeysStopsBatchOnDramPressure) {
     EXPECT_EQ(fake->notify_failure_keys, std::vector<std::string>({"pk1"}));
 }
 
+// A placement refusal (the master's UNAVAILABLE_IN_CURRENT_STATUS for a
+// promotion from a backup with room only on its holder) is a failure of that
+// key alone: no DRAM pressure, the batch goes on, and the master slot is
+// released.
+TEST_F(FileStoragePromotionTest, PrefetchKeysContinuesOnPlacementRefusal) {
+    fake->alloc_overrides["pk1"] = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+
+    bool dram_pressure = false;
+    std::vector<std::pair<std::string, bool>> done;
+    auto res = file_storage->PrefetchKeys(
+        {"pk1", "pk2", "pk3"}, {1024, 1024, 1024}, &dram_pressure,
+        [&done](const std::string& key, bool ok) {
+            done.emplace_back(key, ok);
+        });
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(dram_pressure);
+    EXPECT_EQ(fake->alloc_calls.load(), 3);
+    ASSERT_EQ(done.size(), 3u);
+    EXPECT_EQ(done[0], std::make_pair(std::string("pk1"), false));
+    EXPECT_EQ(fake->notify_failure_keys.front(), "pk1");
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {

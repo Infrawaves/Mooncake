@@ -28,6 +28,7 @@
 #include <ylt/util/expected.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "placement/placement_constraint.h"
 #include "allocation_strategy.h"
 #include "background_worker.h"
 #include "client_liveness.h"
@@ -803,10 +804,16 @@ class MasterService {
      * an SSD backup replica owned by `client_id`, unless the object changed
      * (version mismatch), vanished, or already has a backup.
      */
-    // Returns the indices of written entries the master refused because the
-    // object changed (re-put: version mismatch) or no longer exists; the
-    // client must drop those keys from its local backup index, or the stale
-    // copy would block a later backup of the new version.
+    // Returns the indices of written entries the master refused: the object
+    // changed (re-put: version mismatch) or no longer exists, or the backup
+    // would not be off the host of the object's current DRAM copy (it moved
+    // since the batch was placed), or the object already has a backup off
+    // that host. The client must drop those keys from its local backup index,
+    // or the stale copy would block a later backup of the new version. A
+    // refused placement queues a successor from the DRAM copy when the
+    // object has no backup off its host. An entry this client already
+    // registered (a resent ACK) is not refused. Placement assumes one DRAM
+    // copy per object.
     auto NotifyBackupDone(const UUID& client_id, uint64_t batch_id,
                           const std::vector<BackupTaskItem>& tasks,
                           const std::vector<StorageObjectMetadata>& metadatas)
@@ -824,9 +831,11 @@ class MasterService {
                               const std::vector<BackupRefreshItem>& keys)
         -> tl::expected<std::vector<uint8_t>, ErrorCode>;
 
-    // A backup holder is leaving: queue new backups for its objects whose
-    // primary is still in another client's DRAM.
-    void RequeueBackupsHeldBy(const UUID& holder);
+    // A backup holder is leaving: queue new backups for its objects from
+    // their readable DRAM copy. The holder's own DRAM copy counts only with
+    // `holder_dram_stays` (just its SSD was unmounted, not the client).
+    void RequeueBackupsHeldBy(const UUID& holder,
+                              bool holder_dram_stays = false);
 
     // Read fallback: for each key, only its completed SSD backup (endpoint
     // filled from the holder's heartbeat), even while other replicas look
@@ -909,8 +918,19 @@ class MasterService {
     /**
      * @brief Stage a PROCESSING MEMORY replica for an existing key. Allocates
      * DRAM via the existing AllocationStrategy, optionally biased toward the
-     * caller's local memory segment via preferred_segments. The new replica is
-     * invisible to readers until NotifyPromotionSuccess flips it to COMPLETE.
+     * caller's local memory segment via preferred_segments. Prefers DRAM off
+     * the backup holder's host, then off the holder's client only (another
+     * client on its host), then unconstrained. A promotion from an SSD backup
+     * never keeps a copy on the holder itself: when only the unconstrained try
+     * finds room and that room is on the holder, the probe copy is freed and
+     * the call fails with UNAVAILABLE_IN_CURRENT_STATUS, so PrefetchKeys does
+     * not read a placement refusal as cluster-wide DRAM pressure. When even the
+     * unconstrained try finds no room it fails with NO_AVAILABLE_HANDLE, as
+     * any allocation would. Only the allocator's own errors are returned
+     * otherwise; a try moves on only after NO_AVAILABLE_HANDLE. A copy that
+     * lands on the backup's host gets an off-host successor backup from
+     * ReconcileBackup after commit. The new replica is invisible to readers
+     * until NotifyPromotionSuccess flips it to COMPLETE.
      *
      * Only the holder client (the one owning the source LOCAL_DISK replica)
      * is authorized to call this. Other clients receive INVALID_PARAMS.
@@ -1673,24 +1693,83 @@ class MasterService {
     // Pushes an offload mirror for `replica` onto its host client's LocalSSD
     // mailbox. When `mirror_clients` is non-null, the destination client is
     // appended to it on success.
-    // Re-protection. A promotion served from a backup leaves the object with
-    // a DRAM copy only: give it a primary SSD copy and a fresh backup, as a
-    // new put would. Requires the key's lock.
+    // Re-protection of an object promoted while it has no primary SSD copy
+    // (typically read from its backup). From the new DRAM copy: the DRAM
+    // owner's SSD is offered the primary copy, and a backup is queued unless
+    // a readable one on another host than the DRAM owner's is left, which is
+    // refreshed instead. Each part runs whatever the other does. Requires
+    // the key's lock.
     void ReprotectAfterBackupPromotion(const ObjectIdentity& object_id,
                                        ObjectMetadata& metadata,
                                        route::ObjectState& state,
                                        Replica& memory_replica);
-    // A promotion served from the primary SSD copy of an object that has no
-    // backup (its backup was evicted on the holder, or never placed): queue
-    // a new backup from the fresh DRAM copy. An existing backup was already
-    // refreshed by the SSD read that triggered the promotion. Requires the
-    // key's lock.
+    // A promotion served from the primary SSD copy of an object without a
+    // backup that protects the new DRAM copy (none: evicted on the holder or
+    // never placed; or the DRAM copy landed on its holder's host): queue a
+    // new backup from the fresh DRAM copy. A backup that still protects it
+    // was already refreshed by the SSD read that triggered the promotion.
+    // Requires the key's lock.
     void RearmBackupAfterPrimaryPromotion(const ObjectIdentity& object_id,
                                           const ObjectMetadata& metadata,
                                           const Replica& memory_replica);
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr);
+    // The client owning a memory replica's buffer, from the registration
+    // that holds it (not by segment name, which several clients may share).
+    std::optional<UUID> MemoryReplicaOwner(const Replica& replica);
+
+    // SSD backup placement against an object's DRAM copy (one per object is
+    // assumed). Require the key's lock.
+    struct DramPlacement {
+        UUID client_id;
+        std::string host_id;  // empty when unknown
+    };
+    // The readable DRAM copy's owner, from the registration holding its
+    // buffer; host from that segment, else the client's known host.
+    std::optional<DramPlacement> CurrentDramPlacement(
+        const ObjectMetadata& metadata);
+    // A readable backup whose holder still has its SSD mounted and passes
+    // BackupPlacementOk: the object's off-host protection. A holder that has
+    // not published its endpoint yet still counts (the copy is on its disk);
+    // readers skip it until the endpoint arrives.
+    const Replica* OffHostBackup(const ObjectMetadata& metadata,
+                                 const DramPlacement& dram);
+    // The copies a backup of this object must not share a machine with: its
+    // DRAM copy (when located) and every primary SSD copy that is complete
+    // or being written (a copy whose owner is unknown is listed with no
+    // client and no host, so the rule cannot pass). Backups are not listed:
+    // a new backup replaces the old one. Dispatch, registration and
+    // re-protection all build the constraint here (see
+    // placement/placement_constraint.h).
+    PlacementConstraint BackupConstraintFor(
+        const ObjectMetadata& metadata,
+        const std::optional<DramPlacement>& dram);
+    // CheckPlacement of a backup on `holder` against BackupConstraintFor.
+    PlacementVerdict BackupPlacement(const ObjectMetadata& metadata,
+                                     const std::optional<DramPlacement>& dram,
+                                     const UUID& holder);
+    bool BackupPlacementOk(const ObjectMetadata& metadata,
+                           const std::optional<DramPlacement>& dram,
+                           const UUID& holder) {
+        return BackupPlacement(metadata, dram, holder) ==
+               PlacementVerdict::kAllowed;
+    }
+    // Queue a backup from the DRAM copy, apart from BackupConstraintFor.
+    // Nothing when the DRAM host is unknown: the placement could not be
+    // checked.
+    void QueueBackupFromDram(const ObjectIdentity& object_id,
+                             const ObjectMetadata& metadata,
+                             const DramPlacement& dram);
+    // After the object's copies changed (a promotion committed): keep a
+    // readable backup the rule still allows for the copies present now, and
+    // refresh its LRU when `refresh_kept`; otherwise queue one from the DRAM
+    // copy. The old backup stays until the new one registers and replaces
+    // it. Requires the key's lock.
+    enum class BackupReconcile { kNoDramCopy, kKept, kQueued };
+    BackupReconcile ReconcileBackup(const ObjectIdentity& object_id,
+                                    const ObjectMetadata& metadata,
+                                    bool refresh_kept);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false
