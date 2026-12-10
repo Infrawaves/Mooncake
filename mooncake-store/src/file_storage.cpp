@@ -1,10 +1,16 @@
 #include "file_storage.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <future>
 #include <cstdlib>
 #include <string_view>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -27,6 +33,15 @@ namespace mooncake {
 
 namespace {
 
+// syncfs for every failure except a data or metadata read: reads leave the
+// log nothing to write (measured: they alone never shut XFS down), and one
+// bad file would otherwise flush the whole filesystem on every failed read.
+// A read failure is checked by the disk probe instead (see ProbeDisk).
+bool CheckNeedsSyncfs(const char* op) {
+    const std::string_view op_name(op);
+    return op_name != "preadv" && op_name != "read";
+}
+
 std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
     const std::vector<std::string>& storage_keys,
     const std::vector<StorageObjectMetadata>& metadatas) {
@@ -44,6 +59,27 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
 }
 
 }  // namespace
+
+FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
+    switch (err) {
+        case ENODEV:
+        case ENXIO:
+        case EROFS:
+        case ESHUTDOWN:
+            return DiskErrorAction::kFence;
+        case EIO:
+        case EUCLEAN:
+        case EBADMSG:
+        case ENODATA:
+        case EREMOTEIO:
+        case EILSEQ:
+        case ETIMEDOUT:
+        case ENOLINK:
+            return DiskErrorAction::kCheckFilesystem;
+        default:
+            return DiskErrorAction::kIgnore;
+    }
+}
 
 FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
@@ -100,6 +136,19 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         }
     }
 
+    // This branch has a single offload root (no multi-disk storage_filepath,
+    // upstream #4231), so the filesystem check holds that one directory.
+    if (!config_.storage_filepath.empty()) {
+        std::string path = config_.storage_filepath;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        PLOG_IF(WARNING, fd < 0) << "open " << path;
+        disk_roots_.push_back(DiskRoot{std::move(path), fd});
+    }
+    storage_backend_->SetDiskErrorObserver(
+        [this](int err, const char* op) { OnDiskError(err, op); });
+    // Export 0 from the start: an unset gauge has no series at all.
+    if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(0);
+
     // Register the client buffer with the process-wide io_uring fixed-buffer
     // mechanism. This must happen before any I/O threads start so that they
     // can lazily pick up the registration on their first I/O call.
@@ -131,9 +180,14 @@ FileStorage::~FileStorage() {
         backup_thread_.join();
     }
     heartbeat_running_ = false;
+    WakeHeartbeat();
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
     }
+    // ScanMeta can report disk errors through the backend observer. Join it
+    // before the fence state, wake mutexes, and held directory fds are torn
+    // down.
+    if (rescan_future_.valid()) rescan_future_.wait();
     client_buffer_gc_running_ = false;
     if (client_buffer_gc_thread_.joinable()) {
         client_buffer_gc_thread_.join();
@@ -142,6 +196,10 @@ FileStorage::~FileStorage() {
     // reported its end: leak it (and, through its handles, the staging
     // allocator) instead of freeing memory a late DMA could still write.
     ReleaseBackupStaging();
+    storage_backend_->SetDiskErrorObserver({});
+    for (const auto& root : disk_roots_) {
+        if (root.fd >= 0) ::close(root.fd);
+    }
 }
 
 void FileStorage::ReleaseBackupStaging() {
@@ -302,8 +360,13 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                   << "s, running is: " << heartbeat_running_.load();
         while (heartbeat_running_.load()) {
             Heartbeat();
-            std::this_thread::sleep_for(
-                std::chrono::seconds(config_.heartbeat_interval_seconds));
+            // Wake early for a fence the heartbeat has not applied yet.
+            std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
+            heartbeat_wake_cv_.wait_for(
+                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
+                [this] {
+                    return !heartbeat_running_ || (disk_fenced_ && !draining_);
+                });
         }
     });
     client_buffer_gc_running_.store(true);
@@ -688,6 +751,15 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     std::optional<ErrorCode> abort_error;
 
     for (const auto& keys : buckets_keys) {
+        if (disk_fenced_.load()) {
+            // Not yet in all_bucket_keys, so the sweep below NACKs the rest,
+            // except carried keys (this cycle's deferrals and the pool's
+            // carryover in the first bucket) and busy retries: those stay
+            // held, and ApplyDiskFence releases all of them once on the next
+            // tick.
+            abort_error = ErrorCode::FILE_WRITE_FAIL;
+            break;
+        }
         for (const auto& k : keys) all_bucket_keys.insert(k);
         std::unordered_map<std::string, std::vector<Slice>> batch_object;
         std::unordered_map<std::string, std::vector<std::string>>
@@ -976,6 +1048,12 @@ void FileStorage::NackOffloadTasks(const std::vector<OffloadTaskItem>& tasks) {
 }
 
 void FileStorage::AbandonDeferredOffloads() {
+    // The pool's keys are re-emitted only by a later OffloadObjects call,
+    // which no longer comes: drop them even with no task left to report.
+    if (auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        bucket_backend->ClearUngroupedOffloadingObjects();
+    }
     if (deferred_task_by_storage_key_.empty() && busy_offloads_.empty()) {
         return;
     }
@@ -991,10 +1069,6 @@ void FileStorage::AbandonDeferredOffloads() {
     }
     deferred_task_by_storage_key_.clear();
     busy_offloads_.clear();
-    if (auto bucket_backend =
-            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
-        bucket_backend->ClearUngroupedOffloadingObjects();
-    }
     LOG(INFO) << "[OFFLOAD] Releasing " << tasks.size()
               << " held offload task(s): offloading stopped";
     NackOffloadTasks(tasks);
@@ -1089,13 +1163,16 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    ApplyDiskFence();
+
     // A drain deregistered the disk tier on purpose. Skipping the whole tick
     // matters for the SEGMENT_NOT_FOUND branch below, which would re-mount the
     // segment and re-register every object; there is also no point taking new
     // offload work for a store that is leaving. The client TTL is renewed by
     // Ping on the storage heartbeat thread, not here, so the client stays
-    // alive for its memory segments.
+    // alive for its memory segments. A disk fence latches the same way.
     if (draining_.load()) {
+        UnmountLocalDiskIfPending();
         // Nothing is offloaded while draining: release what is held across
         // calls (also what a tick that was in flight when the drain latched
         // kept) instead of leaving it to the master's task timeout.
@@ -1294,13 +1371,14 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         draining_.store(true);
         WakeBackupWorker();  // stop a backup write paced by the rate limit
 
+        // On failure the latch stays and the heartbeat retries the unmount.
         auto result = client_->UnmountLocalDiskSegment();
         if (!result) {
             LOG(ERROR) << "action=drain_local_disk_segment, error="
                        << result.error();
-            draining_.store(false);
             return result;
         }
+        local_disk_unmounted_ = true;
     }
 
     LOG(INFO) << "action=drain_local_disk_segment, grace_period_ms="
@@ -1309,6 +1387,253 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         std::this_thread::sleep_for(std::chrono::milliseconds(grace_period_ms));
     }
     return {};
+}
+
+void FileStorage::WakeHeartbeat() {
+    // Locking orders the state change before the waiter's predicate check,
+    // so the wakeup cannot be lost.
+    {
+        std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+    }
+    heartbeat_wake_cv_.notify_all();
+}
+
+int FileStorage::CheckFilesystem(bool sync_first) const {
+    if (test_filesystem_check_) return test_filesystem_check_(sync_first);
+    // On XFS, fstat fails with EIO exactly when the filesystem is shut down,
+    // without device I/O (statfs keeps succeeding). XFS shuts down only when
+    // a log write fails, which usually comes after the first EIO a store
+    // sees, so sync_first forces the log with syncfs; its own result is
+    // ignored (it also reports a single bad file's writeback error once).
+    // stat on the path gives the same signal if the dir fd failed to open.
+    // syncfs runs on the failing I/O thread. A device that fails the
+    // triggering call quickly but wedges writeback can park it here; that
+    // thread is already stuck on that device, and hang detection is out of
+    // scope.
+    // This client owns one offload directory. Its backing striped volume,
+    // if any, is fenced as a whole.
+    for (const auto& root : disk_roots_) {
+        // The path can validate successfully while open fails (for example,
+        // temporary fd exhaustion). Reopen for this check so write failures
+        // still run syncfs before fstat. Do not mutate shared root state here.
+        const int fd =
+            root.fd >= 0
+                ? root.fd
+                : ::open(root.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (sync_first && fd >= 0) (void)::syncfs(fd);
+        struct stat st;
+        const int rc =
+            fd >= 0 ? ::fstat(fd, &st) : ::stat(root.path.c_str(), &st);
+        const int err = rc == 0 ? 0 : errno;
+        if (root.fd < 0 && fd >= 0) ::close(fd);
+        if (ClassifyDiskErrno(err) != DiskErrorAction::kIgnore) return err;
+    }
+    // fstat answers from the inode cache, and a filesystem that is not
+    // writing never shuts down: a disk that fails every read can leave both
+    // up. Only real I/O on the device tells.
+    return ProbeDisk();
+}
+
+int FileStorage::ProbeDisk() const {
+    const auto now = std::chrono::steady_clock::now();
+    if (disk_probed_ && now - last_disk_probe_at_ < kDiskProbeInterval) {
+        return last_disk_probe_err_;
+    }
+    int result = 0;
+    for (const auto& root : disk_roots_) {
+        int err = 0;
+        // One bad spot under the probe file is not a dead disk. The first
+        // probe's file stays open, its block allocated, while the retry runs,
+        // so the retry's file cannot be given the same block. That holds
+        // where fallocate works (XFS, ext4); where it is not supported the
+        // block is allocated by the write, and a write that failed may not
+        // have allocated one.
+        int held_fd = -1;
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            err = test_disk_probe_
+                      ? test_disk_probe_()
+                      : ProbeDiskOnce(root, attempt == 1 ? &held_fd : nullptr);
+            if (ClassifyDiskErrno(err) == DiskErrorAction::kIgnore) {
+                err = 0;
+                break;
+            }
+            LOG(WARNING) << "action=disk_probe_failed, attempt=" << attempt
+                         << ", errno=" << err << " (" << strerror(err)
+                         << "), path=" << root.path;
+        }
+        if (held_fd >= 0) ::close(held_fd);
+        if (err != 0) {
+            result = err;
+            break;
+        }
+    }
+    disk_probed_ = true;
+    last_disk_probe_at_ = now;
+    last_disk_probe_err_ = result;
+    return result;
+}
+
+int FileStorage::ProbeDiskOnce(const DiskRoot& root, int* keep_fd) {
+    constexpr size_t kProbe = 4096;
+    // Through the held fd, so a renamed root is still probed.
+    const int dir_fd = root.fd >= 0 ? root.fd : AT_FDCWD;
+    const char* dir = root.fd >= 0 ? "." : root.path.c_str();
+    int fd =
+        ::openat(dir_fd, dir, O_TMPFILE | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
+    if (fd < 0 && errno == EINVAL) {
+        // No O_DIRECT here (tmpfs, for one): the write and fdatasync still
+        // reach the device; the read-back comes from the page cache.
+        fd = ::openat(dir_fd, dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) return errno;
+    // Allocate the block before writing, so it is this file's for as long
+    // as the caller keeps the fd, whether or not the write gets through.
+    if (::fallocate(fd, 0, 0, kProbe) != 0 && errno != EOPNOTSUPP) {
+        const int err = errno;
+        ::close(fd);
+        return err;
+    }
+    void* raw = nullptr;
+    if (posix_memalign(&raw, kProbe, 2 * kProbe) != 0) {
+        ::close(fd);
+        return 0;  // no evidence about the disk
+    }
+    std::unique_ptr<void, decltype(&std::free)> memory(raw, &std::free);
+    char* out = static_cast<char*>(raw);
+    char* in = out + kProbe;
+    static std::atomic<uint64_t> probes{0};
+    const uint64_t seed =
+        probes.fetch_add(1) ^
+        static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    for (size_t i = 0; i < kProbe; ++i) {
+        out[i] = static_cast<char>((seed >> (i % 8 * 8)) + i);
+    }
+    std::memset(in, 0, kProbe);
+    int err = 0;
+    // A short write or read without an errno is no evidence either way.
+    const ssize_t written = ::pwrite(fd, out, kProbe, 0);
+    if (written < 0) {
+        err = errno;
+    } else if (static_cast<size_t>(written) == kProbe) {
+        if (::fdatasync(fd) != 0) {
+            err = errno;
+        } else {
+            const ssize_t got = ::pread(fd, in, kProbe, 0);
+            if (got < 0) {
+                err = errno;
+            } else if (static_cast<size_t>(got) == kProbe &&
+                       std::memcmp(out, in, kProbe) != 0) {
+                err = EBADMSG;  // the disk returned other data than written
+            }
+        }
+    }
+    if (keep_fd != nullptr) {
+        *keep_fd = fd;
+    } else if (::close(fd) != 0 && err == 0) {
+        err = errno;
+    }
+    return err;
+}
+
+std::optional<FileStorage::DiskFailure> FileStorage::RunFilesystemChecks(
+    DiskFailure failure, int& check_err) {
+    {
+        MutexLocker locker(&filesystem_check_mutex_);
+        if (filesystem_check_running_) {
+            // The running check may have looked before this failure, so the
+            // failure gets a check of its own after it. Queued failures share
+            // that check, which runs syncfs if any of them needs it.
+            if (!queued_disk_failure_ || CheckNeedsSyncfs(failure.op)) {
+                queued_disk_failure_ = failure;
+            }
+            return std::nullopt;
+        }
+        filesystem_check_running_ = true;
+    }
+    while (true) {
+        const bool sync_first = CheckNeedsSyncfs(failure.op);
+        check_err = CheckFilesystem(sync_first);
+        const bool filesystem_down =
+            ClassifyDiskErrno(check_err) != DiskErrorAction::kIgnore;
+        if (!filesystem_down) {
+            LOG(WARNING) << "action=disk_error_not_fenced, op=" << failure.op
+                         << ", errno=" << failure.err << " ("
+                         << strerror(failure.err) << "), check="
+                         << (sync_first ? "syncfs+fstat+probe" : "fstat+probe");
+        }
+        MutexLocker locker(&filesystem_check_mutex_);
+        if (filesystem_down || !queued_disk_failure_ || disk_fenced_.load()) {
+            // Released under the same lock that queues, so no failure is
+            // queued after the last look.
+            filesystem_check_running_ = false;
+            queued_disk_failure_.reset();
+            if (filesystem_down) return failure;
+            return std::nullopt;
+        }
+        failure = *queued_disk_failure_;
+        queued_disk_failure_.reset();
+    }
+}
+
+void FileStorage::OnDiskError(int err, const char* op) {
+    const DiskErrorAction action = ClassifyDiskErrno(err);
+    if (disk_fenced_.load() || action == DiskErrorAction::kIgnore) return;
+    DiskFailure failure{err, op};
+    int check_err = 0;
+    if (action == DiskErrorAction::kCheckFilesystem) {
+        auto fencing = RunFilesystemChecks(failure, check_err);
+        if (!fencing) return;
+        failure = *fencing;
+    }
+    if (disk_fenced_.exchange(true)) return;
+    LOG(ERROR) << "action=disk_fence, op=" << failure.op
+               << ", errno=" << failure.err << " (" << strerror(failure.err)
+               << "), fs_check_errno=" << check_err
+               << ", path=" << config_.storage_filepath;
+    if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(1);
+    // The offload heartbeat can be blocked in an RPC or a disk operation.
+    // Stop backup queries and paced writes directly from the fence latch.
+    WakeBackupWorker();
+    WakeHeartbeat();
+}
+
+void FileStorage::ApplyDiskFence() {
+    if (!disk_fenced_.load() || draining_.load()) return;
+    MutexLocker locker(&offloading_mutex_);
+    enable_offloading_ = false;
+    draining_.store(true);
+    // Like DrainLocalDiskSegment: the SSD backup worker stops on draining_,
+    // but a paced write or tick wait only notices once woken.
+    WakeBackupWorker();
+    // No OffloadObjects call follows a fence, so nothing would re-emit the
+    // pool's keys or retry busy tasks; their tasks would pin the source
+    // replicas until the master's TTL reaper. One pass over the carried and
+    // the busy tasks reports each once (the draining branch of the heartbeat
+    // then finds nothing left).
+    AbandonDeferredOffloads();
+    if (local_disk_unmounted_) return;  // a drain already deregistered
+    // Unmounting drops the master's queue of offload tasks for this store but
+    // not the source-replica references those tasks hold, which would pin the
+    // memory replicas until the master's TTL reaper. A heartbeat with
+    // offloading disabled releases both. Best effort: the TTL is the backstop.
+    std::vector<OffloadTaskItem> discarded;
+    auto result = client_->OffloadObjectHeartbeat(false, discarded);
+    LOG(INFO) << "action=release_offload_queue, result="
+              << (result ? ErrorCode::OK : result.error());
+}
+
+void FileStorage::UnmountLocalDiskIfPending() {
+    MutexLocker locker(&offloading_mutex_);
+    if (local_disk_unmounted_) return;
+    auto result = client_->UnmountLocalDiskSegment();
+    if (result) {
+        LOG(INFO) << "action=unmount_local_disk_segment, result=OK";
+    } else {
+        LOG(WARNING) << "action=unmount_local_disk_segment, result="
+                     << result.error();
+    }
+    local_disk_unmounted_ = result.has_value();
 }
 
 namespace {
@@ -1574,6 +1899,7 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
 
 tl::expected<void, ErrorCode> FileStorage::BatchLoad(
     std::unordered_map<std::string, Slice>& batch_object) {
+    if (disk_fenced_) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     auto start_time = std::chrono::steady_clock::now();
     auto result = storage_backend_->BatchLoad(batch_object);
     auto end_time = std::chrono::steady_clock::now();
@@ -1603,6 +1929,7 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
 
 tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
     std::unordered_map<std::string, StorageValueSpan>& spans) {
+    if (disk_fenced_) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     auto start_time = std::chrono::steady_clock::now();
     auto result = storage_backend_->BatchLoadSpans(spans);
     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1825,7 +2152,7 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
                 // registrations anyway (the segment entry is gone), so this
                 // stops the scan on the first batch instead of on a refused
                 // RPC.
-                if (draining_.load()) {
+                if (draining_.load() || disk_fenced_.load()) {
                     LOG(INFO) << "ReRegisterOffloadedObjects: aborting scan, "
                               << "the disk tier is draining";
                     return ErrorCode::SEGMENT_NOT_FOUND;
@@ -2095,7 +2422,7 @@ tl::expected<void, ErrorCode> FileStorage::StartBackupWorker() {
                   << ", read_chunk_bytes=" << backup_config_.read_chunk_bytes
                   << ", read_query_bytes=" << backup_config_.read_query_bytes;
         while (backup_running_.load()) {
-            if (!draining_.load()) {
+            if (!BackupStopRequested()) {
                 BackupTick();
                 BackupStage("tick_end", 0);
             }
@@ -2109,7 +2436,7 @@ tl::expected<void, ErrorCode> FileStorage::StartBackupWorker() {
 }
 
 bool FileStorage::BackupStopRequested() const {
-    return backup_stop_.load() || draining_.load();
+    return backup_stop_.load() || draining_.load() || disk_fenced_.load();
 }
 
 bool FileStorage::WaitBackupUntil(std::chrono::steady_clock::time_point t,
@@ -2140,6 +2467,7 @@ void FileStorage::WakeBackupWorker() {
 }
 
 void FileStorage::BackupTick() {
+    if (disk_fenced_.load()) return;
     auto backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
     EnforceBackupPinCap();

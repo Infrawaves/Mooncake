@@ -46,8 +46,9 @@ class FileStorage {
      * holds across its master RPCs, so a tick that read the latch before it
      * was set cannot resume after the deregistration and re-mount: it either
      * finished before the drain latched, or it re-checks the latch when it
-     * acquires the lock. The latch is not reversible on success; the process
-     * is expected to exit.
+     * acquires the lock. The latch is never reversed; the process is
+     * expected to exit. If the unmount RPC fails, the latch stays and every
+     * heartbeat tick retries the unmount until the master acknowledges it.
      */
     tl::expected<void, ErrorCode> DrainLocalDiskSegment(
         uint64_t grace_period_ms);
@@ -121,6 +122,10 @@ class FileStorage {
      * divergence a dangling-replica probe needs to detect.
      */
     tl::expected<bool, ErrorCode> Exists(const std::string& key);
+
+    // What one failed disk syscall's errno means for the disk tier.
+    enum class DiskErrorAction { kIgnore, kCheckFilesystem, kFence };
+    static DiskErrorAction ClassifyDiskErrno(int err);
 
     FileStorageConfig config_;
 
@@ -309,6 +314,28 @@ class FileStorage {
      */
     tl::expected<void, ErrorCode> ReRegisterOffloadedObjects();
 
+    // Backend disk-error observer. Runs inline on the failing I/O thread, so
+    // it makes no RPC and takes no lock that I/O or the heartbeat holds.
+    void OnDiskError(int err, const char* op);
+    struct DiskFailure {
+        int err;
+        const char* op;  // string literal naming the failed syscall
+    };
+    // Checks the filesystem for this failure, then for the failures other
+    // threads queued while a check ran. Returns the failure whose check found
+    // the filesystem down, with that check's errno in check_err.
+    std::optional<DiskFailure> RunFilesystemChecks(DiskFailure failure,
+                                                   int& check_err);
+    // errno of the first offload root whose filesystem is down, 0 if all are
+    // up; sync_first runs syncfs on each root before fstat.
+    int CheckFilesystem(bool sync_first) const;
+    // Heartbeat: latch the drain and hand pending offload work back.
+    void ApplyDiskFence();
+    // Heartbeat, while draining_: unmount until the master acknowledges it
+    // (the master treats an already-unmounted segment as success).
+    void UnmountLocalDiskIfPending();
+    void WakeHeartbeat();
+
     std::shared_ptr<Client> client_;
     SsdMetric* ssd_metric_{nullptr};
     std::string local_rpc_addr_;
@@ -418,9 +445,10 @@ class FileStorage {
     // Report `tasks` to the master as not offloaded (data_size = -1), so it
     // releases their offloading tasks and source refcounts.
     void NackOffloadTasks(const std::vector<OffloadTaskItem>& tasks);
-    // Give up every task held across calls (carried tails and busy retries),
-    // e.g. once a drain stopped offloading: NACK them and clear the
-    // backend's ungrouped pool with them.
+    // Give up every task held across calls (carried tails and busy retries)
+    // once a drain or a disk fence stopped offloading: NACK each task once
+    // (a busy retry waiting as a carried tail is one task) and clear the
+    // backend's ungrouped pool. Heartbeat thread only.
     void AbandonDeferredOffloads();
 
     mutable Mutex offloading_mutex_;
@@ -736,6 +764,50 @@ class FileStorage {
     std::atomic<bool> backup_running_{false};
     std::atomic<bool> backup_stop_{false};  // set once, by the destructor
     std::thread backup_thread_;
+    bool GUARDED_BY(offloading_mutex_) local_disk_unmounted_{false};
+
+    // Set on the first disk failure retry cannot fix; cleared only by a
+    // store restart. Reads and offload stop as soon as it is set.
+    std::atomic<bool> disk_fenced_{false};
+    // The single offload directory held open for CheckFilesystem. fd is -1
+    // if open failed at construction; a check retries opening it.
+    struct DiskRoot {
+        std::string path;
+        int fd;
+    };
+    std::vector<DiskRoot> disk_roots_;
+    // One filesystem check runs at a time; a failure that arrives during it
+    // is queued for the running thread to check next.
+    Mutex filesystem_check_mutex_;
+    bool GUARDED_BY(filesystem_check_mutex_) filesystem_check_running_{false};
+    std::optional<DiskFailure> GUARDED_BY(filesystem_check_mutex_)
+        queued_disk_failure_;
+    // Test-only replacement for CheckFilesystem; returns errno.
+    std::function<int(bool sync_first)> test_filesystem_check_;
+    // After fstat finds the filesystem up: write, fdatasync and read back
+    // 4 KiB in each root. A failed probe is retried once on a new file while
+    // the first is still held (so on another block where fallocate works),
+    // and only two failures in a row count. errno of the first root that failed
+    // both, 0 otherwise. Runs at most once per kDiskProbeInterval; within it,
+    // the last result stands. Runs on the thread whose I/O failed, so that
+    // request waits for the probe; a probe that hangs on the device hangs it
+    // too.
+    int ProbeDisk() const;
+    // One probe of `root` in an unnamed O_TMPFILE file with its block
+    // preallocated (O_DIRECT where the filesystem supports it; without it
+    // the read-back comes from the page cache and only the write and
+    // fdatasync reach the device). errno, 0 on success or no evidence. With
+    // `keep_fd`, the file is handed over open instead of closed.
+    static int ProbeDiskOnce(const DiskRoot& root, int* keep_fd = nullptr);
+    static constexpr std::chrono::seconds kDiskProbeInterval{1};
+    // Read and written by the one running filesystem check only.
+    mutable bool disk_probed_ = false;
+    mutable std::chrono::steady_clock::time_point last_disk_probe_at_{};
+    mutable int last_disk_probe_err_ = 0;
+    // Test-only replacement for one ProbeDiskOnce call; returns errno.
+    std::function<int()> test_disk_probe_;
+    std::mutex heartbeat_wake_mutex_;
+    std::condition_variable heartbeat_wake_cv_;
 };
 
 }  // namespace mooncake

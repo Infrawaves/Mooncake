@@ -1,6 +1,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <linux/fiemap.h>
+#ifndef FS_IOC_FIEMAP
+#define FS_IOC_FIEMAP _IOWR('f', 11, struct fiemap)
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -8,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -94,6 +100,53 @@ class RecordingOffloadBackend : public BucketStorageBackend {
     }
 
     std::vector<std::vector<std::string>> written;
+};
+
+// Fails every read the way BucketStorageBackend does when preadv fails:
+// the errno goes to the disk-error observer, FILE_READ_FAIL to the caller.
+class FailingReadBackend : public BucketStorageBackend {
+   public:
+    FailingReadBackend(const FileStorageConfig& config,
+                       const BucketBackendConfig& bucket_config, int read_errno)
+        : BucketStorageBackend(config, bucket_config),
+          read_errno_(read_errno) {}
+
+    void SetDiskErrorObserver(DiskErrorObserver observer) override {
+        observer_ = std::move(observer);
+    }
+
+    tl::expected<void, ErrorCode> BatchLoad(
+        std::unordered_map<std::string, Slice>&) override {
+        ++loads;
+        observer_(read_errno_, "preadv");
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+
+    tl::expected<void, ErrorCode> BatchLoadSpans(
+        std::unordered_map<std::string, StorageValueSpan>&) override {
+        ++span_loads;
+        observer_(read_errno_, "preadv");
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+
+    tl::expected<int64_t, ErrorCode> BatchOffload(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch,
+        std::function<ErrorCode(const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&)>
+            complete,
+        EvictionHandler eviction = nullptr) override {
+        ++offloads;
+        return BucketStorageBackend::BatchOffload(batch, std::move(complete),
+                                                  std::move(eviction));
+    }
+
+    int loads = 0;
+    int span_loads = 0;
+    int offloads = 0;
+
+   private:
+    int read_errno_;
+    DiskErrorObserver observer_;
 };
 
 class FileStorageTest : public ::testing::Test {
@@ -767,7 +820,7 @@ class FileStorageTest : public ::testing::Test {
                     storage.draining_.store(true);
                     ASSERT_TRUE(storage.Heartbeat());
                     EXPECT_TRUE(storage.busy_offloads_.empty());
-                    storage.draining_.store(false);
+                    // Drain remains latched; PR9 retries actual SSD unmount.
                     break;
                 case BusyMode::kSlowCallRecordsBusyTime: {
                     // Whichever bucket goes first takes 80 ms, beyond the
@@ -823,7 +876,13 @@ class FileStorageTest : public ::testing::Test {
 
         // The backup resolved and released the key. No new master task.
         std::vector<OffloadTaskItem> none;
-        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, none));
+        auto heartbeat = client->OffloadObjectHeartbeat(true, none);
+        if (mode == BusyMode::kDrain) {
+            ASSERT_FALSE(heartbeat);
+            EXPECT_EQ(heartbeat.error(), ErrorCode::SEGMENT_NOT_FOUND);
+        } else {
+            ASSERT_TRUE(heartbeat);
+        }
         EXPECT_TRUE(none.empty());
         ASSERT_TRUE(storage.OffloadObjects({}));
         EXPECT_TRUE(storage.busy_offloads_.empty());
@@ -1221,6 +1280,373 @@ class FileStorageTest : public ::testing::Test {
         heartbeat_thread.join();
         drain_thread.join();
         return drain_result;
+    }
+
+    static bool IsDraining(FileStorage& fileStorage) {
+        return fileStorage.draining_.load();
+    }
+
+    static void InjectDiskError(FileStorage& fileStorage, int err,
+                                const char* op) {
+        fileStorage.OnDiskError(err, op);
+    }
+
+    static bool IsDiskFenced(FileStorage& fileStorage) {
+        return fileStorage.disk_fenced_.load();
+    }
+
+    static int CheckFilesystemOf(FileStorage& fileStorage, bool sync_first) {
+        return fileStorage.CheckFilesystem(sync_first);
+    }
+
+    static void SetDiskProbe(FileStorage& fileStorage,
+                             std::function<int()> probe) {
+        fileStorage.test_disk_probe_ = std::move(probe);
+    }
+
+    // One real probe of the storage's single root; with `keep_fd`, its
+    // file is handed over open.
+    static int ProbeDiskOnceOf(FileStorage& fileStorage,
+                               int* keep_fd = nullptr) {
+        return FileStorage::ProbeDiskOnce(fileStorage.disk_roots_.at(0),
+                                          keep_fd);
+    }
+
+    // Physical byte offset of the first extent of `fd`, if FIEMAP knows it.
+    static std::optional<uint64_t> FirstPhysicalOffset(int fd) {
+        alignas(struct fiemap) char
+            buf[sizeof(struct fiemap) + sizeof(struct fiemap_extent)] = {};
+        auto* map = reinterpret_cast<struct fiemap*>(buf);
+        map->fm_length = ~0ULL;
+        map->fm_flags = FIEMAP_FLAG_SYNC;
+        map->fm_extent_count = 1;
+        if (::ioctl(fd, FS_IOC_FIEMAP, map) != 0 ||
+            map->fm_mapped_extents == 0) {
+            return std::nullopt;
+        }
+        return map->fm_extents[0].fe_physical;
+    }
+
+    // A storage on a live directory whose disk probe is `probe`, with the
+    // probe calls counted in `calls`.
+    std::unique_ptr<FileStorage> ProbedStorage(const std::string& dir,
+                                               std::function<int(int)> probe,
+                                               std::atomic<int>& calls) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/" + dir;
+        fs::create_directories(config.storage_filepath);
+        auto storage =
+            std::make_unique<FileStorage>(config, nullptr, "localhost:9004");
+        SetDiskProbe(*storage, [probe, &calls] { return probe(++calls); });
+        return storage;
+    }
+
+    static std::vector<int> DiskRootFds(FileStorage& fileStorage) {
+        std::vector<int> fds;
+        for (const auto& root : fileStorage.disk_roots_) {
+            fds.push_back(root.fd);
+        }
+        return fds;
+    }
+
+    static tl::expected<void, ErrorCode> InitStorageBackend(
+        FileStorage& fileStorage) {
+        return fileStorage.storage_backend_->Init();
+    }
+
+    static void DropHeldDiskRootFds(FileStorage& fileStorage) {
+        for (auto& root : fileStorage.disk_roots_) {
+            if (root.fd >= 0) ::close(root.fd);
+            root.fd = -1;
+        }
+    }
+
+    // Combined PR5 busy retention + PR9 fencing: one carry item may also
+    // have busy budget metadata. The fence must NACK it only once.
+    void RunFenceBusyCarryRecreationScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        auto& service = master.service()->GetMasterServiceForTest();
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> c_segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        std::unique_ptr<void, decltype(&std::free)> d_segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(c_segment, nullptr);
+        ASSERT_NE(d_segment, nullptr);
+        SimpleAllocator c_allocator(kSegmentSize), d_allocator(kSegmentSize);
+        const auto c_endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        const auto d_endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto c_created =
+            Client::Create(c_endpoint, master.metadata_url(), "tcp",
+                           std::nullopt, master.master_address());
+        auto d_created =
+            Client::Create(d_endpoint, master.metadata_url(), "tcp",
+                           std::nullopt, master.master_address());
+        ASSERT_TRUE(c_created);
+        ASSERT_TRUE(d_created);
+        auto c = *c_created;
+        auto d = *d_created;
+        ASSERT_TRUE(c->MountSegment(c_segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(d->MountSegment(d_segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(c->RegisterLocalMemory(c_allocator.getBase(), kSegmentSize,
+                                           "cpu:0", false, false));
+        ASSERT_TRUE(d->RegisterLocalMemory(d_allocator.getBase(), kSegmentSize,
+                                           "cpu:0", false, false));
+        ASSERT_TRUE(c->MountLocalDiskSegment(true));
+        ASSERT_TRUE(d->MountLocalDiskSegment(true));
+        void* c_data = c_allocator.allocate(128);
+        void* d_data = d_allocator.allocate(128);
+        ASSERT_NE(c_data, nullptr);
+        ASSERT_NE(d_data, nullptr);
+        std::memset(c_data, 'c', 128);
+        std::memset(d_data, 'd', 128);
+        const std::string key = "fence_busy_carry_recreated";
+        ReplicateConfig config_c;
+        config_c.replica_num = 1;
+        config_c.preferred_segments = {c_endpoint};
+        ReplicateConfig config_d = config_c;
+        config_d.preferred_segments = {d_endpoint};
+        std::vector<Slice> c_slices{{c_data, 128}};
+        std::vector<Slice> d_slices{{d_data, 128}};
+        ASSERT_TRUE(c->Put(key, c_slices, config_c));
+        std::vector<OffloadTaskItem> c_tasks;
+        ASSERT_TRUE(c->OffloadObjectHeartbeat(true, c_tasks));
+        ASSERT_EQ(c_tasks.size(), 1u);
+        const auto storage_key =
+            TenantId(c_tasks[0].tenant_id).MakeScopedKey(key);
+        auto has_offload = [&] {
+            auto object = test::MasterServiceTestPeer::ReadObject(
+                service, {TenantId::Default(), key});
+            return object && object->state().offloading_task.has_value();
+        };
+        ASSERT_TRUE(has_offload());
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/fence_busy_carry";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, c, c_endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 2;
+        bucket_config.flush_partial_buckets = false;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        storage.enable_offloading_ = true;
+        ASSERT_TRUE(storage.OffloadObjects(c_tasks));
+        ASSERT_EQ(storage.deferred_task_by_storage_key_.size(), 1u);
+        // Reproduce the valid busy->ordinary carry state. Existing
+        // BusyPrimaryTailCarryKeepsBudget exercises how it arises.
+        storage.busy_offloads_[storage_key] = FileStorage::BusyOffload{
+            c_tasks[0], std::chrono::steady_clock::now(), 0};
+        storage.OnDiskError(ENODEV, "preadv");
+        storage.ApplyDiskFence();
+        ASSERT_FALSE(has_offload());  // first NACK released old generation
+        ASSERT_TRUE(storage.deferred_task_by_storage_key_.empty());
+        ASSERT_TRUE(storage.busy_offloads_.empty());
+
+        // Another request can recreate K after that first NACK. Use a
+        // different healthy client, so C's unmount cannot clear D's task.
+        ASSERT_TRUE(c->Remove(key));
+        ASSERT_TRUE(d->Put(key, d_slices, config_d));
+        std::vector<OffloadTaskItem> d_tasks;
+        ASSERT_TRUE(d->OffloadObjectHeartbeat(true, d_tasks));
+        ASSERT_EQ(d_tasks.size(), 1u);
+        ASSERT_TRUE(has_offload());
+        // Continue the draining half of the same heartbeat. There must be
+        // no old held-task record left to NACK K a second time.
+        ASSERT_TRUE(storage.Heartbeat());
+        EXPECT_TRUE(has_offload()) << "fence NACKed the same carry/busy item "
+                                      "twice and erased D's new task";
+        std::vector<StorageObjectMetadata> nack{
+            StorageObjectMetadata{-1, 0, 0, -1, ""}};
+        EXPECT_TRUE(d->NotifyOffloadSuccess(d_tasks, nack));
+        c_allocator.deallocate(c_data, 128);
+        d_allocator.deallocate(d_data, 128);
+        EXPECT_TRUE(c->UnmountSegment(c_segment.get(), kSegmentSize));
+        EXPECT_TRUE(d->UnmountSegment(d_segment.get(), kSegmentSize));
+        EXPECT_TRUE(c->unregisterLocalMemory(c_allocator.getBase()));
+        EXPECT_TRUE(d->unregisterLocalMemory(d_allocator.getBase()));
+    }
+
+    struct DiskFenceOutcome {
+        bool fenced = false;
+        int filesystem_checks = 0;
+        int synced_checks = 0;          // checks that ran syncfs first
+        int backend_loads = 0;          // after two reads
+        bool gauge_exported = false;    // before any disk error
+        bool segment_mounted = true;    // after two heartbeats
+        bool offload_released = false;  // queued offload task, after them
+        int64_t fenced_gauge = -1;
+        bool fenced_offload_reached_backend = false;
+        bool fenced_span_load_reached_backend = false;
+        size_t carried_before_fence = 0;  // carry_before_fence only
+        size_t carried_after_fence = 0;   // carried tasks + pooled keys
+    };
+
+    static constexpr int kRealFilesystemCheck = -1;
+
+    // True if a serialized metric text has a sample (not only # HELP/# TYPE)
+    // for the metric.
+    static bool HasSample(const std::string& text, const std::string& name) {
+        return text.rfind(name, 0) == 0 ||
+               text.find("\n" + name) != std::string::npos;
+    }
+
+    // A store with a memory segment and a mounted LOCAL_DISK segment whose
+    // disk reads fail with read_errno while the filesystem check answers
+    // check_errno (kRealFilesystemCheck: the real check on the live test
+    // directory). One put leaves an offload task queued at the master for
+    // this store. Runs two reads, then two heartbeats, and records what
+    // happened. With carry_before_fence, one heartbeat first takes the task
+    // and defers its key to the backend's ungrouped pool (#3006 carry).
+    void RunDiskErrorScenario(const std::string& name, int read_errno,
+                              int check_errno, DiskFenceOutcome& out,
+                              bool carry_before_fence = false) {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const std::string local_rpc_addr =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto client_result =
+            Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                           std::nullopt, master.master_address());
+        ASSERT_TRUE(client_result.has_value());
+        auto client = client_result.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true).has_value());
+
+        // The put queues an offload task for this store that holds a
+        // reference on the memory replica. Once the store is no longer
+        // registered, Upsert is refused until the master releases the task
+        // (while the task is still queued, Upsert would cancel it itself).
+        const std::string offload_key = "offload_key";
+        const std::string value(64, 'v');
+        void* buffer = allocator.allocate(value.size());
+        ASSERT_NE(buffer, nullptr);
+        std::memcpy(buffer, value.data(), value.size());
+        std::vector<Slice> slices{{buffer, value.size()}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        ASSERT_TRUE(client->Put(offload_key, slices, replicate));
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/" + name;
+        config.local_buffer_size = 4 * 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        SsdMetric metric;
+        FileStorage file_storage(config, client, local_rpc_addr, &metric);
+        std::string metrics_text;
+        metric.serialize(metrics_text);
+        out.gauge_exported =
+            HasSample(metrics_text, "mooncake_ssd_disk_fenced");
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = carry_before_fence ? 2 : 1;
+        auto backend = std::make_shared<FailingReadBackend>(
+            config, bucket_config, read_errno);
+        file_storage.storage_backend_ = backend;
+        backend->SetDiskErrorObserver([&file_storage](int err, const char* op) {
+            file_storage.OnDiskError(err, op);
+        });
+        ASSERT_TRUE(backend->Init());
+        if (check_errno != kRealFilesystemCheck) {
+            file_storage.test_filesystem_check_ = [&out,
+                                                   check_errno](bool sync) {
+                ++out.filesystem_checks;
+                out.synced_checks += sync ? 1 : 0;
+                return check_errno;
+            };
+        }
+        {
+            MutexLocker locker(&file_storage.offloading_mutex_);
+            file_storage.enable_offloading_ = true;
+        }
+        if (carry_before_fence) {
+            (void)file_storage.Heartbeat();
+            out.carried_before_fence =
+                file_storage.deferred_task_by_storage_key_.size();
+        }
+
+        for (int i = 0; i < 2; ++i) {
+            std::string read_buffer(64, '\0');
+            std::unordered_map<std::string, Slice> batch{
+                {"key", Slice{read_buffer.data(), read_buffer.size()}}};
+            EXPECT_FALSE(file_storage.BatchLoad(batch).has_value());
+        }
+        for (int i = 0; i < 2; ++i) {
+            (void)file_storage.Heartbeat();
+        }
+
+        out.fenced = file_storage.disk_fenced_.load();
+        out.backend_loads = backend->loads;
+        out.carried_after_fence =
+            file_storage.deferred_task_by_storage_key_.size() +
+            backend->UngroupedOffloadingObjectsSize();
+        std::vector<OffloadTaskItem> items;
+        out.segment_mounted =
+            client->OffloadObjectHeartbeat(true, items).has_value();
+        out.offload_released =
+            client->Upsert(offload_key, slices, replicate).has_value();
+        out.fenced_gauge = metric.ssd_disk_fenced.value();
+        if (out.fenced && !carry_before_fence) {
+            // Offload work already in hand must not reach a fenced disk. The
+            // key has a memory replica on this store, so without the fence
+            // this offload would reach the backend.
+            auto offload = file_storage.OffloadObjects(
+                {OffloadTaskItem{.tenant_id = TenantId::Default().value(),
+                                 .key = offload_key,
+                                 .size = static_cast<int64_t>(value.size())}});
+            EXPECT_FALSE(offload.has_value());
+            out.fenced_offload_reached_backend = backend->offloads > 0;
+            // Neither may a byte-window read.
+            std::string span_buffer(64, '\0');
+            std::unordered_map<std::string, StorageValueSpan> spans{
+                {"key", StorageValueSpan{
+                            0, span_buffer.size(),
+                            Slice{span_buffer.data(), span_buffer.size()}}}};
+            EXPECT_FALSE(file_storage.BatchLoadSpans(spans).has_value());
+            out.fenced_span_load_reached_backend = backend->span_loads > 0;
+        }
+        allocator.deallocate(buffer, value.size());
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    // An EIO from second_op arrives while the check for an EIO from first_op
+    // is running (simulated by re-entering from inside the check). Check i
+    // answers check_errnos[i], or 0 past the end; synced records whether
+    // each check ran syncfs. Returns whether the disk tier is fenced.
+    static bool FailDuringFilesystemCheck(FileStorage& fileStorage,
+                                          const char* first_op,
+                                          const char* second_op,
+                                          std::vector<int> check_errnos,
+                                          std::vector<bool>& synced) {
+        fileStorage.test_filesystem_check_ =
+            [&fileStorage, second_op, check_errnos, &synced](bool sync) {
+                synced.push_back(sync);
+                if (synced.size() == 1) fileStorage.OnDiskError(EIO, second_op);
+                return synced.size() <= check_errnos.size()
+                           ? check_errnos[synced.size() - 1]
+                           : 0;
+            };
+        fileStorage.OnDiskError(EIO, first_op);
+        return fileStorage.disk_fenced_.load();
     }
 
     void AssertHeartbeatEvictsAllKeys(
@@ -2618,6 +3044,350 @@ TEST_F(FileStorageTest,
 TEST_F(FileStorageTest,
        AffinityOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
     RunBatchPutHealWipeScenario(data_path, false, true);
+}
+
+TEST_F(FileStorageTest, ClassifyDiskErrno) {
+    using Action = FileStorage::DiskErrorAction;
+    for (int err : {ENODEV, ENXIO, EROFS, ESHUTDOWN}) {
+        EXPECT_EQ(FileStorage::ClassifyDiskErrno(err), Action::kFence) << err;
+    }
+    for (int err : {EIO, EUCLEAN, EBADMSG, ENODATA, EREMOTEIO, EILSEQ,
+                    ETIMEDOUT, ENOLINK}) {
+        EXPECT_EQ(FileStorage::ClassifyDiskErrno(err), Action::kCheckFilesystem)
+            << err;
+    }
+    // 0 is a logical failure (short read/write) with no syscall error.
+    for (int err : {0, ENOSPC, EDQUOT, EFBIG, ENOENT, EEXIST, EACCES, EMFILE,
+                    ENFILE, ENOMEM, EBADF, EISDIR, EINTR}) {
+        EXPECT_EQ(FileStorage::ClassifyDiskErrno(err), Action::kIgnore) << err;
+    }
+}
+
+// EIO on a filesystem that is shut down: the first failure fences the disk
+// tier. Reads stop reaching the disk at once, offload stops, the heartbeat
+// hands the queued offload task back to the master (releasing the memory
+// replica it pinned), unmounts the segment and never re-mounts it.
+TEST_F(FileStorageTest, DiskFenceEioOnDeadFilesystemFencesDiskTier) {
+    DiskFenceOutcome out;
+    RunDiskErrorScenario("fence_eio_dead", EIO, EIO, out);
+    EXPECT_TRUE(out.fenced);
+    EXPECT_EQ(out.filesystem_checks, 1);
+    EXPECT_EQ(out.synced_checks, 0);  // a read failure checks without syncfs
+    EXPECT_EQ(out.backend_loads, 1);
+    EXPECT_FALSE(out.segment_mounted);
+    EXPECT_TRUE(out.offload_released);
+    EXPECT_EQ(out.fenced_gauge, 1);
+    EXPECT_FALSE(out.fenced_offload_reached_backend);
+    EXPECT_FALSE(out.fenced_span_load_reached_backend);
+}
+
+// EIO while the filesystem is alive (real fstat on the live directory): one
+// bad file, not a dead disk. Nothing is fenced.
+TEST_F(FileStorageTest, DiskFenceEioOnLiveFilesystemDoesNotFence) {
+    DiskFenceOutcome out;
+    RunDiskErrorScenario("fence_eio_live", EIO, kRealFilesystemCheck, out);
+    EXPECT_FALSE(out.fenced);
+    EXPECT_EQ(out.backend_loads, 2);
+    EXPECT_TRUE(out.segment_mounted);
+    EXPECT_TRUE(out.gauge_exported);
+    EXPECT_EQ(out.fenced_gauge, 0);
+}
+
+// ENOSPC never fences and never consults the filesystem check, even when
+// that check would fail: eviction can free space.
+TEST_F(FileStorageTest, DiskFenceEnospcIsIgnored) {
+    DiskFenceOutcome out;
+    RunDiskErrorScenario("fence_enospc", ENOSPC, EIO, out);
+    EXPECT_FALSE(out.fenced);
+    EXPECT_EQ(out.filesystem_checks, 0);
+    EXPECT_EQ(out.backend_loads, 2);
+    EXPECT_TRUE(out.segment_mounted);
+}
+
+// ENODEV fences without a filesystem check, even when that check passes.
+TEST_F(FileStorageTest, DiskFenceEnodevFencesWithoutFilesystemCheck) {
+    DiskFenceOutcome out;
+    RunDiskErrorScenario("fence_enodev", ENODEV, 0, out);
+    EXPECT_TRUE(out.fenced);
+    EXPECT_EQ(out.filesystem_checks, 0);
+    EXPECT_EQ(out.backend_loads, 1);
+    EXPECT_FALSE(out.segment_mounted);
+    EXPECT_TRUE(out.offload_released);
+}
+
+// A read failure on a live filesystem (fstat up) fences only when the disk
+// probe fails twice in a row: here the probe's write fails as on a disk
+// that fails every I/O.
+TEST_F(FileStorageTest, DiskFenceReadEioFencesWhenTheDiskProbeFailsTwice) {
+    std::atomic<int> calls{0};
+    auto storage = ProbedStorage("probe_dead", [](int) { return EIO; }, calls);
+    InjectDiskError(*storage, EIO, "read");
+    EXPECT_TRUE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 2);
+}
+
+// One failed probe is one bad spot under the probe file, not a dead disk:
+// the retry on a new file passes and nothing is fenced.
+TEST_F(FileStorageTest, DiskFenceOneFailedProbeDoesNotFence) {
+    std::atomic<int> calls{0};
+    auto storage = ProbedStorage(
+        "probe_spot", [](int n) { return n == 1 ? EIO : 0; }, calls);
+    InjectDiskError(*storage, EIO, "preadv");
+    EXPECT_FALSE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 2);
+}
+
+// A probe that fails for a reason that says nothing about the disk (a full
+// filesystem, no O_TMPFILE) is no evidence: no retry, no fence.
+TEST_F(FileStorageTest, DiskFenceInconclusiveProbeDoesNotFence) {
+    for (const int err : {ENOSPC, EOPNOTSUPP, EACCES}) {
+        SCOPED_TRACE(strerror(err));
+        std::atomic<int> calls{0};
+        auto storage = ProbedStorage(
+            "probe_inconclusive", [err](int) { return err; }, calls);
+        InjectDiskError(*storage, EIO, "read");
+        EXPECT_FALSE(IsDiskFenced(*storage));
+        EXPECT_EQ(calls.load(), 1);
+    }
+}
+
+// Errors that never reach the filesystem check never probe.
+TEST_F(FileStorageTest, DiskFenceIgnoredErrorsDoNotProbe) {
+    std::atomic<int> calls{0};
+    auto storage =
+        ProbedStorage("probe_ignored", [](int) { return EIO; }, calls);
+    for (const int err : {ENOENT, ENOSPC, EINVAL}) {
+        InjectDiskError(*storage, err, "read");
+    }
+    EXPECT_FALSE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 0);
+}
+
+// Failures within kDiskProbeInterval of a probe share its result; a failure
+// after it probes again, and that probe can fence.
+TEST_F(FileStorageTest, DiskFenceProbesAtMostOncePerInterval) {
+    std::atomic<int> calls{0};
+    std::atomic<bool> dead{false};
+    auto storage = ProbedStorage(
+        "probe_rate", [&dead](int) { return dead.load() ? EIO : 0; }, calls);
+    for (int i = 0; i < 5; ++i) InjectDiskError(*storage, EIO, "read");
+    EXPECT_EQ(calls.load(), 1);
+    dead.store(true);
+    InjectDiskError(*storage, EIO, "read");  // within the interval
+    EXPECT_FALSE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    InjectDiskError(*storage, EIO, "read");
+    EXPECT_TRUE(IsDiskFenced(*storage));
+    EXPECT_EQ(calls.load(), 3);
+}
+
+// The real probe passes on a live directory, leaves no file behind, and
+// keeps passing after the directory is renamed (it goes through the held
+// fd). A whole check of a live root therefore passes too.
+TEST_F(FileStorageTest, DiskProbePassesOnALiveDirectory) {
+    const auto root = fs::path(data_path) / "probe_live";
+    const auto renamed = fs::path(data_path) / "probe_live_renamed";
+    fs::create_directories(root);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root.string();
+    FileStorage storage(config, nullptr, "localhost:9004");
+    EXPECT_EQ(ProbeDiskOnceOf(storage), 0);
+    EXPECT_TRUE(fs::is_empty(root));
+    fs::rename(root, renamed);
+    EXPECT_EQ(ProbeDiskOnceOf(storage), 0);
+    EXPECT_EQ(CheckFilesystemOf(storage, /*sync_first=*/false), 0);
+    EXPECT_TRUE(fs::is_empty(renamed));
+}
+
+// The retry probes while the first probe's file is still held, so its
+// block is another one: two failures are two places on the disk.
+TEST_F(FileStorageTest, DiskProbeRetryGetsAnotherBlock) {
+    const auto root = fs::path(data_path) / "probe_blocks";
+    fs::create_directories(root);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root.string();
+    FileStorage storage(config, nullptr, "localhost:9004");
+    int first = -1;
+    int second = -1;
+    ASSERT_EQ(ProbeDiskOnceOf(storage, &first), 0);
+    ASSERT_EQ(ProbeDiskOnceOf(storage, &second), 0);
+    ASSERT_GE(first, 0);
+    ASSERT_GE(second, 0);
+    const auto a = FirstPhysicalOffset(first);
+    const auto b = FirstPhysicalOffset(second);
+    ::close(first);
+    ::close(second);
+    if (!a || !b) GTEST_SKIP() << "FIEMAP reports no extents here";
+    EXPECT_NE(*a, *b);
+}
+
+// This branch treats storage_filepath as one directory, including commas.
+// Holding its fd keeps the filesystem check valid if the path is renamed.
+TEST_F(FileStorageTest, DiskFenceHoldsSingleOffloadRoot) {
+    const auto root = fs::path(data_path) / "fence_root_a,fence_root_b";
+    const auto renamed = fs::path(data_path) / "fence_root_renamed";
+    fs::create_directories(root);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root.string();
+    FileStorage file_storage(config, nullptr, "localhost:9004");
+    const std::vector<int> fds = DiskRootFds(file_storage);
+    ASSERT_EQ(fds.size(), 1u);
+    EXPECT_GE(fds[0], 0);
+    fs::rename(root, renamed);
+    EXPECT_EQ(CheckFilesystemOf(file_storage, /*sync_first=*/false), 0);
+    EXPECT_EQ(CheckFilesystemOf(file_storage, /*sync_first=*/true), 0);
+}
+
+TEST_F(FileStorageTest, DiskFenceReopensRootWhenHeldFdUnavailable) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path + "/fence_late_root";
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, nullptr, "localhost:9004");
+    // The constructor can pass path validation and then fail to hold a root
+    // fd (e.g. transient EMFILE). Reproduce that state without process-wide
+    // fd exhaustion that would interfere with the other test threads.
+    DropHeldDiskRootFds(file_storage);
+    ASSERT_EQ(DiskRootFds(file_storage), std::vector<int>{-1});
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    ASSERT_TRUE(fs::is_directory(config.storage_filepath));
+    EXPECT_EQ(CheckFilesystemOf(file_storage, /*sync_first=*/true), 0);
+    // A healthy filesystem does not turn a file error into
+    // a tier-wide fence; the reopened fd is scoped to the check.
+    InjectDiskError(file_storage, EIO, "pwritev");
+    EXPECT_FALSE(IsDiskFenced(file_storage));
+}
+
+// A carried task that is also a busy retry is one task: the fence NACKs it
+// once, so a later NACK cannot release a new task of the key (all-PR
+// review, P2-1).
+TEST_F(FileStorageTest, DiskFenceDoesNotNackCarriedBusyTwice) {
+    RunFenceBusyCarryRecreationScenario();
+}
+
+// A task carried across a bucket deferral (#3006) is NACKed by the fence:
+// nothing re-emits the pool afterwards, and the task would pin its source
+// replica until the master's TTL reaper.
+TEST_F(FileStorageTest, DiskFenceNacksCarriedOffloadTasks) {
+    DiskFenceOutcome out;
+    RunDiskErrorScenario("fence_carry", EIO, EIO, out,
+                         /*carry_before_fence=*/true);
+    EXPECT_EQ(out.carried_before_fence, 1u);
+    EXPECT_TRUE(out.fenced);
+    EXPECT_FALSE(out.segment_mounted);
+    EXPECT_EQ(out.carried_after_fence, 0u);
+    EXPECT_TRUE(out.offload_released);
+}
+
+// Concurrent failures do not run parallel filesystem checks: one that finds
+// a check running is queued behind it. Once the running check fences, the
+// queued failure needs no check. A write failure's check runs syncfs first.
+TEST_F(FileStorageTest, DiskFenceRunsOneCheckAtATime) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    FileStorage file_storage(config, nullptr, "localhost:9003");
+    std::vector<bool> synced;
+    EXPECT_TRUE(FailDuringFilesystemCheck(file_storage, "pwritev", "preadv",
+                                          {EIO}, synced));
+    EXPECT_EQ(synced, std::vector<bool>{true});
+}
+
+// A write failure that arrives during a read failure's fstat-only check is
+// checked after it, with syncfs: XFS is usually still up until syncfs forces
+// the log write, so only the write's check can find the dead device.
+TEST_F(FileStorageTest, DiskFenceChecksWriteFailureQueuedBehindReadCheck) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    FileStorage file_storage(config, nullptr, "localhost:9003");
+    std::vector<bool> synced;
+    EXPECT_TRUE(FailDuringFilesystemCheck(file_storage, "preadv", "pwritev",
+                                          {0, EIO}, synced));
+    EXPECT_EQ(synced, (std::vector<bool>{false, true}));
+}
+
+// When the queued check passes too, the checking slot is released: a later
+// failure runs its own check.
+TEST_F(FileStorageTest, DiskFenceQueuedCheckReleasesTheCheckingSlot) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    FileStorage file_storage(config, nullptr, "localhost:9003");
+    std::vector<bool> synced;
+    EXPECT_FALSE(FailDuringFilesystemCheck(file_storage, "preadv", "pwritev",
+                                           {0, 0}, synced));
+    EXPECT_EQ(synced, (std::vector<bool>{false, true}));
+    InjectDiskError(file_storage, EIO, "read");
+    EXPECT_EQ(synced, (std::vector<bool>{false, true, false}));
+    EXPECT_FALSE(IsDiskFenced(file_storage));
+}
+
+// A drain whose unmount RPC fails keeps its latch: the heartbeat must
+// not re-mount, and once the master answers again the heartbeat retries the
+// unmount. The master is restarted and the segment re-mounted behind the
+// store's back, standing in for a master that kept the registration after
+// the store's RPC failed (e.g. timed out during the master's sweep).
+TEST_F(FileStorageTest, DrainUnmountFailureKeepsLatchAndRetries) {
+    auto master_root = fs::path(data_path) / "drain_retry_master";
+    fs::create_directories(master_root);
+    auto master_config = [&](int rpc, int metadata, int metrics) {
+        auto builder = InProcMasterConfigBuilder()
+                           .set_enable_offload(true)
+                           .set_root_fs_dir(master_root.string());
+        if (rpc > 0) {
+            builder.set_rpc_port(rpc)
+                .set_http_metadata_port(metadata)
+                .set_http_metrics_port(metrics);
+        }
+        return builder.build();
+    };
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(master_config(0, 0, 0)));
+    const int rpc_port = master.rpc_port();
+    const int metadata_port = master.http_metadata_port();
+    const int metrics_port = master.http_metrics_port();
+
+    const std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    config.storage_filepath = data_path + "/drain_retry";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    // A heartbeat that is not skipped runs a full pass, which needs an
+    // initialized backend (Init() does this in production).
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+
+    master.Stop();
+    ASSERT_FALSE(file_storage.DrainLocalDiskSegment(0).has_value());
+    EXPECT_TRUE(IsDraining(file_storage));
+    (void)FileStorageHeartbeat(file_storage);  // master down: no-op
+    EXPECT_TRUE(IsDraining(file_storage));
+
+    ASSERT_TRUE(
+        master.Start(master_config(rpc_port, metadata_port, metrics_port)));
+    bool remounted = false;
+    for (int i = 0; i < 100 && !remounted; ++i) {
+        remounted = client.value()->MountLocalDiskSegment(true).has_value();
+        if (!remounted) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+    ASSERT_TRUE(remounted) << "client did not reach the restarted master";
+
+    for (int i = 0; i < 2; ++i) {
+        (void)FileStorageHeartbeat(file_storage);
+    }
+    EXPECT_TRUE(IsDraining(file_storage));
+    std::vector<OffloadTaskItem> offload_items;
+    auto heartbeat_rpc =
+        client.value()->OffloadObjectHeartbeat(true, offload_items);
+    ASSERT_FALSE(heartbeat_rpc.has_value());
+    EXPECT_EQ(ErrorCode::SEGMENT_NOT_FOUND, heartbeat_rpc.error());
 }
 
 }  // namespace mooncake

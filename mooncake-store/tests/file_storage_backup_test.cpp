@@ -168,6 +168,11 @@ class FileStorageBackupTest : public ::testing::Test {
     static bool HasStaging(FileStorage& fs) {
         return fs.backup_staging_allocator_ != nullptr;
     }
+    // Keep the real restore arena occupied independently of its batch GC.
+    static std::optional<BufferHandle> ReserveRestorePool(FileStorage& fs) {
+        return fs.client_buffer_allocator_->allocate(
+            fs.client_buffer_allocator_->size());
+    }
     static bool WorkerRunning(FileStorage& fs) {
         return fs.backup_running_.load() || fs.backup_thread_.joinable();
     }
@@ -190,6 +195,9 @@ class FileStorageBackupTest : public ::testing::Test {
     static void RunScan(FileStorage& fs) { fs.ScanPinnedBackups(); }
     // Drain latched (as DrainLocalDiskSegment does first).
     static void SetDrainingFlag(FileStorage& fs, bool v) { fs.draining_ = v; }
+    static void FenceDisk(FileStorage& fs) {
+        fs.OnDiskError(ENODEV, "pwritev");
+    }
     // Round-6 test access. The stage hook is added to the red trees too
     // (same lines, same places), so these compile on every tree.
     static void SetStageHook(FileStorage& fs,
@@ -3592,6 +3600,41 @@ TEST_F(FileStorageBackupMasterTest, DrainCancelsPacedWrite) {
     EXPECT_EQ(empty_acks, 1);
     EXPECT_EQ(Read("paced1"), one);  // the earlier backup is untouched
 }
+
+// The ordinary offload heartbeat may still be blocked when an I/O thread
+// fences the disk. Cancellation must not wait for ApplyDiskFence to drain.
+TEST_F(FileStorageBackupMasterTest, DiskFenceCancelsPacedWriteBeforeHeartbeat) {
+    const BackupBatch first = Put(a_, "seg_a", "fence_paced_first");
+    const BackupBatch second = Put(a_, "seg_a", "fence_paced_second");
+    ASSERT_EQ(first.tasks.size(), 1u);
+    ASSERT_EQ(second.tasks.size(), 1u);
+    int empty_acks = 0;
+    client_->notify = [&](uint64_t id, const auto& tasks, const auto& metas) {
+        if (tasks.empty()) ++empty_acks;
+        return master_->NotifyBackupDone(h_, id, tasks, metas);
+    };
+    SetWriteRate(*storage_, 1);
+    std::string one(kSize, '1'), two(kSize, '2');
+    WriteBackup(*storage_, first, {{first.tasks[0], &one}});
+    ASSERT_EQ(Read("fence_paced_first"), one);
+    auto writing = std::async(std::launch::async, [&] {
+        WriteBackup(*storage_, second, {{second.tasks[0], &two}});
+    });
+    EXPECT_EQ(writing.wait_for(std::chrono::milliseconds(300)),
+              std::future_status::timeout);
+    FenceDisk(*storage_);
+    EXPECT_FALSE(
+        DrainingFlag(*storage_));  // No heartbeat has applied the fence.
+    const auto status = writing.wait_for(std::chrono::seconds(5));
+    // A regression must fail boundedly rather than waiting thousands of seconds
+    // in the future's destructor. The drain is only a test cleanup fallback.
+    if (status != std::future_status::ready) StartDrainAndWake(*storage_);
+    EXPECT_EQ(status, std::future_status::ready);
+    writing.get();
+    EXPECT_EQ(Read("fence_paced_second"), "");
+    EXPECT_EQ(MasterBackupsOnH("fence_paced_second"), 0u);
+    EXPECT_EQ(empty_acks, 1);
+}
 // R3-NEW-END
 
 // A definite refusal before anything was registered still rolls back.
@@ -6331,6 +6374,141 @@ class FileStorageBackupHeldReadTest : public FileStorageBackupReaderTest {
         return 0;
     }
 
+    // The primary remains advertised while its local index has lost the key
+    // or its restore arena is full. Exercise the real holder/RPC/reader path,
+    // not a synthetic error hook, with a healthy backup on another holder.
+    int PrimaryStorageFailureChild(int api, bool full_restore_pool) {
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(120));
+            DumpStacksAndExit("primary storage fallback did not finish");
+        }).detach();
+        World w;
+        if (int c = Setup(w)) return c;
+        const std::string cold = Payload(1, 1, 4096);
+        const std::string memory = Payload(2, 1, 8192);
+        if (int c = PutWithSsd(*a_, *h_, "cold", cold, 12)) return c;
+        SleepPast(kLeaseMs);
+        test::MasterServiceTestPeer(Ms()).RunBatchEvictForTesting(1.0, 1.0);
+        auto primary = r_->client_->Query("cold");
+        if (!primary || primary->replicas.size() != 1 ||
+            !primary->replicas[0].is_local_disk_replica()) {
+            return Fail(13, "cold key is not SSD-only");
+        }
+        if (int c = PutMemory(*a_, "dram-control", memory, 14)) return c;
+        const auto memory_query = r_->client_->Query("dram-control");
+        w.ep_a = DiskEndpoint(primary);
+        const auto backups = r_->client_->BatchQueryBackup({"cold"});
+        w.ep_h = backups.size() == 1 ? DiskEndpoint(backups[0]) : "";
+        const auto ep_memory = MemoryEndpoint(memory_query);
+        if (w.ep_a.empty() || w.ep_h.empty() || ep_memory.empty() ||
+            w.ep_a == w.ep_h) {
+            return Fail(15, "primary, backup or DRAM endpoint missing");
+        }
+        w.tags = {{w.ep_a, "A"}, {w.ep_h, "H"}, {ep_memory, "Amem"}};
+        const std::map<std::string, uint64_t> memory_ids{
+            {"dram-control", MemoryReplicaId(memory_query)}};
+        const auto record_before = Record("cold");
+        const std::string storage_key =
+            TenantId::Default().MakeScopedKey("cold");
+        auto backend = Backend(*a_->file_storage_);
+        if (!backend) return Fail(16, "primary bucket backend missing");
+        std::optional<BufferHandle> pool_reservation;
+        if (full_restore_pool) {
+            if (!WaitFor(
+                    [&] {
+                        pool_reservation =
+                            ReserveRestorePool(*a_->file_storage_);
+                        return pool_reservation.has_value();
+                    },
+                    std::chrono::seconds(10))) {
+                return Fail(17, "could not reserve the primary restore arena");
+            }
+        } else {
+            std::unordered_map<std::string, StorageObjectMetadata> metadata;
+            if (!backend->BatchQuery({storage_key}, metadata) ||
+                !metadata.contains(storage_key) ||
+                !backend->DeleteBucket(metadata.at(storage_key).bucket_id)) {
+                return Fail(18, "could not remove the primary local bucket");
+            }
+            const auto exists = backend->IsExist(storage_key);
+            if (!exists || *exists) return Fail(19, "local key still present");
+        }
+        if (Record("cold") != record_before ||
+            r_->SuspectEndpointCountForTest() != 0 || FallbackAttempts(*r_)) {
+            return Fail(20, "fault changed master metadata or reader state");
+        }
+        const ErrorCode error = full_restore_pool ? ErrorCode::BUFFER_OVERFLOW
+                                                  : ErrorCode::INVALID_KEY;
+        const std::vector<std::string> keys{"cold", "dram-control", "nokey"};
+        for (int round = 0; round < 2; ++round) {
+            const Layout lay = MakeLayout({cold.size(), memory.size(), 4096},
+                                          api == 0 ? 1 : 2);
+            ObsLog observations;
+            TLog transfers;
+            StartObserving(observations);
+            StartTransferObserving(transfers);
+            const auto results = ReadWith(api, keys, lay);
+            StopTransferObserving();
+            StopObserving();
+            if (results !=
+                    std::vector<int64_t>{static_cast<int64_t>(cold.size()),
+                                         static_cast<int64_t>(memory.size()),
+                                         Code(ErrorCode::OBJECT_NOT_FOUND)} ||
+                !Holds(lay, 0, cold) || !Holds(lay, 1, memory) ||
+                !Untouched(lay, 2) || !GuardsIntact(lay)) {
+                return Fail(21,
+                            "fallback payloads: " +
+                                Show(results, observations, transfers, w.tags));
+            }
+            const std::string label = "api=" + std::to_string(api) +
+                                      " round=" + std::to_string(round) +
+                                      " primary=" + E(error);
+            if (int c = CheckLog(
+                    observations, w.tags,
+                    {"query|cold|local_disk|A|ok",
+                     "query|dram-control|memory|Amem|ok",
+                     "query|nokey|no_query|-|" + E(ErrorCode::OBJECT_NOT_FOUND),
+                     "read#0|cold|local_disk|A|" + E(error),
+                     "read#0|dram-control|memory|Amem|8192",
+                     "read#0|nokey|no_query|-|" +
+                         E(ErrorCode::OBJECT_NOT_FOUND),
+                     "query_backup|cold|local_disk|H|ok",
+                     "read#1|cold|local_disk|H|4096"},
+                    "mark_suspect|||A|", 22, label)) {
+                return c;
+            }
+            const auto lens = [&](size_t i) {
+                return api == 0 ? std::to_string(i == 0 ? cold.size()
+                                                        : memory.size())
+                                : Lens(lay.lens[i]);
+            };
+            if (int c = CheckTransfers(
+                    transfers, w.tags,
+                    {"memory_transfer#0|dram-control|Amem|" + lens(1) + "|8192",
+                     "ssd_restore#0|cold|A|" + lens(0) + "|" + E(error),
+                     "ssd_restore#1|cold|H|" + lens(0) + "|ok",
+                     "ssd_transfer#1|cold|H|" + lens(0) + "|4096"},
+                    "nokey", memory_ids, 23, label)) {
+                return c;
+            }
+            if (int c =
+                    CheckCorrelation(observations, transfers, w.tags, w.te_tags,
+                                     Dests(keys, lay), 24, label)) {
+                return c;
+            }
+            if (r_->SuspectEndpointCountForTest() != 0 ||
+                FallbackAttempts(*r_) != static_cast<uint64_t>(round + 1) ||
+                FallbackOk(*r_) != static_cast<uint64_t>(round + 1) ||
+                Record("cold") != record_before ||
+                DiskEndpoint(r_->client_->Query("cold")) != w.ep_a) {
+                return Fail(25, "fallback changed endpoint or primary state");
+            }
+        }
+        pool_reservation.reset();
+        r_->unregister_buffer(buf_.data());
+        return 0;
+    }
+
     // T7 held reads whose source is an SSD backup (R7-M2 / MG-2). Keys
     // b* have their SSD primary on A and their backup on H, DRAM evicted;
     // A's SSD endpoint is held suspect, so each read is sent to H's backup
@@ -6611,6 +6789,32 @@ TEST_F(FileStorageBackupHeldReadTest, MultiBuffersHeldBackupReads) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(std::_Exit(HeldBackupChild(1)), ::testing::ExitedWithCode(0),
                 "");
+}
+
+TEST_F(FileStorageBackupHeldReadTest, BatchGetIntoMissingPrimaryUsesBackup) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PrimaryStorageFailureChild(0, false)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(FileStorageBackupHeldReadTest, MultiBuffersMissingPrimaryUsesBackup) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PrimaryStorageFailureChild(1, false)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(FileStorageBackupHeldReadTest,
+       BatchGetIntoFullPrimaryRestorePoolUsesBackup) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PrimaryStorageFailureChild(0, true)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(FileStorageBackupHeldReadTest,
+       MultiBuffersFullPrimaryRestorePoolUsesBackup) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PrimaryStorageFailureChild(1, true)),
+                ::testing::ExitedWithCode(0), "");
 }
 
 // T7 step 6 (MG-4): two registered tenants ("default" and kTenantA) on a

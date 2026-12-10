@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <sys/uio.h>
@@ -137,6 +138,9 @@ class StorageFile {
         return tl::make_unexpected(code);
     }
 
+    // errno of the first failed syscall; 0 for logical failures (e.g. EOF).
+    int sys_errno() const { return sys_errno_.load(std::memory_order_relaxed); }
+
     /**
      * @brief file locking mechanism
      */
@@ -155,10 +159,20 @@ class StorageFile {
     ErrorCode get_error_code() { return error_code_; }
 
    protected:
+    void record_sys_errno(int err) {
+        int expected = 0;
+        if (err != 0) {
+            sys_errno_.compare_exchange_strong(expected, err,
+                                               std::memory_order_relaxed);
+        }
+    }
+
     bool delete_on_write_fail_ = true;
     std::string filename_;
     int fd_;
     ErrorCode error_code_{ErrorCode::OK};
+    // An arena StorageFile can be used from several I/O threads.
+    std::atomic<int> sys_errno_{0};
     std::atomic<bool> is_locked_{false};
 };
 
@@ -227,6 +241,12 @@ class UringFile : public StorageFile {
     };
     tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
 
+    // Test-only: `hook` sees each completion with its request and returns
+    // the result to use instead (bytes, or -errno). Empty restores normal
+    // completions. Set and clear it while no other thread does I/O.
+    static void SetCompletionHookForTest(
+        std::function<int(const ReadDesc &, int)> hook);
+
     // Flush data to stable storage via IORING_FSYNC_DATASYNC.
     // Must be called after write_aligned and before writing dependent metadata.
     tl::expected<void, ErrorCode> datasync() override;
@@ -245,6 +265,9 @@ class UringFile : public StorageFile {
    private:
     bool use_direct_io_;
     static constexpr size_t ALIGNMENT_ = 4096;
+
+    /// After a failed ring call: keep its first CQE or EOF-probe errno.
+    void record_ring_errno();
 
     /// Allocate / free an O_DIRECT aligned bounce buffer.
     void *alloc_aligned_buffer(size_t size) const;

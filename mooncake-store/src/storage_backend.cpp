@@ -77,6 +77,13 @@ std::optional<int64_t> CanonicalBucketId(const std::string& file_name,
         return std::nullopt;  // out of range
     }
 }
+
+// ", errno=<n> (<strerror>)" for a failed syscall, empty for a logical
+// failure (errno 0).
+std::string ErrnoSuffix(int err) {
+    if (err == 0) return "";
+    return ", errno=" + std::to_string(err) + " (" + strerror(err) + ")";
+}
 }  // namespace
 
 #include "storage/distributed/distributed_storage_backend.h"
@@ -2387,13 +2394,15 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             auto batch_read_result = uring_file->batch_read(
                 read_descs.data(), static_cast<int>(read_descs.size()));
             if (!batch_read_result) {
+                NotifyDiskError(uring_file->sys_errno(), "read");
                 for (size_t i = 0; i < read_descs.size(); ++i) {
                     if (read_descs[i].error == ErrorCode::OK) continue;
                     LOG(ERROR)
                         << "batch_read failed for key: "
                         << batch_read_plans[i].plan->key
                         << ", bucket_id=" << batch_read_plans[i].plan->bucket_id
-                        << ", error=" << read_descs[i].error;
+                        << ", error=" << read_descs[i].error
+                        << ErrnoSuffix(uring_file->sys_errno());
                 }
                 return tl::make_unexpected(batch_read_result.error());
             }
@@ -2432,9 +2441,11 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             iovec iov{plan.dest_slice.ptr, plan.dest_slice.size};
             auto read_result = file->vector_read(&iov, 1, actual_offset);
             if (!read_result) {
+                NotifyDiskError(file->sys_errno(), "preadv");
                 LOG(ERROR) << "vector_read failed for key: " << plan.key
                            << ", bucket_id=" << plan.bucket_id
-                           << ", error: " << read_result.error();
+                           << ", error: " << read_result.error()
+                           << ErrnoSuffix(file->sys_errno());
                 return tl::make_unexpected(read_result.error());
             }
             if (read_result.value() != plan.dest_slice.size) {
@@ -3226,8 +3237,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         auto write_result =
             uring_file->write_aligned(write_buffer, aligned_size, 0);
         if (!write_result) {
+            NotifyDiskError(uring_file->sys_errno(), "write");
             LOG(ERROR) << "write_aligned failed for: " << bucket_id
-                       << ", error: " << write_result.error();
+                       << ", error: " << write_result.error()
+                       << ErrnoSuffix(uring_file->sys_errno());
             return tl::make_unexpected(write_result.error());
         }
         if (write_result.value() != aligned_size) {
@@ -3242,8 +3255,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // Fallback to vector_write for non-UringFile
         auto write_result = file->vector_write(iovs.data(), iovs.size(), 0);
         if (!write_result) {
+            NotifyDiskError(file->sys_errno(), "pwritev");
             LOG(ERROR) << "vector_write failed for: " << bucket_id
-                       << ", error: " << write_result.error();
+                       << ", error: " << write_result.error()
+                       << ErrnoSuffix(file->sys_errno());
             return tl::make_unexpected(write_result.error());
         }
         if (static_cast<int64_t>(write_result.value()) !=
@@ -3271,6 +3286,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         sync_result = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     if (!sync_result) {
+        NotifyDiskError(file->sys_errno(), "fdatasync");
         LOG(ERROR) << "datasync failed for bucket: " << bucket_id;
         CleanupOrphanedBucket(bucket_id);
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -4180,6 +4196,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::StoreBucketMetadata(
     struct_pb::to_pb(*metadata, str);
     auto write_result = file->write(str, str.size());
     if (!write_result) {
+        NotifyDiskError(file->sys_errno(), "write");
         LOG(ERROR) << "Write failed for: " << meta_path
                    << ", error: " << write_result.error();
         return tl::make_unexpected(write_result.error());
@@ -4212,6 +4229,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::LoadBucketMetadata(
     int64_t size = std::filesystem::file_size(meta_path);
     auto read_result = file->read(str, size);
     if (!read_result) {
+        NotifyDiskError(file->sys_errno(), "read");
         LOG(ERROR) << "read failed for: " << meta_path
                    << ", error: " << read_result.error();
         return tl::make_unexpected(read_result.error());
@@ -4282,8 +4300,10 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode) const {
 
     int fd = open(path.c_str(), flags | access_mode, 0644);
     if (fd < 0) {
-        LOG(ERROR) << "Failed to open file: " << path << ", errno=" << errno
-                   << " (" << strerror(errno) << ")";
+        const int err = errno;
+        LOG(ERROR) << "Failed to open file: " << path << ", errno=" << err
+                   << " (" << strerror(err) << ")";
+        NotifyDiskError(err, "open");
         return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
     }
 #ifdef USE_URING

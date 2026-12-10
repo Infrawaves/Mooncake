@@ -382,3 +382,25 @@ To raise it permanently, add the following to `/etc/security/limits.conf`:
 ```
 
 Alternatively, reduce `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` to a value within the existing limit. Note that the warning does not abort startup — the client falls back to non-fixed-buffer I/O — but performance may be lower than expected.
+
+### `action=disk_fence` in the logs: the SSD tier stopped on a disk error
+
+A client fences its SSD tier when a disk call fails in a way that retrying cannot fix. It decides on the first failure, from the errno of the failed call:
+
+- `ENODEV`, `ENXIO`, `EROFS`, `ESHUTDOWN`: fence at once.
+- `EIO` and similar device errors: check the filesystem first (`syncfs` unless the failed call was a read, then `fstat` on the offload directory), and fence only if the check also fails. A single bad file on a healthy filesystem does not fence.
+  - When `fstat` passes, the client also probes the disk: in the offload directory it writes 4 KiB to an unnamed temporary file (`O_TMPFILE`, block preallocated), runs `fdatasync`, and reads it back with `O_DIRECT`. This catches a disk that fails every read while the filesystem, which is not writing, stays up.
+  - A failed probe is retried once on a second file while the first is still open. On filesystems that support `fallocate` (XFS, ext4) the two probes therefore use different blocks; elsewhere that is not guaranteed. Only two failures in a row fence.
+  - The probe runs at most once per second; failures within that second use the last result. It runs on the thread whose I/O failed, so that request waits for it.
+  - A probe that cannot run or fails for a reason that says nothing about the disk (no `O_TMPFILE` support, `ENOSPC`, `EACCES`) counts as healthy. Without `O_DIRECT` support the read-back comes from the page cache, so only the write and `fdatasync` reach the device.
+- Anything else, including `ENOSPC`: no fence.
+
+After a fence, the client stops reading from and offloading to that disk, hands its queued offload tasks back to the master, and unmounts its `LOCAL_DISK` segment so the master stops handing out its disk replicas. The memory segment and other clients keep working. The fence lasts until the client restarts; the gauge `mooncake_ssd_disk_fenced` is `1` while it holds. Fix or replace the disk, then restart the client. The filesystem check covers the single `storage_filepath` directory; a striped volume behind it is fenced as a whole.
+
+Only `bucket_storage_backend` (the default) reports disk errors; with the other backends the fence never triggers.
+
+Fencing also wakes the SSD backup worker: it stops accepting new batches and cancels paced writes. An operation already in progress must still finish before its buffers can be released. Failed unmount requests are retried by the heartbeat; the disk tier stays drained and is not remounted during those retries.
+
+With `MC_SSD_BACKUP_READ_FALLBACK=1`, a primary `LOCAL_DISK` restore that returns `FILE_OPEN_FAIL` or `FILE_READ_FAIL` can use an available backup while the master is still removing the fenced replicas. The same fallback handles `INVALID_KEY` when the holder no longer has the key and `BUFFER_OVERFLOW` when its restore buffer pool is full. These restore errors do not mark the whole endpoint suspect, so they do not bypass healthy DRAM reads on the same client. The reader retries at most once; without a readable backup the read can still fail. This recovery applies to `batch_get_into` and `batch_get_into_multi_buffers`.
+
+A disk that hangs without returning an error is not detected by this mechanism; fencing and unmount completion have no fixed latency bound.
