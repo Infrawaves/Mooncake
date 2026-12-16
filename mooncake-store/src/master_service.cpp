@@ -849,6 +849,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
     weight_reconciliation_thread_ =
         std::thread(&MasterService::WeightReconciliationThreadFunc, this);
 
+    if (ssd_backup_.Enabled()) {
+        backup_maintenance_running_ = true;
+        backup_maintenance_thread_ =
+            std::thread(&MasterService::BackupMaintenanceThreadFunc, this);
+        VLOG(1) << "action=start_backup_maintenance_thread";
+    }
+
     replica_cleanup_worker_.Start();
 
     // NOTE: The async HTTP metadata cleanup worker is started lazily in
@@ -1025,6 +1032,10 @@ MasterService::~MasterService() {
         std::lock_guard lock(weight_reconciliation_mutex_);
         weight_reconciliation_running_ = false;
     }
+    {
+        std::lock_guard lock(backup_maintenance_mutex_);
+        backup_maintenance_running_ = false;
+    }
     job_dispatch_running_ = false;
     http_metadata_cleanup_running_ = false;
     // Resolve durability waits while every callback target is still alive,
@@ -1044,6 +1055,7 @@ MasterService::~MasterService() {
     // Wake sleepers so join() doesn't block for long sleep intervals.
     task_cleanup_cv_.notify_all();
     weight_reconciliation_cv_.notify_all();
+    backup_maintenance_cv_.notify_all();
     http_metadata_cleanup_cv_.notify_all();
 
     if (eviction_thread_.joinable()) {
@@ -1062,6 +1074,9 @@ MasterService::~MasterService() {
     }
     if (weight_reconciliation_thread_.joinable()) {
         weight_reconciliation_thread_.join();
+    }
+    if (backup_maintenance_thread_.joinable()) {
+        backup_maintenance_thread_.join();
     }
     if (http_metadata_cleanup_thread_.joinable()) {
         http_metadata_cleanup_thread_.join();
@@ -2902,6 +2917,33 @@ void MasterService::WeightReconciliationThreadFunc() {
         weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
     }
     LOG(INFO) << "Weight reconciliation thread stopped";
+}
+
+// This worker accesses only coordinator-owned state and the SSD backup
+// metrics publication path. It must not access master business metadata or
+// acquire client, shard, or master state locks. AdmitsBusinessWorkers() gates
+// each iteration but does not synchronize an already running iteration with
+// restore.
+void MasterService::BackupMaintenanceThreadFunc() {
+    LOG(INFO) << "SSD backup maintenance thread started";
+    while (backup_maintenance_running_) {
+        {
+            std::unique_lock<std::mutex> lock(backup_maintenance_mutex_);
+            backup_maintenance_cv_.wait_for(
+                lock,
+                std::chrono::milliseconds(kBackupMaintenanceThreadSleepMs),
+                [&] { return !backup_maintenance_running_.load(); });
+        }
+        if (!backup_maintenance_running_) {
+            break;
+        }
+        if (!AdmitsBusinessWorkers()) {
+            continue;
+        }
+        ssd_backup_.Maintain(SsdBackupCoordinator::Clock::now());
+        PublishSsdBackupMetrics();
+    }
+    LOG(INFO) << "SSD backup maintenance thread stopped";
 }
 
 auto MasterService::UnmountSegment(const UUID& segment_id,
@@ -9060,20 +9102,15 @@ auto MasterService::BackupObjectHeartbeat(const UUID& client_id,
     // mount check and the candidate update run under the state lock that
     // UnmountLocalDiskSegment takes exclusively, so an unmount cannot slip
     // between them and be undone by this heartbeat.
-    auto response = [&] {
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        const bool mounted = HasMountedLocalDiskSegment(client_id);
-        return ssd_backup_.OnHeartbeat(client_id, host, endpoint,
-                                       backup_used_bytes,
-                                       mounted ? backup_capacity_bytes : 0);
-    }();
-    PublishSsdBackupMetrics();
-    return response;
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    const bool mounted = HasMountedLocalDiskSegment(client_id);
+    return ssd_backup_.OnHeartbeat(client_id, host, endpoint, backup_used_bytes,
+                                   mounted ? backup_capacity_bytes : 0);
 }
 
 void MasterService::PublishSsdBackupMetrics() {
-    // Snapshot and publication under one lock: concurrent heartbeats publish
-    // in snapshot order, so a counter never steps back to an older value.
+    // Serialize snapshot collection and publication so concurrent publishers
+    // cannot overwrite newer metrics with an older snapshot.
     std::lock_guard<std::mutex> lock(ssd_backup_metrics_mutex_);
     {
         const auto st = ssd_backup_.GetStats();
@@ -9082,6 +9119,8 @@ void MasterService::PublishSsdBackupMetrics() {
             static_cast<int64_t>(st.objects_unplaced));
         MasterMetricManager::SsdBackupWaitMetrics w;
         w.deferred = static_cast<int64_t>(st.batches_deferred);
+        w.deferred_retry_passes =
+            static_cast<int64_t>(st.deferred_retry_passes);
         w.overflow = static_cast<int64_t>(st.deferred_overflow);
         w.expired = static_cast<int64_t>(st.deferred_expired);
         w.no_candidate = static_cast<int64_t>(st.deferred_no_candidate);

@@ -447,6 +447,9 @@ void SsdBackupCoordinator::OnPut(const UUID& source,
     if (pending.bytes >= config_.batch_bytes ||
         pending.items.size() >= config_.batch_keys) {
         FlushSource(pending, now);
+    } else {
+        next_flush_time_ = std::min(
+            next_flush_time_, pending.first_item_time + config_.batch_max_age);
     }
 }
 
@@ -679,12 +682,14 @@ void SsdBackupCoordinator::ExpireDeferredLocked(Clock::time_point now) {
 
 void SsdBackupCoordinator::ExpireAllLocked(Clock::time_point now) {
     for (auto& [id, cand] : clients_) {
+        if (cand.queued.empty() && cand.inflight.empty()) continue;
         ExpireInflight(id, cand, now);
     }
     ExpireDeferredLocked(now);
 }
 
 void SsdBackupCoordinator::RetryAllDeferred(Clock::time_point now) {
+    ++stats_.deferred_retry_passes;
     deferred_room_changed_ = false;
     last_deferred_retry_ = now;
     next_deferred_expiry_ = Clock::time_point::max();
@@ -801,10 +806,15 @@ std::optional<UUID> SsdBackupCoordinator::PickBackupClient(
 }
 
 void SsdBackupCoordinator::FlushAgedSources(Clock::time_point now) {
+    if (now < next_flush_time_) return;
+    next_flush_time_ = Clock::time_point::max();
     for (auto& [key, pending] : sources_) {
-        if (!pending.items.empty() &&
-            now - pending.first_item_time >= config_.batch_max_age) {
+        if (pending.items.empty()) continue;
+        const auto due = pending.first_item_time + config_.batch_max_age;
+        if (now >= due) {
             FlushSource(pending, now);
+        } else {
+            next_flush_time_ = std::min(next_flush_time_, due);
         }
     }
 }
@@ -994,7 +1004,8 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     if (!endpoint.empty()) c.endpoint = endpoint;
     // A client that becomes able to take waiting batches: new, back from a
     // stale heartbeat or a cooldown, with more capacity, or with less backup
-    // in use. (Anything missed here is retried by the fallback below.)
+    // in use. (Anything missed here is retried on FlushSource or periodic
+    // Maintain fallback.)
     if (c.last_heartbeat == Clock::time_point{} ||
         now - c.last_heartbeat > config_.candidate_stale_after ||
         (c.cooldown_until != Clock::time_point{} && now >= c.cooldown_until) ||
@@ -1009,6 +1020,61 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     c.used_bytes = backup_used_bytes;
     c.capacity_bytes = backup_capacity_bytes;
     c.last_heartbeat = now;
+    // Release this client's own timed-out reservations and aged queued
+    // batches first; cluster-wide expiry, stale requeueing, aged source
+    // flushing, and source pruning run on the periodic maintenance tick.
+    ExpireInflight(client, c, now);
+    if (deferred_batches_ > 0 && deferred_room_changed_) {
+        RetryAllDeferred(now);
+    }
+    while (!c.queued.empty() &&
+           response.batches.size() < config_.max_batches_per_heartbeat) {
+        // The timeout clock starts when the client actually receives it.
+        auto it = c.inflight.find(c.queued.front().batch_id);
+        if (it != c.inflight.end()) {
+            it->second.dispatched_at = now;
+            it->second.delivered = true;
+            if (auto dmit = dispatched_members_.find(it->first);
+                dmit != dispatched_members_.end()) {
+                for (const auto& [sk, ver] : dmit->second.members) {
+                    auto ait = active_tasks_.find(sk);
+                    if (ait != active_tasks_.end() &&
+                        ait->second.batch_id == it->first &&
+                        ait->second.version == ver) {
+                        ait->second.delivered = true;
+                    }
+                }
+            }
+        }
+        response.batches.push_back(std::move(c.queued.front()));
+        // Delivering a batch keeps its inflight-byte reservation; only a full
+        // queue gains room for new work when the batch is popped.
+        if (c.queued.size() >= config_.max_pending_batches_per_client) {
+            deferred_room_changed_ = true;
+        }
+        c.queued.pop_front();
+    }
+    const size_t cap = config_.max_refreshes_per_heartbeat;
+    if (cap == 0 || c.refreshes.size() <= cap) {
+        response.refreshes.swap(c.refreshes);
+        c.refresh_keys.clear();
+    } else {
+        // Oldest first; the rest stay queued (and deduplicated) for the
+        // client's next heartbeat.
+        const auto split = c.refreshes.begin() + static_cast<ptrdiff_t>(cap);
+        response.refreshes.assign(std::make_move_iterator(c.refreshes.begin()),
+                                  std::make_move_iterator(split));
+        c.refreshes.erase(c.refreshes.begin(), split);
+        for (const auto& item : response.refreshes) {
+            c.refresh_keys.erase(ScopedKey(item.tenant_id, item.key));
+        }
+    }
+    return response;
+}
+
+void SsdBackupCoordinator::Maintain(Clock::time_point now) {
+    if (!config_.enabled) return;
+    MutexLocker lock(&mutex_);
     // Release all timed-out reservations and aged queued/deferred batches
     // first, then requeue undelivered batches from stale holders: freed
     // inflight and waiting-queue capacity must be visible to re-queued batches
@@ -1032,45 +1098,6 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     FlushAgedSources(now);
     PruneEmptySourcesLocked();
     MaybeLogSummary(now);
-    while (!c.queued.empty() &&
-           response.batches.size() < config_.max_batches_per_heartbeat) {
-        // The timeout clock starts when the client actually receives it.
-        auto it = c.inflight.find(c.queued.front().batch_id);
-        if (it != c.inflight.end()) {
-            it->second.dispatched_at = now;
-            it->second.delivered = true;
-            if (auto dmit = dispatched_members_.find(it->first);
-                dmit != dispatched_members_.end()) {
-                for (const auto& [sk, ver] : dmit->second.members) {
-                    auto ait = active_tasks_.find(sk);
-                    if (ait != active_tasks_.end() &&
-                        ait->second.batch_id == it->first &&
-                        ait->second.version == ver) {
-                        ait->second.delivered = true;
-                    }
-                }
-            }
-        }
-        response.batches.push_back(std::move(c.queued.front()));
-        c.queued.pop_front();
-        deferred_room_changed_ = true;  // the queue has room again
-    }
-    const size_t cap = config_.max_refreshes_per_heartbeat;
-    if (cap == 0 || c.refreshes.size() <= cap) {
-        response.refreshes.swap(c.refreshes);
-        c.refresh_keys.clear();
-    } else {
-        // Oldest first; the rest stay queued (and deduplicated) for the
-        // client's next heartbeat.
-        const auto split = c.refreshes.begin() + static_cast<ptrdiff_t>(cap);
-        response.refreshes.assign(std::make_move_iterator(c.refreshes.begin()),
-                                  std::make_move_iterator(split));
-        c.refreshes.erase(c.refreshes.begin(), split);
-        for (const auto& item : response.refreshes) {
-            c.refresh_keys.erase(ScopedKey(item.tenant_id, item.key));
-        }
-    }
-    return response;
 }
 
 bool SsdBackupCoordinator::OnBatchDone(const UUID& client, uint64_t batch_id) {

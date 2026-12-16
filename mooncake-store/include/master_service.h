@@ -1889,6 +1889,14 @@ class MasterService {
     std::mutex weight_reconciliation_mutex_;
     std::condition_variable weight_reconciliation_cv_;
 
+    // SSD backup maintenance thread related members
+    std::thread backup_maintenance_thread_;
+    std::atomic<bool> backup_maintenance_running_{false};
+    static constexpr uint64_t kBackupMaintenanceThreadSleepMs = 1000;
+    std::mutex backup_maintenance_mutex_;
+    std::condition_variable backup_maintenance_cv_;
+    void BackupMaintenanceThreadFunc();
+
     // Helper class for accessing metadata with automatic locking and cleanup
     //
     // Resolves the namespace of `object_id` and write-holds the key for the

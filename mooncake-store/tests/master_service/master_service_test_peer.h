@@ -44,6 +44,13 @@ class MasterServiceTestPeer {
         service.ssd_backup_.RemoveClient(client);
     }
 
+    static void RunBackupMaintenanceForTesting(
+        MasterService& service, SsdBackupCoordinator::Clock::time_point now =
+                                    SsdBackupCoordinator::Clock::now()) {
+        service.ssd_backup_.Maintain(now);
+        service.PublishSsdBackupMetrics();
+    }
+
     // Transition `client`'s liveness record to SUSPECTED or terminally OFFLINE
     // without sweeping its replicas yet (simulating the window between
     // RemoveClient and ClearStaleHandles during client offboarding).

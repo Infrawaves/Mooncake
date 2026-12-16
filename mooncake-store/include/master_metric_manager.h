@@ -356,6 +356,7 @@ class MasterMetricManager {
     // master start, mirrored from SsdBackupCoordinator::Stats).
     struct SsdBackupWaitMetrics {
         int64_t deferred = 0;
+        int64_t deferred_retry_passes = 0;
         int64_t overflow = 0;
         int64_t expired = 0;
         int64_t no_candidate = 0;
@@ -803,6 +804,7 @@ class MasterMetricManager {
     ylt::metric::counter_t ssd_backup_rearmed_;
     ylt::metric::gauge_t ssd_backup_unplaced_objects_;
     ylt::metric::gauge_t ssd_backup_deferred_batches_;
+    ylt::metric::gauge_t ssd_backup_deferred_retry_passes_;
     ylt::metric::gauge_t ssd_backup_wait_overflow_;
     ylt::metric::gauge_t ssd_backup_wait_expired_;
     ylt::metric::gauge_t ssd_backup_wait_no_candidate_;
