@@ -534,8 +534,13 @@ class FileStorage {
         static int64_t SsdLimitFor(int64_t total_size_limit,
                                    int64_t bucket_quota);
     };
+    // Must match SsdBackupCoordinator::Config::max_batches_per_heartbeat on
+    // the master: the heartbeat response does not carry that configured cap.
+    static constexpr size_t kFullBackupRoundBatches = 4;
     tl::expected<void, ErrorCode> StartBackupWorker();
-    void BackupTick();
+    // Poll immediately after a full round with at least one acknowledged,
+    // non-stale key, unless stopping or draining.
+    bool BackupTick();
     // One backup batch read from its source into staging, ready to write.
     struct PreparedBackup {
         const BackupBatch* batch = nullptr;
@@ -610,7 +615,9 @@ class FileStorage {
    private:
     std::atomic<uint64_t> backup_staging_alloc_waits_{0};
     std::atomic<uint64_t> backup_staging_alloc_failed_{0};
-    void WriteBackupBatch(PreparedBackup& prepared);
+    // Returns the number of acknowledged, non-stale keys in this batch.
+    // An unknown ACK outcome does not count as progress.
+    size_t WriteBackupBatch(PreparedBackup& prepared);
     // Registering a written backup bucket (NotifyBackupDone). A transport
     // failure leaves the outcome unknown: retried up to kBackupAckAttempts
     // times; if still unknown, *outcome_unknown is set and the caller keeps
@@ -623,7 +630,9 @@ class FileStorage {
     static tl::expected<std::vector<uint32_t>, ErrorCode> AckBackupBucket(
         const BackupAckFn& notify, int attempts,
         std::chrono::milliseconds backoff, bool* outcome_unknown);
-    void RunBackupBatches(const std::vector<BackupBatch>& batches);
+    // Returns the total number of acknowledged, non-stale keys across all
+    // batches in this heartbeat round.
+    size_t RunBackupBatches(const std::vector<BackupBatch>& batches);
     // Paces backup disk writes. Returns false when stop or drain was
     // requested (before or during the wait): the write must not happen.
     bool ThrottleBackupWrite(int64_t bytes);
