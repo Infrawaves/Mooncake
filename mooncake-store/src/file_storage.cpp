@@ -2422,14 +2422,19 @@ tl::expected<void, ErrorCode> FileStorage::StartBackupWorker() {
                   << ", read_chunk_bytes=" << backup_config_.read_chunk_bytes
                   << ", read_query_bytes=" << backup_config_.read_query_bytes;
         while (backup_running_.load()) {
+            bool keep_going = false;
             if (!BackupStopRequested()) {
-                BackupTick();
+                keep_going = BackupTick();
                 BackupStage("tick_end", 0);
             }
             // Tick wait: only stop ends it early (a drain just skips ticks).
-            WaitBackupUntil(
-                std::chrono::steady_clock::now() + backup_config_.interval,
-                /*wake_on_drain=*/false);
+            // When a full round of batches made progress, poll again right away
+            // instead of sleeping a full interval behind a backlog.
+            if (!keep_going) {
+                WaitBackupUntil(
+                    std::chrono::steady_clock::now() + backup_config_.interval,
+                    /*wake_on_drain=*/false);
+            }
         }
     });
     return {};
@@ -2466,8 +2471,8 @@ void FileStorage::WakeBackupWorker() {
     backup_wait_cv_.notify_all();
 }
 
-void FileStorage::BackupTick() {
-    if (disk_fenced_.load()) return;
+bool FileStorage::BackupTick() {
+    if (disk_fenced_.load()) return false;
     auto backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
     EnforceBackupPinCap();
@@ -2479,21 +2484,23 @@ void FileStorage::BackupTick() {
     if (!resp) {
         LOG_EVERY_N(WARNING, 60)
             << "BackupObjectHeartbeat failed: " << resp.error();
-        return;
+        return false;
     }
     BackupStage("heartbeat", resp->batches.size());
     // Stop or drain may have been requested while the heartbeat RPC was in
     // flight: admit no new work, just release what the master handed us.
     if (BackupStopRequested()) {
         ReleaseUnreadBackupBatches(resp->batches, 0);
-        return;
+        return false;
     }
     ApplyBackupRefreshes(resp->refreshes);
-    RunBackupBatches(resp->batches);
+    const size_t written = RunBackupBatches(resp->batches);
     if (!BackupStopRequested() &&
         std::chrono::steady_clock::now() >= next_backup_scan_) {
         ScanPinnedBackups();
     }
+    return !BackupStopRequested() &&
+           resp->batches.size() >= kFullBackupRoundBatches && written > 0;
 }
 
 void FileStorage::ReleaseUnreadBackupBatches(
@@ -3315,7 +3322,7 @@ tl::expected<std::vector<uint32_t>, ErrorCode> FileStorage::AckBackupBucket(
     return res;
 }
 
-void FileStorage::WriteBackupBatch(PreparedBackup& prepared) {
+size_t FileStorage::WriteBackupBatch(PreparedBackup& prepared) {
     const auto& batch = *prepared.batch;
     auto backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
@@ -3364,9 +3371,16 @@ void FileStorage::WriteBackupBatch(PreparedBackup& prepared) {
                     << " keys=" << keys.size() << " kept";
                 return ErrorCode::OK;
             }
-            for (uint32_t idx : res.value()) {
+            auto& stale_indices = res.value();
+            std::sort(stale_indices.begin(), stale_indices.end());
+            stale_indices.erase(
+                std::unique(stale_indices.begin(), stale_indices.end()),
+                stale_indices.end());
+            for (uint32_t idx : stale_indices) {
                 if (idx < keys.size()) stale_keys.push_back(keys[idx]);
             }
+            // Acknowledged, non-stale keys (includes idempotent/skipped keys
+            // the master accepted without marking stale).
             written = keys.size() - stale_keys.size();
             notified = true;
             return ErrorCode::OK;
@@ -3405,10 +3419,11 @@ void FileStorage::WriteBackupBatch(PreparedBackup& prepared) {
             << std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - prepared.start)
                    .count();
+    return written;
 }
 
-void FileStorage::RunBackupBatches(const std::vector<BackupBatch>& batches) {
-    if (batches.empty()) return;
+size_t FileStorage::RunBackupBatches(const std::vector<BackupBatch>& batches) {
+    if (batches.empty()) return 0;
     // Two-stage pipeline over the 2-slot staging buffer: read batch i+1
     // (RDMA from its source) while batch i is written to disk.
     // Stop or drain: a read already started is joined (its staging is only
@@ -3416,9 +3431,10 @@ void FileStorage::RunBackupBatches(const std::vector<BackupBatch>& batches) {
     // read are acknowledged empty so the master releases their reservation.
     if (BackupStopRequested()) {  // not even the first read is admitted
         ReleaseUnreadBackupBatches(batches, 0);
-        return;
+        return 0;
     }
     size_t started = 1;
+    size_t total_written = 0;
     auto current = ReadBackupBatch(batches[0]);
     for (size_t i = 0; i < batches.size(); ++i) {
         std::future<PreparedBackup> next;
@@ -3428,11 +3444,12 @@ void FileStorage::RunBackupBatches(const std::vector<BackupBatch>& batches) {
             });
             started = i + 2;
         }
-        WriteBackupBatch(current);
+        total_written += WriteBackupBatch(current);
         if (!next.valid()) break;
         current = next.get();
     }
     ReleaseUnreadBackupBatches(batches, started);
+    return total_written;
 }
 
 }  // namespace mooncake

@@ -187,7 +187,7 @@ class FileStorageBackupTest : public ::testing::Test {
         fs.backup_config_.scan_interval = std::chrono::milliseconds(0);
         fs.next_backup_scan_ = {};  // a scan is due
     }
-    static void RunBackupTick(FileStorage& fs) { fs.BackupTick(); }
+    static bool RunBackupTick(FileStorage& fs) { return fs.BackupTick(); }
     static void RunBatches(FileStorage& fs,
                            const std::vector<BackupBatch>& batches) {
         fs.RunBackupBatches(batches);
@@ -456,7 +456,7 @@ class FileStorageBackupTest : public ::testing::Test {
     // Runs the real backup write (bucket write, NotifyBackupDone through the
     // FileStorage's client, rollback or keep) for `items`, as if they had
     // just been read from the source.
-    static void WriteBackup(
+    static size_t WriteBackup(
         FileStorage& fs, const BackupBatch& batch,
         std::vector<std::pair<BackupTaskItem, std::string*>> items) {
         FileStorage::PreparedBackup prepared;
@@ -468,7 +468,7 @@ class FileStorageBackupTest : public ::testing::Test {
             prepared.task_by_storage_key.emplace(sk, task);
             prepared.bytes += static_cast<int64_t>(bytes->size());
         }
-        fs.WriteBackupBatch(prepared);
+        return fs.WriteBackupBatch(prepared);
     }
     static std::shared_ptr<BucketStorageBackend> Backend(FileStorage& fs) {
         return std::dynamic_pointer_cast<BucketStorageBackend>(
@@ -7747,6 +7747,178 @@ TEST_F(FileStorageBackupTest, BackupCapacityFollowsTheEnforcedQuota) {
     EXPECT_EQ(CapacityFor(900 * kGiB, 0), 900 * kGiB / 8);
     EXPECT_EQ(CapacityFor(900 * kGiB, kTiB), 450 * kGiB);
     EXPECT_EQ(CapacityFor(900 * kGiB, 16 * kGiB), 32 * kGiB);
+}
+
+// PR A: WriteBackupBatch reports the number of acknowledged, non-stale keys
+// (0 on all-stale or outcome_unknown), and BackupTick signals the worker to
+// poll immediately without sleeping only when a full heartbeat round
+// (kFullBackupRoundBatches = 4) has at least one acknowledged, non-stale key.
+class FileStorageBackupFullRoundTest : public FileStorageBackupHolderTest {
+   protected:
+    FileStorageBackupFullRoundTest() { max_inflight_ = "65536"; }
+};
+
+TEST_F(FileStorageBackupFullRoundTest, FullRoundWithProgressSkipsTickSleep) {
+    // 0 batches -> sleep.
+    EXPECT_FALSE(RunBackupTick(*storage_));
+
+    // 3 batches (< 4) with real writes -> still sleep.
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(PutOnSource("p3_" + std::to_string(i), 'a'));
+    }
+    EXPECT_FALSE(RunBackupTick(*storage_));
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(HolderBytes("p3_" + std::to_string(i)),
+                  std::string(kValue, 'a'));
+    }
+
+    // 4 batches (== kFullBackupRoundBatches) with real writes -> skip sleep.
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(PutOnSource("p4_" + std::to_string(i), 'b'));
+    }
+    EXPECT_TRUE(RunBackupTick(*storage_));
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(HolderBytes("p4_" + std::to_string(i)),
+                  std::string(kValue, 'b'));
+    }
+
+    // 4 batches whose source objects were removed before the tick (reads find
+    // nothing -> written == 0) -> sleep so failures cannot busy-spin.
+    const auto completed_before = master_.service()
+                                      ->GetMasterServiceForTest()
+                                      .GetSsdBackupStatsForTest()
+                                      .batches_completed;
+    for (int i = 0; i < 4; ++i) {
+        const std::string key = "rm_" + std::to_string(i);
+        ASSERT_TRUE(PutOnSource(key, 'c'));
+        ASSERT_TRUE(src_->Remove(key, true).has_value());
+    }
+    EXPECT_FALSE(RunBackupTick(*storage_));
+    EXPECT_EQ(master_.service()
+                  ->GetMasterServiceForTest()
+                  .GetSsdBackupStatsForTest()
+                  .batches_completed,
+              completed_before + 4);
+
+    // 4 batches with partial progress (batch 1 succeeds, batches 2-4 fail read
+    // because sources were removed): cumulative written > 0 still skips sleep,
+    // catching any overwrite bug where later 0-written batches clobber earlier
+    // progress.
+    const auto completed_before_mixed = master_.service()
+                                            ->GetMasterServiceForTest()
+                                            .GetSsdBackupStatsForTest()
+                                            .batches_completed;
+    ASSERT_TRUE(PutOnSource("mixed_0", 'm'));
+    for (int i = 1; i < 4; ++i) {
+        const std::string key = "mixed_" + std::to_string(i);
+        ASSERT_TRUE(PutOnSource(key, 'm'));
+        ASSERT_TRUE(src_->Remove(key, true).has_value());
+    }
+    EXPECT_TRUE(RunBackupTick(*storage_));
+    EXPECT_EQ(HolderBytes("mixed_0"), std::string(kValue, 'm'));
+    for (int i = 1; i < 4; ++i) {
+        EXPECT_EQ(HolderBytes("mixed_" + std::to_string(i)), "");
+    }
+    EXPECT_EQ(master_.service()
+                  ->GetMasterServiceForTest()
+                  .GetSsdBackupStatsForTest()
+                  .batches_completed,
+              completed_before_mixed + 4);
+
+    // Single-batch WriteBackupBatch return values: acknowledged non-stale key
+    // returns 1; all-stale or ACK timeout (outcome_unknown) returns 0.
+    auto client = std::make_shared<ScriptedBackupClient>();
+    auto cfg = Config();
+    cfg.storage_filepath = (dir_ / "write_ret").string();
+    fs::create_directories(cfg.storage_filepath);
+    FileStorage local(cfg, client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(local).has_value());
+    ConfigureBackup(local, 32);
+    auto run_write = [&](uint64_t batch_id, const std::string& key) {
+        BackupBatch b;
+        b.batch_id = batch_id;
+        BackupTaskItem task{
+            .tenant_id = "default", .key = key, .size = 64, .version = 1};
+        b.tasks.push_back(task);
+        std::string payload(64, 'x');
+        return WriteBackup(local, b, {{task, &payload}});
+    };
+    EXPECT_EQ(run_write(1, "ok_k"), 1u);
+    client->notify = [](uint64_t, const std::vector<BackupTaskItem>&,
+                        const std::vector<StorageObjectMetadata>&) {
+        return std::vector<uint32_t>{0};
+    };
+    EXPECT_EQ(run_write(2, "stale_k"), 0u);
+    // Duplicate and out-of-range stale indices must be deduplicated so
+    // `written` neither underflows nor over-subtracts valid keys.
+    client->notify = [](uint64_t, const std::vector<BackupTaskItem>&,
+                        const std::vector<StorageObjectMetadata>&) {
+        return std::vector<uint32_t>{0, 0, 99};
+    };
+    EXPECT_EQ(run_write(3, "dup_stale_1"), 0u);
+    {
+        BackupBatch b;
+        b.batch_id = 4;
+        BackupTaskItem t0{.tenant_id = "default",
+                          .key = "dup_stale_2a",
+                          .size = 64,
+                          .version = 1};
+        BackupTaskItem t1{.tenant_id = "default",
+                          .key = "dup_stale_2b",
+                          .size = 64,
+                          .version = 1};
+        b.tasks.push_back(t0);
+        b.tasks.push_back(t1);
+        std::string p0(64, 'x'), p1(64, 'y');
+        // Two keys, index 0 duplicated -> 1 unique stale key, 1 valid key.
+        EXPECT_EQ(WriteBackup(local, b, {{t0, &p0}, {t1, &p1}}), 1u);
+    }
+    client->notify = [](uint64_t, const std::vector<BackupTaskItem>&,
+                        const std::vector<StorageObjectMetadata>&)
+        -> tl::expected<std::vector<uint32_t>, ErrorCode> {
+        return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+    };
+    EXPECT_EQ(run_write(5, "timeout_k"), 0u);
+}
+
+// TA2: Real backup worker skips the long 5 s tick sleep after a full round of
+// 4 batches with write progress, immediately polling the remaining 4 batches.
+TEST_F(FileStorageBackupFullRoundTest, RealWorkerSkipsSleepAfterFullRound) {
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(PutOnSource("w_" + std::to_string(i), 'w'));
+    }
+    StageLog log;
+    std::atomic<int> full_heartbeats{0};
+    SetStageHook(*storage_, [&](const char* stage, size_t n) {
+        if (std::string(stage) == "heartbeat" && n == 4) {
+            ++full_heartbeats;
+        }
+        log.Hit(stage);
+    });
+    setenv("MC_SSD_BACKUP_STAGING_BYTES", "8388608", 1);
+    setenv("MC_SSD_BACKUP_INTERVAL_MS", "5000", 1);
+    ScopeGuard unset_env{[&] {
+        unsetenv("MC_SSD_BACKUP_STAGING_BYTES");
+        unsetenv("MC_SSD_BACKUP_INTERVAL_MS");
+    }};
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(StartWorker(*storage_).has_value());
+    ASSERT_TRUE(log.WaitFor("tick_end", 2));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    // Stop and join worker before inspecting results / unwinding captures.
+    auto backend = Backend(*storage_);
+    storage_.reset();
+    // Two full rounds of 4 batches must complete well before one 5000 ms sleep.
+    EXPECT_LT(elapsed_ms, 4000);
+    EXPECT_GE(full_heartbeats.load(), 2);
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(
+            BackendBytes(*backend, "default", "w_" + std::to_string(i), kValue),
+            std::string(kValue, 'w'));
+    }
 }
 
 }  // namespace mooncake
