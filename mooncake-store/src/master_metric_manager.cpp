@@ -422,6 +422,10 @@ MasterMetricManager::MasterMetricManager()
           "master_ssd_backup_deferred_batches_total",
           "SSD backup batches that waited on the master because every "
           "eligible holder was busy; monotonic since master start"),
+      ssd_backup_deferred_retry_passes_(
+          "master_ssd_backup_deferred_retry_passes_total",
+          "Full SSD backup waiting-queue retry passes; monotonic since master "
+          "start"),
       ssd_backup_wait_overflow_(
           "master_ssd_backup_wait_overflow_total",
           "Busy SSD backup batches dropped because a waiting limit was "
@@ -1466,6 +1470,7 @@ void MasterMetricManager::set_ssd_backup_unplaced_objects(int64_t total) {
 
 void MasterMetricManager::set_ssd_backup_wait(const SsdBackupWaitMetrics& m) {
     ssd_backup_deferred_batches_.update(m.deferred);
+    ssd_backup_deferred_retry_passes_.update(m.deferred_retry_passes);
     ssd_backup_wait_overflow_.update(m.overflow);
     ssd_backup_wait_expired_.update(m.expired);
     ssd_backup_wait_no_candidate_.update(m.no_candidate);
@@ -2426,6 +2431,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(ssd_backup_requeued_);
     serialize_metric(ssd_backup_unplaced_objects_);
     serialize_metric(ssd_backup_deferred_batches_);
+    serialize_metric(ssd_backup_deferred_retry_passes_);
     serialize_metric(ssd_backup_wait_overflow_);
     serialize_metric(ssd_backup_wait_expired_);
     serialize_metric(ssd_backup_wait_no_candidate_);

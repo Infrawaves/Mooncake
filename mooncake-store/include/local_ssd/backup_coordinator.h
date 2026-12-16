@@ -71,7 +71,9 @@ class SsdBackupCoordinator {
         // round). Refreshes past max_refreshes_per_client are dropped and
         // counted (refreshes_dropped). 0: no per-heartbeat limit.
         size_t max_refreshes_per_heartbeat = 50000;
-        // Batches handed to one client per heartbeat.
+        // Batches handed to one client per heartbeat. Must match Hybrid's
+        // FileStorage::kFullBackupRoundBatches because the response does not
+        // carry this cap; Hybrid uses it to detect a full round.
         size_t max_batches_per_heartbeat = 4;
         // A batch whose eligible clients are all busy (usage limit, inflight
         // budget or queue full) waits on the master for up to defer_max_age
@@ -113,6 +115,9 @@ class SsdBackupCoordinator {
         uint64_t objects_unplaced = 0;
         // Batches that waited because every eligible client was busy.
         uint64_t batches_deferred = 0;
+        // Full passes over sources_ to retry waiting batches; useful for
+        // verifying conditional retry frequency under load.
+        uint64_t deferred_retry_passes = 0;
         // Batches not kept or dropped while waiting, by cause (their objects
         // are also counted in objects_unplaced): a waiting limit was full,
         // the wait reached defer_max_age, no eligible client was left when
@@ -187,15 +192,21 @@ class SsdBackupCoordinator {
                BackupTaskItem item, Clock::time_point now = Clock::now(),
                std::optional<UUID> also_avoid = std::nullopt);
 
-    // Backup heartbeat from `client`: refresh its usage, then hand it queued
-    // batches and refreshes. Also dispatches aged partial batches and expires
-    // timed-out ones.
+    // Backup heartbeat from `client`: refresh its usage, expire this
+    // client's own timed-out reservations, retry waiting batches if room
+    // freed up, and hand out queued batches and refreshes.
     BackupHeartbeatResponse OnHeartbeat(const UUID& client,
                                         const std::string& client_host,
                                         const std::string& endpoint,
                                         int64_t backup_used_bytes,
                                         int64_t backup_capacity_bytes,
                                         Clock::time_point now = Clock::now());
+
+    // Periodic cluster-wide maintenance: expire timed-out inflight batches
+    // across all clients, drop expired deferred batches, requeue undelivered
+    // batches from stale holders, retry deferred work, flush aged partial
+    // source batches, prune empty sources, and log periodic summaries.
+    void Maintain(Clock::time_point now = Clock::now());
 
     // The backup client finished (successfully or not) a dispatched batch.
     // Returns true if this call claimed an active inflight entry for
@@ -439,14 +450,12 @@ class SsdBackupCoordinator {
     Clock::time_point last_summary_ GUARDED_BY(mutex_){};
     std::unordered_map<UUID, std::string, boost::hash<UUID>> hosts_
         GUARDED_BY(mutex_);
-    // Waiting batches over all sources, and whether a client may have
-    // become able to take some since the last retry pass (a completion, an
-    // expiry, a delivered queue, a new or recovered client, more capacity,
-    // less use, a removed client). Heartbeats retry waiting batches then, when
-    // the oldest one reaches defer_max_age, and in any case at most every
-    // kDeferredRetryFallback (a bound on the delay should a change not be
-    // noticed), so an idle wait costs little under mutex_ however often
-    // clients heartbeat.
+    // Retry waiting batches when placement capacity may have changed.
+    // OnHeartbeat only retries after a room-change notification.
+    // FlushSource and periodic Maintain additionally handle expiry
+    // and fallback retries for changes not explicitly signalled.
+    // Delivering a queued batch keeps its inflight byte reservation;
+    // only popping a full queue signals newly available queue capacity.
     struct DeferredUsage {
         uint64_t bytes = 0;
         uint64_t tasks = 0;
@@ -473,6 +482,9 @@ class SsdBackupCoordinator {
     Clock::time_point next_deferred_expiry_ GUARDED_BY(mutex_){
         Clock::time_point::max()};
     Clock::time_point last_deferred_retry_ GUARDED_BY(mutex_){};
+    // Earliest time a forming source batch reaches batch_max_age.
+    Clock::time_point next_flush_time_ GUARDED_BY(mutex_){
+        Clock::time_point::max()};
     static constexpr std::chrono::milliseconds kDeferredRetryFallback{1000};
     // One pass over all waiting batches: the oldest first across sources,
     // in order within a source; a source whose next batch is busy is
