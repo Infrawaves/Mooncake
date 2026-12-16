@@ -3371,7 +3371,12 @@ size_t FileStorage::WriteBackupBatch(PreparedBackup& prepared) {
                     << " keys=" << keys.size() << " kept";
                 return ErrorCode::OK;
             }
-            for (uint32_t idx : res.value()) {
+            auto& stale_indices = res.value();
+            std::sort(stale_indices.begin(), stale_indices.end());
+            stale_indices.erase(
+                std::unique(stale_indices.begin(), stale_indices.end()),
+                stale_indices.end());
+            for (uint32_t idx : stale_indices) {
                 if (idx < keys.size()) stale_keys.push_back(keys[idx]);
             }
             // Acknowledged, non-stale keys (includes idempotent/skipped keys

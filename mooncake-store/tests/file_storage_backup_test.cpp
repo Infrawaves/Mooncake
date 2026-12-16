@@ -7849,12 +7849,36 @@ TEST_F(FileStorageBackupFullRoundTest, FullRoundWithProgressSkipsTickSleep) {
         return std::vector<uint32_t>{0};
     };
     EXPECT_EQ(run_write(2, "stale_k"), 0u);
+    // Duplicate and out-of-range stale indices must be deduplicated so
+    // `written` neither underflows nor over-subtracts valid keys.
+    client->notify = [](uint64_t, const std::vector<BackupTaskItem>&,
+                        const std::vector<StorageObjectMetadata>&) {
+        return std::vector<uint32_t>{0, 0, 99};
+    };
+    EXPECT_EQ(run_write(3, "dup_stale_1"), 0u);
+    {
+        BackupBatch b;
+        b.batch_id = 4;
+        BackupTaskItem t0{.tenant_id = "default",
+                          .key = "dup_stale_2a",
+                          .size = 64,
+                          .version = 1};
+        BackupTaskItem t1{.tenant_id = "default",
+                          .key = "dup_stale_2b",
+                          .size = 64,
+                          .version = 1};
+        b.tasks.push_back(t0);
+        b.tasks.push_back(t1);
+        std::string p0(64, 'x'), p1(64, 'y');
+        // Two keys, index 0 duplicated -> 1 unique stale key, 1 valid key.
+        EXPECT_EQ(WriteBackup(local, b, {{t0, &p0}, {t1, &p1}}), 1u);
+    }
     client->notify = [](uint64_t, const std::vector<BackupTaskItem>&,
                         const std::vector<StorageObjectMetadata>&)
         -> tl::expected<std::vector<uint32_t>, ErrorCode> {
         return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
     };
-    EXPECT_EQ(run_write(3, "timeout_k"), 0u);
+    EXPECT_EQ(run_write(5, "timeout_k"), 0u);
 }
 
 // TA2: Real backup worker skips the long 5 s tick sleep after a full round of
