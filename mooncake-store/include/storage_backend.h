@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -58,11 +59,33 @@ struct BucketMetadata {
     // Pinned backup buckets are kept out of eviction (not in lru_index_,
     // skipped by FIFO) until the backup scanner demotes them.
     bool pinned = false;
+    // A backup turned into a primary by a failover re-registration
+    // (ReportPinnedBackupsAsPrimary). It keeps its ".backup" marker: its
+    // .meta still lists keys this client had dropped or replaced, so a
+    // restart must delete it like a backup instead of loading every key.
+    bool converted_backup = false;
+    // Accepted by the failover report while a write that took over some of
+    // its keys was still being registered: converted (with this LRU time)
+    // once that write is resolved, see displaced_backup_buckets_.
+    bool convert_pending = false;
+    int64_t convert_time = 0;
+    // Backend rereg_epoch_ when this backup bucket was locally committed. Used
+    // by ReportPinnedBackupsAsPrimary to skip fresh backups acknowledged by the
+    // new master during an active failover epoch (retries must not misreport
+    // the new master's own backups as primaries or clear their pin).
+    uint64_t backup_rereg_epoch = 0;
+    // Extracted lru_index_ node parked here when SelectEvictionCandidate()
+    // skips this bucket while it is protected in registering_buckets_.
+    // Re-inserting via std::set::insert(node_type&&) allocates no memory and
+    // cannot throw, keeping both normal release and RAII exception unwind
+    // strongly exception-safe without losing LRU tracking.
+    using LruNode = std::set<std::pair<int64_t, int64_t>>::node_type;
+    LruNode parked_lru_node;
 
     // Default constructor
     BucketMetadata() = default;
 
-    // Copy constructor (atomics not copyable, so reset to 0)
+    // Copy constructor (atomics and parked_lru_node not copyable)
     BucketMetadata(const BucketMetadata& other)
         : meta_size(other.meta_size),
           data_size(other.data_size),
@@ -71,7 +94,11 @@ struct BucketMetadata {
           inflight_reads_(0),
           last_access_ns_(0),
           backup(other.backup),
-          pinned(other.pinned) {}
+          pinned(other.pinned),
+          converted_backup(other.converted_backup),
+          convert_pending(other.convert_pending),
+          convert_time(other.convert_time),
+          backup_rereg_epoch(other.backup_rereg_epoch) {}
 
     // Move constructor
     BucketMetadata(BucketMetadata&& other) noexcept
@@ -82,7 +109,12 @@ struct BucketMetadata {
           inflight_reads_(0),
           last_access_ns_(0),
           backup(other.backup),
-          pinned(other.pinned) {}
+          pinned(other.pinned),
+          converted_backup(other.converted_backup),
+          convert_pending(other.convert_pending),
+          convert_time(other.convert_time),
+          backup_rereg_epoch(other.backup_rereg_epoch),
+          parked_lru_node(std::move(other.parked_lru_node)) {}
 
     // Copy assignment
     BucketMetadata& operator=(const BucketMetadata& other) {
@@ -905,9 +937,36 @@ class BucketStorageBackend : public StorageBackendInterface {
         size_t sample_keys, uint64_t seed = 0) const;
 
     // Move a pinned backup bucket into normal eviction order, with LRU time
-    // `access_ns` (nullopt keeps its current time). False if not pinned.
-    bool DemoteBackupBucket(int64_t bucket_id,
-                            std::optional<int64_t> access_ns = std::nullopt);
+    // `access_ns` (nullopt keeps its current time). False if not pinned,
+    // waiting to convert, or (when `expected_rereg_epoch` is set) if a
+    // failover re-registration has started since that epoch was observed.
+    bool DemoteBackupBucket(
+        int64_t bucket_id, std::optional<int64_t> access_ns = std::nullopt,
+        std::optional<uint64_t> expected_rereg_epoch = std::nullopt);
+
+    // Synchronize failover re-registration epochs with backup demotion so a
+    // cap/residency demotion started before a re-mount cannot demote a pinned
+    // bucket after the re-mount bumped the epoch. BeginReregEpoch atomically
+    // publishes both the new epoch and rereg_pending_=true under mutex_ (single
+    // point of effect); CompleteReregEpoch clears rereg_pending_ only when the
+    // backend is still on that same epoch.
+    struct ReregState {
+        uint64_t epoch = 0;
+        bool pending = false;
+    };
+    void BeginReregEpoch(uint64_t epoch);
+    void CompleteReregEpoch(uint64_t epoch);
+    ReregState GetReregState() const;
+    bool IsReregPendingOrEpochChanged(uint64_t expected_epoch) const;
+
+    // Wait until none of `bucket_ids` is in displaced_backup_buckets_ (or
+    // `stop` returns true). Used to finish reporting pinned buckets temporarily
+    // skipped because an in-flight write had displaced one of their keys.
+    bool WaitDisplacedBucketsResolved(const std::vector<int64_t>& bucket_ids,
+                                      const std::function<bool()>& stop);
+    // Wake threads blocked in WaitDisplacedBucketsResolved (e.g. on shutdown)
+    // without modifying rereg_epoch_.
+    void WakeDisplacedWaiters();
 
     // Drop these storage keys from the index if they live in a backup bucket
     // (the master refused them as stale). Their bytes stay on disk until the
@@ -998,6 +1057,46 @@ class BucketStorageBackend : public StorageBackendInterface {
     void SetDiskErrorObserver(DiskErrorObserver observer) override {
         disk_error_observer_ = std::move(observer);
     }
+
+    using ScanBatchHandler =
+        std::function<ErrorCode(const std::vector<std::string>& keys,
+                                std::vector<StorageObjectMetadata>& metadatas)>;
+
+    /**
+     * @brief Master failover: report pinned SSD backup buckets as this
+     * client's primary SSD copies, most recently used first, in batches of
+     * about `batch_keys`. Only keys still mapped to the bucket are reported.
+     * Buckets being reported are not evictable; buckets whose backup write
+     * still waits for its NotifyBackupDone ACK are skipped. Buckets with keys
+     * temporarily displaced by an in-flight write are skipped and appended to
+     * `skipped_displaced` (if non-null) so the caller can wait for those writes
+     * to resolve and report them before finishing the round. When
+     * `only_buckets` is non-null, only those bucket ids are considered. Once
+     * `handler` accepts a batch, its buckets become local primaries (backup and
+     * pinned cleared; the ".backup" marker stays, so a client restart drops
+     * them) and the most recently used buckets of this backend, in their
+     * original order, so LRU keeps them longest. A refused batch stops the scan
+     * and leaves its buckets as backups. Converted bucket ids are appended to
+     * `converted`.
+     */
+    tl::expected<void, ErrorCode> ReportPinnedBackupsAsPrimary(
+        const ScanBatchHandler& handler, int64_t batch_keys,
+        std::vector<int64_t>* converted,
+        std::vector<int64_t>* skipped_displaced = nullptr,
+        const std::vector<int64_t>* only_buckets = nullptr,
+        std::optional<uint64_t> before_rereg_epoch = std::nullopt);
+
+    /**
+     * @brief Same report as ScanMeta for primary buckets, reporting only keys
+     * still mapped to their bucket while keeping each in-flight batch's buckets
+     * out of eviction and skipping buckets still waiting for their initial
+     * write ACK. Buckets in `skip` (sorted) are not reported. When `hot_first`
+     * is true, buckets are ordered most recently used first; otherwise by
+     * ascending bucket_id.
+     */
+    tl::expected<void, ErrorCode> ScanMetaHotFirst(
+        const ScanBatchHandler& handler, int64_t batch_keys,
+        const std::vector<int64_t>& skip, bool hot_first = true);
 
     /**
      * @brief Checks whether the backend is allowed to continue offloading.
@@ -1292,6 +1391,14 @@ class BucketStorageBackend : public StorageBackendInterface {
         before_commit_hook_for_test_ = std::move(hook);
     }
 
+    // Test-only: called right before ConvertBackupToPrimaryLocked allocates a
+    // brand-new LRU index node (i.e. when parked_lru_node is empty). Throwing
+    // std::bad_alloc here deterministically exercises commit-after-allocation
+    // exception safety.
+    void SetBeforeConvertLruAllocHookForTest(std::function<void()> hook) {
+        before_convert_lru_alloc_hook_for_test_ = std::move(hook);
+    }
+
    private:
     void NotifyDiskError(int err, const char* op) const {
         if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
@@ -1301,6 +1408,7 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     std::atomic<bool> test_datasync_failure_{false};
     std::function<void()> before_commit_hook_for_test_;
+    std::function<void()> before_convert_lru_alloc_hook_for_test_;
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 
@@ -1367,8 +1475,41 @@ class BucketStorageBackend : public StorageBackendInterface {
         object_bucket_map_;
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_eviction_keys_;
     // Buckets committed locally whose keys the master has not registered yet
-    // (BatchOffload's complete_handler still running). Kept out of eviction.
+    // (BatchOffload's complete_handler still running) or whose failover
+    // re-registration batch RPC is in flight. Kept out of eviction.
     std::unordered_set<int64_t> GUARDED_BY(mutex_) registering_buckets_;
+    // Requires mutex_ (exclusive). Re-inserts bucket.parked_lru_node into
+    // lru_index_ without heap allocation (noexcept) if the bucket is evictable.
+    void RestoreParkedLruNodeLocked(int64_t bucket_id,
+                                    BucketMetadata& bucket) noexcept;
+    // Requires mutex_ (exclusive). Ensures bucket.parked_lru_node holds a
+    // pre-allocated std::set node under LRU so a later deferred conversion in
+    // BatchOffloadImpl's ACK cleanup allocates nothing.
+    void EnsureParkedLruNodeLocked(int64_t bucket_id, BucketMetadata& bucket,
+                                   int64_t hint_time);
+    // Backup buckets whose keys a write still being registered has taken
+    // over (bucket id -> number of such taken-over keys, over all such
+    // writes). A refused or failed registration puts
+    // those mappings back (RestoreBackupMappingsLocked), which needs the
+    // bucket to still be a backup, so ReportPinnedBackupsAsPrimary leaves
+    // these buckets alone until every such write is resolved.
+    std::unordered_map<int64_t, int> GUARDED_BY(mutex_)
+        displaced_backup_buckets_;
+    // True leaf CV (never nested with mutex_) signaled via displaced_seq_
+    // whenever a displaced_backup_buckets_ entry is erased or shutdown wakes
+    // waiters.
+    std::mutex displaced_cv_mutex_;
+    uint64_t displaced_seq_ GUARDED_BY(displaced_cv_mutex_) = 0;
+    std::condition_variable displaced_cv_;
+    // Failover re-registration epoch and pending flag, guarded by mutex_, used
+    // by DemoteBackupBucket to reject demotions started before a re-mount or
+    // while a failover re-registration has not yet completed.
+    uint64_t GUARDED_BY(mutex_) rereg_epoch_ = 0;
+    bool GUARDED_BY(mutex_) rereg_pending_ = false;
+    // Requires mutex_ (exclusive). Turns an accepted pinned backup into a
+    // local primary (ReportPinnedBackupsAsPrimary).
+    void ConvertBackupToPrimaryLocked(int64_t bucket_id, BucketMetadata& bucket,
+                                      int64_t new_time);
     // Lost-backup keys whose eviction report failed; still reserved in
     // pending_eviction_keys_, retried by the next offload that can report.
     std::vector<std::string> GUARDED_BY(mutex_) unreported_lost_backup_keys_;

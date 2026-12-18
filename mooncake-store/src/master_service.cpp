@@ -5886,12 +5886,13 @@ auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
     return AddReplicaForRetainedClient(client_id, key, tenant_id, replica);
 }
 
-auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
-                                                const std::string& key,
-                                                const TenantId& tenant_id,
-                                                Replica& replica)
-    -> tl::expected<bool, ErrorCode> {
+auto MasterService::AddReplicaForRetainedClient(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    Replica& replica, const LocalSsdManager::Membership* membership,
+    bool master_state_held) -> tl::expected<bool, ErrorCode> {
     assert(tenant_id.IsValid());
+    // The admission token below ranks before master_state_mutex_.
+    assert(!master_state_held || policy_ == nullptr);
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // Held for the whole request, so the policy's control plane cannot revoke
     // the tenant between the admission and the write.
@@ -5903,7 +5904,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         }
         admission = std::move(admitted.value());
     }
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_,
+                                                    std::defer_lock);
+    if (!master_state_held) shared_lock.lock();
     // Same admission rule as NotifyOffloadSuccess's existing-object path,
     // checked inside the same shared-lock section as the write below: a disk
     // replica may only be registered for a client whose LOCAL_DISK segment
@@ -5913,7 +5916,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     // deregistration can race; with the subsystem off both the mount and
     // unmount RPCs refuse, so there is nothing to check against and no race
     // to close.
-    if (enable_offload_ && !HasMountedLocalDiskSegment(client_id)) {
+    if (enable_offload_ && !HasMountedLocalDiskSegment(client_id, membership)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     const ObjectIdentity object_id{normalized_tenant, key};
@@ -8576,6 +8579,12 @@ bool MasterService::HasMountedLocalDiskSegment(const UUID& client_id) {
     return local_ssd_manager_.GetUsage(client_id).has_value();
 }
 
+bool MasterService::HasMountedLocalDiskSegment(
+    const UUID& client_id, const LocalSsdManager::Membership* membership) {
+    if (membership != nullptr && membership->Registered()) return true;
+    return HasMountedLocalDiskSegment(client_id);
+}
+
 auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
                                            bool enable_offloading)
     -> tl::expected<std::vector<OffloadTaskItem>, ErrorCode> {
@@ -8683,8 +8692,47 @@ auto MasterService::NotifyOffloadSuccess(
     // below). NACK cleanups still run for the rest of the batch; the caller
     // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
     bool refused_unmounted = false;
+    // Looked up once: the per-entry mount checks below ask it instead of the
+    // LocalSSD manager's shared lock, and used bytes are added once at the
+    // end (also on an early error return), not per entry.
+    const auto membership = local_ssd_manager_.GetMembership(client_id);
+    struct UsedBytesFlush {
+        LocalSsdManager& manager;
+        const UUID& client_id;
+        int64_t delta = 0;
+        ~UsedBytesFlush() {
+            if (delta != 0) manager.AdjustUsedBytes(client_id, delta);
+        }
+    } used_bytes{local_ssd_manager_, client_id};
+    // A failover re-registration sends batches of thousands of keys from
+    // every store client at once. Taking master_state_mutex_ shared per key
+    // (twice: here and in AddReplicaForRetainedClient) made the rwlock's
+    // shared counter the bottleneck: ~80% of the master's CPU went to its
+    // lock/unlock with 48 RPC threads. When nothing has to be acquired before
+    // that lock (a namespace policy's admission token) and no oplog append
+    // runs under it, one shared hold covers kEntriesPerStateLock entries; an
+    // exclusive holder (unmount, remount, restore) waits for at most one
+    // chunk. Declared after used_bytes, so the lock is released before the
+    // LocalSSD manager is updated.
+    constexpr size_t kEntriesPerStateLock = 64;
+    const bool chunked_state_lock = policy_ == nullptr &&
+                                    !enable_multi_tenants_ &&
+                                    !(enable_oplog_ && ordered_oplog_writer_);
+    std::shared_lock<std::shared_mutex> chunk_lock(master_state_mutex_,
+                                                   std::defer_lock);
+    // The per-entry hold when not chunked.
+    auto entry_lock = [&] {
+        std::shared_lock<std::shared_mutex> lock(master_state_mutex_,
+                                                 std::defer_lock);
+        if (!chunked_state_lock) lock.lock();
+        return lock;
+    };
 
     for (size_t i = 0; i < tasks.size(); ++i) {
+        if (chunked_state_lock && i % kEntriesPerStateLock == 0) {
+            if (chunk_lock.owns_lock()) chunk_lock.unlock();
+            chunk_lock.lock();
+        }
         const auto& task = tasks[i];
         const auto& metadata = metadatas[i];
         const TenantId task_tenant = enable_multi_tenants_
@@ -8696,8 +8744,7 @@ auto MasterService::NotifyOffloadSuccess(
         // NACK sentinel: offload failed on worker. Clean up the
         // offloading_task + dec_refcnt but skip AddReplica.
         if (metadata.data_size < 0) {
-            std::shared_lock<std::shared_mutex> shared_lock(
-                master_state_mutex_);
+            auto shared_lock = entry_lock();
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& offloading_task = accessor.GetState().offloading_task;
@@ -8720,9 +8767,9 @@ auto MasterService::NotifyOffloadSuccess(
                         record);
         bool handled_existing_object = false;
         bool added_new_local_disk_replica = false;
+        bool segment_mounted = true;
         {
-            std::shared_lock<std::shared_mutex> shared_lock(
-                master_state_mutex_);
+            auto shared_lock = entry_lock();
             // A disk replica may only be registered for a client whose
             // LOCAL_DISK segment entry still exists. Checked inside this
             // shared-lock section, before the key's lock, so the check and
@@ -8737,9 +8784,13 @@ auto MasterService::NotifyOffloadSuccess(
             // enable_offload_, where the segment registry exists and a
             // deregistration can race; with the subsystem off both the mount
             // and unmount RPCs refuse, so there is nothing to check against
-            // and no race to close.
-            const bool segment_mounted =
-                !enable_offload_ || HasMountedLocalDiskSegment(client_id);
+            // and no race to close. Once an entry in this batch has already
+            // seen the segment unmounted, treat the rest of the batch as
+            // unmounted too (still running offload-task/NACK cleanups, but
+            // skipping redundant manager lookups and AddReplica calls).
+            segment_mounted = !enable_offload_ || (!refused_unmounted &&
+                                                   HasMountedLocalDiskSegment(
+                                                       client_id, &membership));
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& obj_metadata = accessor.Get();
@@ -8808,6 +8859,10 @@ auto MasterService::NotifyOffloadSuccess(
         }
 
         if (!handled_existing_object) {
+            if (!segment_mounted) {
+                refused_unmounted = true;
+                continue;
+            }
             auto normalized_tenant_result =
                 ResolveTenantIdForWrite(request_object_id.tenant_id);
             if (!normalized_tenant_result) {
@@ -8818,7 +8873,8 @@ auto MasterService::NotifyOffloadSuccess(
                 request_object_id.user_key};
 
             auto res = AddReplicaForRetainedClient(
-                client_id, object_id.user_key, object_id.tenant_id, replica);
+                client_id, object_id.user_key, object_id.tenant_id, replica,
+                &membership, chunked_state_lock);
             if (!res) {
                 if (res.error() == ErrorCode::OBJECT_NOT_FOUND) {
                     continue;
@@ -8839,7 +8895,7 @@ auto MasterService::NotifyOffloadSuccess(
             added_new_local_disk_replica = res.value();
         }
         if (metadata.data_size > 0 && added_new_local_disk_replica) {
-            local_ssd_manager_.AdjustUsedBytes(client_id, metadata.data_size);
+            used_bytes.delta += metadata.data_size;
         }
     }
 

@@ -135,6 +135,16 @@ ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
     return ErrorCode::OK;
 }
 
+LocalSsdManager::Membership LocalSsdManager::GetMembership(
+    const UUID& client_id) const {
+    std::shared_lock lock(mutex_);
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
+        return Membership();
+    }
+    return Membership(it->second);
+}
+
 std::optional<LocalSsdManager::ClientAccess> LocalSsdManager::FindClient(
     const UUID& client_id) const {
     std::shared_lock lock(mutex_);
@@ -182,6 +192,7 @@ std::optional<int64_t> LocalSsdManager::UnregisterClient(
             return std::nullopt;
         }
         record = std::move(it->second);
+        record->unregistered.store(true, std::memory_order_release);
         clients_.erase(it);
     }
 
@@ -367,6 +378,9 @@ void LocalSsdManager::Clear() {
     ClientMap clients;
     {
         std::unique_lock lock(mutex_);
+        for (auto& [_, record] : clients_) {
+            record->unregistered.store(true, std::memory_order_release);
+        }
         clients.swap(clients_);
     }
     WaitForOperations(clients);

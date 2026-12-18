@@ -3836,6 +3836,30 @@ TEST_F(SsdBackupMasterTest, ReadablePrimaryOrderIgnoresBackupPosition) {
     }
 }
 
+// Re-registration after a failover: the backup holder reports its pinned
+// copy as primary first, then the owner reports its own copy of the same
+// key. The second report is dropped: neither carries a version, so it must
+// not become a backup that could outlive a newer primary. Evicting the
+// registered copy leaves the key unregistered (it misses, never reads stale
+// bytes).
+TEST_F(SsdBackupMasterTest, RereportedDuplicateIsDropped) {
+    const std::string key = "dup";
+    PrimaryOffload(b_, key);  // holder's pinned copy, reported first
+    PrimaryOffload(a_, key);  // owner's own copy
+    auto list = service_->GetReplicaList(key, TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    ASSERT_EQ(list->replicas.size(), 1u);
+    EXPECT_EQ(list->replicas[0].get_local_disk_descriptor().client_id, b_);
+    EXPECT_EQ(ResidencyFor(a_, key), BackupResidency::kMissing);
+
+    ASSERT_TRUE(service_
+                    ->EvictDiskReplica(b_, key, TenantId::Default(),
+                                       ReplicaType::LOCAL_DISK)
+                    .has_value());
+    list = service_->GetReplicaList(key, TenantId::Default());
+    EXPECT_FALSE(list.has_value() && !list->replicas.empty());
+}
+
 TEST_F(SsdBackupMasterTest, BackupServesReadAfterOwnerUnmount) {
     const UUID src = Put("k2");
     const UUID dst = src == a_ ? b_ : a_;

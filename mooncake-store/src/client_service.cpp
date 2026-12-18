@@ -859,7 +859,40 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
         return err;
     }
 
+    // A newer view than the last one we served from is a failover (or a
+    // master restart): the new master is still learning the SSD objects, see
+    // exist_hold_until_ns_. The first view of this client is not. Compared
+    // with last_served_view_version_, not current_master_view_: the leader
+    // watch clears the latter while there is no leader.
+    if (last_served_view_version_.has_value() &&
+        target_view.view_version > *last_served_view_version_) {
+        static const int64_t hold_ms = [] {
+            constexpr int64_t kDefaultHoldMs = 4500;
+            constexpr int64_t kMaxHoldMs = 60000;
+            const char* v = std::getenv("MC_FAILOVER_EXIST_HOLD_MS");
+            if (v == nullptr || *v == '\0') return kDefaultHoldMs;
+            char* end = nullptr;
+            errno = 0;
+            const long long parsed = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || parsed < 0 || errno == ERANGE) {
+                return kDefaultHoldMs;
+            }
+            return std::min<int64_t>(static_cast<int64_t>(parsed), kMaxHoldMs);
+        }();
+        if (hold_ms > 0) {
+            const auto hold_until = std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(hold_ms);
+            exist_hold_until_ns_.store(hold_until.time_since_epoch().count(),
+                                       std::memory_order_relaxed);
+            LOG(INFO) << "Switched to a new master (view "
+                      << *last_served_view_version_ << " -> "
+                      << target_view.view_version
+                      << "); existence queries missing keys in the next "
+                      << hold_ms << " ms are asked again at its end";
+        }
+    }
     current_master_view_ = target_view;
+    last_served_view_version_ = target_view.view_version;
     last_ping_success_.store(true);
     return ErrorCode::OK;
 }
@@ -4284,8 +4317,41 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     return {};
 }
 
+namespace {
+// Fast check whether a failover hold window is currently active. Steady state
+// sees until == 0 and skips steady_clock::now() as well as response scanning.
+bool IsExistHoldActive(const std::atomic<int64_t>& hold_until_ns) {
+    const int64_t until = hold_until_ns.load(std::memory_order_relaxed);
+    if (until == 0) return false;
+    const int64_t now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    return until > now;
+}
+
+// If the failover hold (Client::exist_hold_until_ns_) is still running,
+// sleep until it ends and return true: the caller asks once more for what it
+// did not find. Otherwise return false at once. Reads hold_until_ns once so a
+// second failover during the sleep cannot extend a single call indefinitely.
+bool WaitForExistHold(const std::atomic<int64_t>& hold_until_ns) {
+    const int64_t until = hold_until_ns.load(std::memory_order_relaxed);
+    if (until == 0) return false;
+    const int64_t now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    if (until <= now) return false;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(until - now));
+    return true;
+}
+
+bool ExistFound(const tl::expected<bool, ErrorCode>& r) {
+    return r.has_value() && r.value();
+}
+}  // namespace
+
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     auto result = master_client_.ExistKey(key);
+    if (!ExistFound(result) && WaitForExistHold(exist_hold_until_ns_)) {
+        result = master_client_.ExistKey(key);
+    }
     return result;
 }
 
@@ -4311,11 +4377,39 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
         return results;
     }
 
-    // Return the response directly as it's already in the correct
-    // format
+    // Right after a failover, ask again at the end of the hold when keys
+    // were missing: they are likely still being re-registered by their SSD
+    // holders. Only existence queries wait (the read path, where a miss
+    // means recomputing a prefill). BatchProbeKey, the write-path probe with
+    // RefreshDisk, deliberately never does: a miss there only costs a
+    // redundant Put, which keeps the existing copy, and must not stall the
+    // write thread. The whole batch is asked again,
+    // not only the misses: a hit from before the wait may have lost its read
+    // lease and been evicted. One shared end time keeps a backlog of serial
+    // queries (one query thread per prefill process) from waiting more than
+    // once.
+    if (!IsExistHoldActive(exist_hold_until_ns_)) {
+        return response;
+    }
+    const bool any_missing =
+        std::any_of(response.begin(), response.end(),
+                    [](const auto& r) { return !ExistFound(r); });
+    if (any_missing && WaitForExistHold(exist_hold_until_ns_)) {
+        auto retry = master_client_.BatchExistKey(keys);
+        if (retry.size() == keys.size()) {
+            response = std::move(retry);
+        } else {
+            LOG(ERROR) << "BatchExistKey retry response size mismatch. "
+                       << "Expected: " << keys.size()
+                       << ", Got: " << retry.size();
+            response.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
+        }
+    }
     return response;
 }
 
+// No failover hold here, see BatchIsExist. A read path moved onto this call
+// must wire exist_hold_until_ns_ in, or it loses that protection silently.
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
     const std::vector<std::string>& keys, const GrantLeasePolicy& policy) {
     auto response = master_client_.BatchProbeKey(keys, policy);
@@ -5657,6 +5751,11 @@ void Client::ExecuteTask(const ClientTask& client_task) {
     }
 }
 
+void Client::SetSegmentsRemountedListener(std::function<void()> listener) {
+    std::lock_guard<std::mutex> lock(segments_remounted_listener_mutex_);
+    segments_remounted_listener_ = std::move(listener);
+}
+
 void Client::StorageHeartbeatThreadMain() {
     // How many failed pings before reconnecting via the HA coordinator
     const int max_ping_fail_count = 3;
@@ -5719,7 +5818,14 @@ void Client::StorageHeartbeatThreadMain() {
         // Note: LOCAL_DISK segment remount is NOT done here.
         // It is handled by FileStorage::Heartbeat() when it detects
         // SEGMENT_NOT_FOUND, which also triggers ScanMeta to
-        // re-register offloaded object metadata.
+        // re-register offloaded object metadata. Wake it now: waiting for
+        // its next tick (MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS) only
+        // delays when the new master learns our SSD objects.
+        if (remount_result) {
+            std::lock_guard<std::mutex> listener_lock(
+                segments_remounted_listener_mutex_);
+            if (segments_remounted_listener_) segments_remounted_listener_();
+        }
     };
     // Use another thread to remount segments to avoid blocking the ping
     // thread

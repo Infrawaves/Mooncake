@@ -173,6 +173,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 
 FileStorage::~FileStorage() {
     LOG(INFO) << "Shutdown FileStorage...";
+    // Before anything is torn down; returns once no call is in flight.
+    if (client_) {
+        client_->SetSegmentsRemountedListener({});
+    }
     backup_running_ = false;
     backup_stop_ = true;
     WakeBackupWorker();  // a pacing or tick wait returns at once
@@ -183,6 +187,11 @@ FileStorage::~FileStorage() {
     WakeHeartbeat();
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
+    }
+    stopping_.store(true, std::memory_order_release);
+    if (auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        bucket_backend->WakeDisplacedWaiters();
     }
     // ScanMeta can report disk errors through the backend observer. Join it
     // before the fence state, wake mutexes, and held directory fds are torn
@@ -360,15 +369,23 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                   << "s, running is: " << heartbeat_running_.load();
         while (heartbeat_running_.load()) {
             Heartbeat();
-            // Wake early for a fence the heartbeat has not applied yet.
-            std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
-            heartbeat_wake_cv_.wait_for(
-                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
-                [this] {
-                    return !heartbeat_running_ || (disk_fenced_ && !draining_);
-                });
+            WaitForNextHeartbeat();
         }
     });
+    // After a failover the client re-mounts its memory segments on the new
+    // master; the next Heartbeat() then sees SEGMENT_NOT_FOUND and
+    // re-registers the disk tier. Run it at once instead of after up to one
+    // heartbeat interval.
+    // MC_REREGISTER_ON_REMOUNT=0 keeps the old behaviour (next tick).
+    const char* on_remount = std::getenv("MC_REREGISTER_ON_REMOUNT");
+    if (on_remount == nullptr || std::string_view(on_remount) != "0") {
+        client_->SetSegmentsRemountedListener([this] {
+            LOG(INFO) << "Memory segments re-mounted on the master; running "
+                      << "the offload heartbeat now to re-register the disk "
+                      << "tier";
+            WakeHeartbeat();
+        });
+    }
     client_buffer_gc_running_.store(true);
     client_buffer_gc_thread_ =
         std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
@@ -1180,24 +1197,12 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         return {};
     }
 
-    // Join previous rescan if completed
-    if (rescan_future_.valid() && rescan_future_.wait_for(std::chrono::seconds(
-                                      0)) == std::future_status::ready) {
-        rescan_future_ = std::future<void>();
-    }
+    JoinFinishedRescan();
 
-    // Retry metadata resync if previous attempt failed.
-    if (metadata_resync_pending_.load() && !rescan_future_.valid()) {
-        LOG(INFO) << "Retrying background metadata rescan";
-        rescan_future_ = std::async(std::launch::async, [this]() {
-            auto result = ReRegisterOffloadedObjects();
-            if (!result) {
-                LOG(ERROR) << "Background metadata rescan retry "
-                           << "failed: " << result.error();
-            } else {
-                metadata_resync_pending_.store(false);
-            }
-        });
+    // Retry metadata resync if previous attempt failed, or if the master
+    // changed again while the previous rescan was still running.
+    if (MetadataResyncPending()) {
+        EnsureMetadataRescan("retry");
     }
 
     std::vector<OffloadTaskItem>
@@ -1220,56 +1225,98 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
             return client_->OffloadObjectHeartbeat(enable_offloading_,
                                                    offloading_objects);
         };
+        auto finish_remount_recovery = [&](const char* why) {
+            const uint64_t new_epoch = pending_remount_epoch_;
+            remount_rescan_needed_ = false;
+            {
+                std::lock_guard<std::mutex> state_lock(rescan_state_mutex_);
+                rescan_epoch_.store(new_epoch, std::memory_order_release);
+            }
+            // Report configured SSD capacity so the Master can restore
+            // file_total_capacity_ (the denominator in "SSD Storage: X / Y").
+            // This was lost on restart; re-reporting it here avoids the 0 B
+            // display.
+            if (config_.total_size_limit > 0) {
+                auto cap_result =
+                    client_->ReportSsdCapacity(config_.total_size_limit);
+                if (!cap_result) {
+                    LOG(WARNING)
+                        << "ReportSsdCapacity failed during "
+                        << "heartbeat recovery: " << cap_result.error();
+                }
+            }
+            if (test_before_ensure_rescan_hook_) {
+                test_before_ensure_rescan_hook_();
+            }
+            // Master lost all object metadata on restart. Trigger async
+            // ScanMeta to re-register them as soon as the disk tier is mounted
+            // (even if the follow-up heartbeat RPC fails transiently, so rescan
+            // does not wait a full heartbeat interval).
+            EnsureMetadataRescan(why);
+        };
         auto heartbeat_result = fetch_offload_tasks();
-        if (!heartbeat_result) {
+        if (heartbeat_result && remount_rescan_needed_) {
+            // Previous MountLocalDiskSegment timed out / lost its reply, yet
+            // the segment is now mounted on the new master: run the deferred
+            // capacity report and full metadata rescan instead of silently
+            // skipping recovery for the master's lifetime.
+            LOG(WARNING) << "OffloadObjectHeartbeat succeeded after an earlier "
+                         << "unconfirmed MountLocalDiskSegment; starting "
+                         << "deferred metadata rescan for epoch "
+                         << pending_remount_epoch_;
+            finish_remount_recovery(
+                "after delayed LOCAL_DISK segment mount confirmation");
+        } else if (!heartbeat_result) {
             ErrorCode err = heartbeat_result.error();
             if (err == ErrorCode::SEGMENT_NOT_FOUND) {
                 // Master lost our LOCAL_DISK segment (likely restarted).
-                // Re-register the segment, retry the heartbeat, and
-                // trigger async ScanMeta to re-register object metadata.
+                // Publish BeginReregEpoch(new_epoch) on the backend BEFORE
+                // calling MountLocalDiskSegment:
+                //   1. Single point of effect under backend->mutex_ blocking
+                //      backup demotions and stamping any fresh backup the new
+                //      master dispatches immediately after mounting with
+                //      new_epoch (even if MountLocalDiskSegment's reply is
+                //      lost in transit).
+                //   2. Remembers remount_rescan_needed_ so a lost mount reply
+                //      followed by an OK heartbeat still triggers full rescan.
+                // Each SEGMENT_NOT_FOUND allocates a strictly newer epoch so a
+                // second failover after a lost mount reply still recovers any
+                // backup committed on the intermediate dead master.
                 LOG(WARNING) << "OffloadObjectHeartbeat returned "
                              << "SEGMENT_NOT_FOUND, attempting to "
                              << "re-register local disk segment and "
                              << "re-register object metadata";
+                const uint64_t new_epoch =
+                    std::max(pending_remount_epoch_,
+                             rescan_epoch_.load(std::memory_order_relaxed)) +
+                    1;
+                pending_remount_epoch_ = new_epoch;
+                remount_rescan_needed_ = true;
+                {
+                    std::lock_guard<std::mutex> state_lock(rescan_state_mutex_);
+                    rescan_cancel_epoch_.store(new_epoch,
+                                               std::memory_order_release);
+                }
+                if (auto bucket_backend =
+                        std::dynamic_pointer_cast<BucketStorageBackend>(
+                            storage_backend_)) {
+                    bucket_backend->BeginReregEpoch(new_epoch);
+                }
+                if (test_after_begin_rereg_epoch_hook_) {
+                    test_after_begin_rereg_epoch_hook_();
+                }
                 auto remount_result =
-                    client_->MountLocalDiskSegment(enable_offloading_);
+                    test_mount_local_disk_override_
+                        ? test_mount_local_disk_override_(enable_offloading_)
+                        : client_->MountLocalDiskSegment(enable_offloading_);
                 if (remount_result) {
-                    // Report configured SSD capacity so the Master can
-                    // restore file_total_capacity_ (the denominator in
-                    // "SSD Storage: X / Y").  This was lost on restart;
-                    // re-reporting it here avoids the 0 B display.
-                    if (config_.total_size_limit > 0) {
-                        auto cap_result = client_->ReportSsdCapacity(
-                            config_.total_size_limit);
-                        if (!cap_result) {
-                            LOG(WARNING)
-                                << "ReportSsdCapacity failed during "
-                                << "heartbeat recovery: " << cap_result.error();
-                        }
-                    }
+                    finish_remount_recovery(
+                        "after LOCAL_DISK segment re-registration");
                     heartbeat_result = fetch_offload_tasks();
                     if (!heartbeat_result) {
                         LOG(ERROR) << "Heartbeat failed after re-registration: "
                                    << heartbeat_result.error();
                         return heartbeat_result;
-                    }
-                    // Master lost all object metadata on restart.
-                    // Trigger async ScanMeta to re-register them,
-                    // same as what Init() does on startup.
-                    if (!rescan_future_.valid()) {
-                        LOG(INFO) << "Triggering background metadata rescan "
-                                  << "after LOCAL_DISK segment re-registration";
-                        metadata_resync_pending_.store(true);
-                        rescan_future_ =
-                            std::async(std::launch::async, [this]() {
-                                auto result = ReRegisterOffloadedObjects();
-                                if (!result) {
-                                    LOG(ERROR) << "Background metadata rescan "
-                                               << "failed: " << result.error();
-                                } else {
-                                    metadata_resync_pending_.store(false);
-                                }
-                            });
                     }
                 } else {
                     LOG(ERROR) << "Failed to re-register local disk segment: "
@@ -1370,6 +1417,11 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         MutexLocker locker(&offloading_mutex_);
         draining_.store(true);
         WakeBackupWorker();  // stop a backup write paced by the rate limit
+        if (auto bucket_backend =
+                std::dynamic_pointer_cast<BucketStorageBackend>(
+                    storage_backend_)) {
+            bucket_backend->WakeDisplacedWaiters();
+        }
 
         // On failure the latch stays and the heartbeat retries the unmount.
         auto result = client_->UnmountLocalDiskSegment();
@@ -1391,11 +1443,26 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
 
 void FileStorage::WakeHeartbeat() {
     // Locking orders the state change before the waiter's predicate check,
-    // so the wakeup cannot be lost.
+    // so the wakeup cannot be lost. heartbeat_wake_ makes the wait return
+    // even when no other state changed (a re-mount on a new master); for a
+    // fence or shutdown it is redundant and harmless.
     {
         std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+        heartbeat_wake_ = true;
     }
     heartbeat_wake_cv_.notify_all();
+}
+
+void FileStorage::WaitForNextHeartbeat() {
+    // Wake early for a fence the heartbeat has not applied yet, or after the
+    // client re-mounted on a new master (heartbeat_wake_).
+    std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
+    heartbeat_wake_cv_.wait_for(
+        lock, std::chrono::seconds(config_.heartbeat_interval_seconds), [this] {
+            return !heartbeat_running_ || heartbeat_wake_ ||
+                   (disk_fenced_ && !draining_);
+        });
+    heartbeat_wake_ = false;
 }
 
 int FileStorage::CheckFilesystem(bool sync_first) const {
@@ -1596,6 +1663,10 @@ void FileStorage::OnDiskError(int err, const char* op) {
     // Stop backup queries and paced writes directly from the fence latch.
     WakeBackupWorker();
     WakeHeartbeat();
+    if (auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        bucket_backend->WakeDisplacedWaiters();
+    }
 }
 
 void FileStorage::ApplyDiskFence() {
@@ -2128,7 +2199,147 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
     return false;
 }
 
-tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
+void FileStorage::EnsureMetadataRescan(const char* why) {
+    {
+        std::lock_guard<std::mutex> state_lock(rescan_state_mutex_);
+        const uint64_t confirmed =
+            rescan_epoch_.load(std::memory_order_acquire);
+        const uint64_t cancel_epoch =
+            rescan_cancel_epoch_.load(std::memory_order_acquire);
+        // Do not relaunch an already-canceled older epoch while a newer
+        // SEGMENT_NOT_FOUND mount is still unconfirmed (confirmed !=
+        // cancel_epoch); finish_remount_recovery() will advance rescan_epoch_
+        // to cancel_epoch and call EnsureMetadataRescan once confirmed.
+        if (rescan_active_ || !MetadataResyncPending() ||
+            confirmed != cancel_epoch) {
+            return;
+        }
+        rescan_active_ = true;
+    }
+    // The previous worker already cleared rescan_active_ and is only returning
+    // from its lambda; wait for it so rescan_future_ can be replaced cleanly.
+    if (rescan_future_.valid()) {
+        rescan_future_.wait();
+        rescan_future_ = std::future<void>();
+    }
+    try {
+        StartMetadataRescan(why);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to launch background metadata rescan (" << why
+                   << "): " << e.what();
+        std::lock_guard<std::mutex> state_lock(rescan_state_mutex_);
+        rescan_active_ = false;
+    } catch (...) {
+        LOG(ERROR) << "Failed to launch background metadata rescan (" << why
+                   << "): unknown exception";
+        std::lock_guard<std::mutex> state_lock(rescan_state_mutex_);
+        rescan_active_ = false;
+    }
+}
+
+void FileStorage::StartMetadataRescan(const char* why) {
+    LOG(INFO) << "Starting background metadata rescan (" << why << ")";
+    if (test_before_async_launch_hook_) test_before_async_launch_hook_();
+    rescan_future_ = std::async(std::launch::async, [this]() {
+        // A re-mount on another master while a round runs makes this task
+        // rescan again at once (even if the previous master's RPC failed or
+        // was aborted at a batch boundary for the newer epoch).
+        // Checking rescan_epoch_ and clearing rescan_active_ under
+        // rescan_state_mutex_ guarantees a clean handoff with
+        // EnsureMetadataRescan(): either this worker sees the new epoch and
+        // loops, or it clears rescan_active_ and EnsureMetadataRescan() joins
+        // and starts the new worker immediately.
+        auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+        for (;;) {
+            const uint64_t epoch =
+                rescan_epoch_.load(std::memory_order_acquire);
+            tl::expected<void, ErrorCode> result;
+            try {
+                result = ReRegisterOffloadedObjects(epoch);
+            } catch (const std::exception& e) {
+                LOG(ERROR) << "Background metadata rescan threw exception: "
+                           << e.what();
+                result = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            } catch (...) {
+                LOG(ERROR)
+                    << "Background metadata rescan threw unknown exception";
+                result = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            if (test_rescan_done_hook_) test_rescan_done_hook_();
+            bool should_loop = false;
+            bool completed_this_epoch = false;
+            {
+                std::lock_guard<std::mutex> state_lock(rescan_state_mutex_);
+                const uint64_t latest =
+                    rescan_epoch_.load(std::memory_order_acquire);
+                const uint64_t cancel_epoch =
+                    rescan_cancel_epoch_.load(std::memory_order_acquire);
+                if (result) {
+                    // Only ever moves rescan_done_epoch_ up to where this
+                    // round started: a re-mount meanwhile keeps the resync
+                    // pending.
+                    rescan_done_epoch_.store(epoch, std::memory_order_release);
+                    if (latest != epoch && latest == cancel_epoch &&
+                        !draining_.load() && !disk_fenced_.load() &&
+                        !stopping_.load()) {
+                        should_loop = true;
+                    } else if (latest == epoch && cancel_epoch == epoch) {
+                        completed_this_epoch = true;
+                    }
+                } else {
+                    const bool superseded =
+                        result.error() ==
+                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS &&
+                        (latest != epoch || cancel_epoch != epoch);
+                    if (superseded) {
+                        LOG(INFO) << "Background metadata rescan superseded by "
+                                  << "newer failover epoch (" << epoch << " -> "
+                                  << std::max(latest, cancel_epoch) << ")";
+                    } else {
+                        LOG(ERROR) << "Background metadata rescan failed: "
+                                   << result.error();
+                    }
+                    // If the disk tier is already confirmed mounted on the
+                    // newest master (latest != epoch && latest ==
+                    // cancel_epoch), retry at once instead of waiting a full
+                    // heartbeat interval. If a newer mount is still awaiting
+                    // confirmation (latest != cancel_epoch), exit cleanly and
+                    // let finish_remount_recovery() launch the new round once
+                    // confirmed.
+                    if (latest != epoch && latest == cancel_epoch &&
+                        !draining_.load() && !disk_fenced_.load() &&
+                        !stopping_.load()) {
+                        should_loop = true;
+                    }
+                }
+                if (!should_loop) {
+                    rescan_active_ = false;
+                }
+            }
+            if (completed_this_epoch && bucket_backend) {
+                bucket_backend->CompleteReregEpoch(epoch);
+            }
+            if (should_loop) {
+                LOG(INFO) << "Background metadata rescan done, but the disk "
+                          << "tier was re-mounted meanwhile; rescanning again";
+                continue;
+            }
+            if (test_rescan_exit_hook_) test_rescan_exit_hook_();
+            return;
+        }
+    });
+}
+
+void FileStorage::JoinFinishedRescan() {
+    if (rescan_future_.valid() && rescan_future_.wait_for(std::chrono::seconds(
+                                      0)) == std::future_status::ready) {
+        rescan_future_ = std::future<void>();
+    }
+}
+
+tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects(
+    uint64_t started_epoch) {
     LOG(INFO) << "ReRegisterOffloadedObjects: starting ScanMeta to re-register "
               << "offloaded objects with master";
     int total_keys = 0;
@@ -2139,46 +2350,171 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
     // after Init() completes the cursor is 0 and HasNext() returns false,
     // which would make ScanMeta skip all buckets.
     storage_backend_->ResetScanIterator();
-    LOG(INFO) << "ReRegisterOffloadedObjects: about to call "
-                 "storage_backend_->ScanMeta()";
-    auto scan_meta_result =
-        storage_backend_->ScanMeta(
-            [this, &total_keys, &total_batches, &total_failures](
-                const std::vector<std::string>& keys,
-                std::vector<StorageObjectMetadata>& metadatas) {
-                // A rescan can be mid-flight when a drain deregisters the
-                // disk tier; every batch it would register from here on
-                // re-advertises the departing store. The master refuses such
-                // registrations anyway (the segment entry is gone), so this
-                // stops the scan on the first batch instead of on a refused
-                // RPC.
-                if (draining_.load() || disk_fenced_.load()) {
-                    LOG(INFO) << "ReRegisterOffloadedObjects: aborting scan, "
-                              << "the disk tier is draining";
-                    return ErrorCode::SEGMENT_NOT_FOUND;
+    auto bucket_backend =
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    rereg_running_.store(true);
+    struct RunningReset {
+        std::atomic<bool>& f;
+        ~RunningReset() { f.store(false); }
+    } running_reset{rereg_running_};
+    bool superseded = false;
+    auto report_batch = [this, started_epoch, &superseded, &total_keys,
+                         &total_batches, &total_failures](
+                            const std::vector<std::string>& keys,
+                            std::vector<StorageObjectMetadata>& metadatas) {
+        // A rescan can be mid-flight when a drain deregisters the
+        // disk tier; every batch it would register from here on
+        // re-advertises the departing store. The master refuses such
+        // registrations anyway (the segment entry is gone), so this
+        // stops the scan on the first batch instead of on a refused
+        // RPC.
+        // Same for a fenced disk: its files may be unreadable, so nothing
+        // from it is advertised (the pinned report and the hot-first scan
+        // both stop at the next batch).
+        if (draining_.load() || disk_fenced_.load() || stopping_.load()) {
+            LOG(INFO) << "ReRegisterOffloadedObjects: aborting scan, "
+                      << "the disk tier is draining, fenced, or stopping";
+            return ErrorCode::SEGMENT_NOT_FOUND;
+        }
+        // Another failover detected SEGMENT_NOT_FOUND (or re-mounted on a newer
+        // master): abort remaining cold batches for the superseded epoch
+        // immediately, even while the new master's mount reply is in flight.
+        if (rescan_cancel_epoch_.load(std::memory_order_acquire) !=
+                started_epoch ||
+            rescan_epoch_.load(std::memory_order_acquire) != started_epoch) {
+            superseded = true;
+            LOG(INFO) << "ReRegisterOffloadedObjects: aborting superseded scan "
+                      << "at batch boundary (epoch " << started_epoch
+                      << " superseded)";
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        total_batches++;
+        total_keys += keys.size();
+        for (auto& metadata : metadatas) {
+            metadata.transport_endpoint = local_rpc_addr_;
+        }
+        auto tasks = BuildOffloadTasksFromStorageKeys(keys, metadatas);
+        auto add_object_result =
+            client_->NotifyOffloadSuccess(tasks, metadatas);
+        if (!add_object_result) {
+            total_failures++;
+            LOG(ERROR) << "ReRegisterOffloadedObjects: NotifyOffloadSuccess "
+                       << "failed for batch " << total_batches << " with "
+                       << keys.size()
+                       << " keys, error: " << add_object_result.error();
+            return add_object_result.error();
+        }
+        VLOG(1) << "ReRegisterOffloadedObjects: NotifyOffloadSuccess "
+                << "succeeded for batch " << total_batches << " with "
+                << keys.size() << " keys";
+        if (test_after_report_batch_hook_) {
+            test_after_report_batch_hook_(total_batches);
+        }
+        return ErrorCode::OK;
+    };
+    // Master failover: the new master knows none of our objects. First the
+    // pinned SSD backup buckets (what was in DRAM cluster-wide when the
+    // master was lost) are registered as this client's primary SSD copies,
+    // become local primaries and the most recently used buckets here; then
+    // the primary buckets, most recently used first, so every client
+    // registers its hot data at once instead of one client finishing before
+    // the others start. Demoted (unpinned) backups are not registered; they
+    // age out by LRU. A key reported by both its backup holder and its owner
+    // keeps the first report as its primary SSD copy; the master drops the
+    // second (neither carries a version), whose bytes age out by LRU here.
+    const auto env_i64 = [](const char* name, int64_t fallback) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || *v == '\0') return fallback;
+        char* end = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(v, &end, 10);
+        return (end == v || *end != '\0' || parsed < 0 || errno == ERANGE)
+                   ? fallback
+                   : static_cast<int64_t>(parsed);
+    };
+    constexpr int64_t kMaxReregisterBatchKeys = 20000;
+    const int64_t batch_keys = std::clamp<int64_t>(
+        env_i64("MC_REREGISTER_BATCH_KEYS", 2000), 1, kMaxReregisterBatchKeys);
+    const bool hot_first =
+        bucket_backend && env_i64("MC_REREGISTER_HOT_FIRST", 1) != 0;
+    const bool backups_first =
+        bucket_backend && env_i64("MC_REREGISTER_BACKUP_AS_PRIMARY", 1) != 0;
+    std::vector<int64_t> converted;
+    std::vector<int64_t> skipped_displaced;
+    tl::expected<void, ErrorCode> scan_meta_result{};
+    const auto t0 = std::chrono::steady_clock::now();
+    if (backups_first) {
+        scan_meta_result = bucket_backend->ReportPinnedBackupsAsPrimary(
+            report_batch, batch_keys, &converted, &skipped_displaced, nullptr,
+            started_epoch);
+        LOG(INFO) << "ReRegisterOffloadedObjects: pinned backups reported "
+                  << "as primary, converted_buckets=" << converted.size()
+                  << " skipped_displaced=" << skipped_displaced.size()
+                  << " keys=" << total_keys << " elapsed_ms="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count()
+                  << " ok=" << scan_meta_result.has_value();
+    }
+    if (scan_meta_result) {
+        LOG(INFO) << "ReRegisterOffloadedObjects: scanning primary buckets, "
+                  << "order=" << (hot_first ? "hot_first" : "bucket_id");
+        if (bucket_backend) {
+            std::sort(converted.begin(), converted.end());
+            scan_meta_result = bucket_backend->ScanMetaHotFirst(
+                report_batch, batch_keys, converted, hot_first);
+        } else {
+            scan_meta_result = storage_backend_->ScanMeta(report_batch);
+        }
+    }
+    // Finish any pinned backup buckets that were skipped because an in-flight
+    // write had temporarily displaced one of their keys: wait until those
+    // writes resolve (commit or roll back) and report the buckets before
+    // marking this epoch done, so neither their remaining keys nor rolled-back
+    // keys are missed for the whole failover.
+    if (scan_meta_result && backups_first && !skipped_displaced.empty()) {
+        const auto t_disp = std::chrono::steady_clock::now();
+        const size_t converted_before = converted.size();
+        const size_t initial_skipped = skipped_displaced.size();
+        auto stop_wait = [&]() {
+            return draining_.load() || disk_fenced_.load() ||
+                   stopping_.load() ||
+                   rescan_cancel_epoch_.load(std::memory_order_acquire) !=
+                       started_epoch ||
+                   rescan_epoch_.load(std::memory_order_acquire) !=
+                       started_epoch;
+        };
+        while (scan_meta_result && !skipped_displaced.empty()) {
+            if (!bucket_backend->WaitDisplacedBucketsResolved(skipped_displaced,
+                                                              stop_wait)) {
+                if (draining_.load() || disk_fenced_.load() ||
+                    stopping_.load()) {
+                    scan_meta_result =
+                        tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+                } else {
+                    superseded = true;
+                    scan_meta_result = tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
                 }
-                total_batches++;
-                total_keys += keys.size();
-                for (auto& metadata : metadatas) {
-                    metadata.transport_endpoint = local_rpc_addr_;
-                }
-                auto tasks = BuildOffloadTasksFromStorageKeys(keys, metadatas);
-                auto add_object_result =
-                    client_->NotifyOffloadSuccess(tasks, metadatas);
-                if (!add_object_result) {
-                    total_failures++;
-                    LOG(ERROR)
-                        << "ReRegisterOffloadedObjects: NotifyOffloadSuccess "
-                        << "failed for batch " << total_batches << " with "
-                        << keys.size()
-                        << " keys, error: " << add_object_result.error();
-                    return add_object_result.error();
-                }
-                LOG(INFO) << "ReRegisterOffloadedObjects: NotifyOffloadSuccess "
-                          << "succeeded for batch " << total_batches << " with "
-                          << keys.size() << " keys";
-                return ErrorCode::OK;
-            });
+                break;
+            }
+            std::vector<int64_t> to_report = std::move(skipped_displaced);
+            skipped_displaced.clear();
+            scan_meta_result = bucket_backend->ReportPinnedBackupsAsPrimary(
+                report_batch, batch_keys, &converted, &skipped_displaced,
+                &to_report, started_epoch);
+        }
+        LOG(INFO) << "ReRegisterOffloadedObjects: deferred displaced pinned "
+                  << "backups follow-up done, initial_skipped="
+                  << initial_skipped << " converted_buckets="
+                  << (converted.size() - converted_before)
+                  << " remaining_skipped=" << skipped_displaced.size()
+                  << " elapsed_ms="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t_disp)
+                         .count()
+                  << " ok=" << scan_meta_result.has_value();
+    }
 
     LOG(INFO) << "ReRegisterOffloadedObjects: ScanMeta returned. success="
               << scan_meta_result.has_value();
@@ -2189,12 +2525,22 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
                          "is not supported; skip";
             return {};
         }
-        LOG(ERROR) << "ReRegisterOffloadedObjects: ScanMeta failed: "
-                   << scan_meta_result.error();
+        if (superseded) {
+            LOG(INFO) << "ReRegisterOffloadedObjects: stopped early because a "
+                         "newer failover epoch started (batches="
+                      << total_batches << ", keys=" << total_keys << ")";
+        } else {
+            LOG(ERROR) << "ReRegisterOffloadedObjects: ScanMeta failed: "
+                       << scan_meta_result.error();
+        }
         return scan_meta_result;
     }
     LOG(INFO) << "ReRegisterOffloadedObjects: completed. "
-              << "total_keys=" << total_keys
+              << "elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count()
+              << " total_keys=" << total_keys
               << " total_batches=" << total_batches
               << " total_failures=" << total_failures;
     return {};
@@ -2475,7 +2821,11 @@ bool FileStorage::BackupTick() {
     if (disk_fenced_.load()) return false;
     auto backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
-    EnforceBackupPinCap();
+    // Not while re-registering (or waiting to start): a demoted pinned bucket
+    // would miss the pinned-first report (see ReRegisterOffloadedObjects).
+    if (!MetadataResyncPending() && !rereg_running_.load()) {
+        EnforceBackupPinCap();
+    }
     // Only pinned bytes count against the backup capacity: demoted backups
     // are ordinary evictable cache.
     const auto usage = backend->GetBackupUsage();
@@ -2495,7 +2845,11 @@ bool FileStorage::BackupTick() {
     }
     ApplyBackupRefreshes(resp->refreshes);
     const size_t written = RunBackupBatches(resp->batches);
-    if (!BackupStopRequested() &&
+    // While the objects are re-registered after a master failover the
+    // master knows no backups yet; a scan now would demote pinned buckets
+    // that are about to be registered as primaries.
+    if (!BackupStopRequested() && !MetadataResyncPending() &&
+        !rereg_running_.load() &&
         std::chrono::steady_clock::now() >= next_backup_scan_) {
         ScanPinnedBackups();
     }
@@ -2528,6 +2882,9 @@ void FileStorage::ApplyBackupRefreshes(
 void FileStorage::EnforceBackupPinCap() {
     auto backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    const auto rereg = backend->GetReregState();
+    if (rereg.pending) return;
+    const uint64_t rereg_epoch = rereg.epoch;
     const int64_t cap = backup_config_.capacity_bytes;
     const auto mark = [cap](double ratio) {
         return static_cast<int64_t>(static_cast<double>(cap) * ratio);
@@ -2540,6 +2897,7 @@ void FileStorage::EnforceBackupPinCap() {
     // (never scanned ones count as hot), oldest first among equals, until
     // below the low mark. Demoted buckets stay on disk as ordinary cache.
     auto pinned = backend->ListPinnedBackupBuckets(0);
+    if (test_pin_cap_after_list_hook_) test_pin_cap_after_list_hook_();
     // Buckets that protect nothing (no live key) go first.
     std::sort(pinned.begin(), pinned.end(),
               [this](const auto& a, const auto& b) {
@@ -2559,13 +2917,20 @@ void FileStorage::EnforceBackupPinCap() {
     size_t demoted = 0;
     for (const auto& b : pinned) {
         if (pinned_bytes < low) break;
-        if (backend->DemoteBackupBucket(b.bucket_id)) {
+        if (MetadataResyncPending() || rereg_running_.load()) {
+            break;
+        }
+        if (backend->DemoteBackupBucket(b.bucket_id, std::nullopt,
+                                        rereg_epoch)) {
             pinned_bytes -= b.bytes;
             cap_demoted_bytes_total_ += static_cast<uint64_t>(b.bytes);
             backup_scan_state_.erase(b.bucket_id);
             ++demoted;
+        } else if (backend->IsReregPendingOrEpochChanged(rereg_epoch)) {
+            break;
         }
     }
+    if (demoted == 0) return;
     backup_scan_stats_.demoted_cap += demoted;
     const auto now = std::chrono::steady_clock::now();
     // Our ratios were stale enough to reach the mark: rescan soon (not on
@@ -2588,6 +2953,9 @@ void FileStorage::ScanPinnedBackups() {
     using Clock = std::chrono::steady_clock;
     auto backend =
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    const auto rereg = backend->GetReregState();
+    if (rereg.pending) return;
+    const uint64_t rereg_epoch = rereg.epoch;
     const auto now = Clock::now();
     const auto& cfg = backup_config_;
     // Jitter +-10% so clients do not scan in lockstep.
@@ -2622,7 +2990,7 @@ void FileStorage::ScanPinnedBackups() {
             // No key maps here any more (all replaced by newer backups or
             // undone as stale): the bucket protects nothing. Demote it with
             // the oldest LRU time so eviction takes it first; no RPC needed.
-            if (backend->DemoteBackupBucket(b.bucket_id, 0)) {
+            if (backend->DemoteBackupBucket(b.bucket_id, 0, rereg_epoch)) {
                 ++backup_scan_stats_.demoted_unmapped;
             }
             continue;  // its scan state, if any, is forgotten below
@@ -2659,13 +3027,29 @@ void FileStorage::ScanPinnedBackups() {
     if (due.size() > budget) due.resize(budget);
 
     // Query in chunks that fit the master's per-call limit (a bucket's
-    // sample is at most sample_keys <= kBackupScanMaxKeysPerCall keys).
+    // sample is at most sample_keys <= kBackupScanMaxKeysPerCall keys),
+    // collecting the whole scan's responses before deciding whether the master
+    // lost all backups (so mixed chunks cannot reset the streak while holding
+    // an all-missing chunk forever) and discarding results from an older
+    // failover epoch.
     constexpr size_t kMaxKeysPerCall = kBackupScanMaxKeysPerCall;
+    struct ChunkResult {
+        size_t due_begin = 0;
+        std::vector<std::pair<size_t, size_t>> ranges;
+        std::vector<uint8_t> res;
+    };
+    std::vector<ChunkResult> chunks;
+    size_t total_queried = 0;
+    bool scan_all_missing = true;
     size_t i = 0;
     while (i < due.size()) {
-        // Stop or drain: issue no further residency query (unchecked
-        // buckets keep their state and are checked by a later scan).
-        if (BackupStopRequested()) return;
+        // Stop, drain, or a failover re-mount: issue no further residency query
+        // (unchecked buckets keep their state and are checked by a later scan).
+        if (BackupStopRequested() || MetadataResyncPending() ||
+            rereg_running_.load() ||
+            backend->IsReregPendingOrEpochChanged(rereg_epoch)) {
+            return;
+        }
         std::vector<BackupRefreshItem> query;
         std::vector<std::pair<size_t, size_t>> ranges;  // [begin, end) in query
         size_t j = i;
@@ -2686,13 +3070,56 @@ void FileStorage::ScanPinnedBackups() {
             // Retry these buckets next round.
             return;
         }
-        for (size_t k = 0; k < ranges.size(); ++k) {
-            const auto* b = due[i + k];
+        total_queried += query.size();
+        if (scan_all_missing) {
+            scan_all_missing =
+                std::all_of(res->begin(), res->end(), [](uint8_t r) {
+                    return static_cast<BackupResidency>(r) ==
+                           BackupResidency::kMissing;
+                });
+        }
+        chunks.push_back({i, std::move(ranges), std::move(*res)});
+        i = j;
+    }
+    if (BackupStopRequested() || MetadataResyncPending() ||
+        rereg_running_.load() ||
+        backend->IsReregPendingOrEpochChanged(rereg_epoch)) {
+        return;
+    }
+    // Not one sampled key across the entire scan is our backup any more: most
+    // likely a new master that lost all backups (failover) before our
+    // re-registration began. Demote nothing for a few such scans (the
+    // re-registration turns these buckets into primaries); buckets that really
+    // lost every key are demoted once the streak ends. An empty scan (no due
+    // buckets, total_queried == 0) leaves the streak untouched.
+    if (total_queried > 0) {
+        if (!scan_all_missing) {
+            backup_scan_all_missing_streak_ = 0;
+        } else if (backup_scan_all_missing_streak_ < kBackupAllMissingHold) {
+            ++backup_scan_all_missing_streak_;
+            LOG(WARNING) << "ssd_backup_scan held: master reports no backup "
+                         << "for " << total_queried << " sampled keys of "
+                         << due.size() << " buckets (master failover?)";
+            for (const auto* b : due) {
+                backup_scan_state_[b->bucket_id].next_check =
+                    now + cfg.scan_interval;
+            }
+            chunks.clear();
+        }
+    }
+    for (const auto& chunk : chunks) {
+        for (size_t k = 0; k < chunk.ranges.size(); ++k) {
+            if (MetadataResyncPending() || rereg_running_.load() ||
+                backend->IsReregPendingOrEpochChanged(rereg_epoch)) {
+                return;
+            }
+            const auto* b = due[chunk.due_begin + k];
             auto& st = backup_scan_state_[b->bucket_id];
             size_t in_dram = 0, owner_gone = 0;
-            const size_t n = ranges[k].second - ranges[k].first;
-            for (size_t q = ranges[k].first; q < ranges[k].second; ++q) {
-                const auto r = static_cast<BackupResidency>((*res)[q]);
+            const size_t n = chunk.ranges[k].second - chunk.ranges[k].first;
+            for (size_t q = chunk.ranges[k].first; q < chunk.ranges[k].second;
+                 ++q) {
+                const auto r = static_cast<BackupResidency>(chunk.res[q]);
                 if (r == BackupResidency::kInDram) ++in_dram;
                 if (r == BackupResidency::kOwnerGone) ++owner_gone;
             }
@@ -2713,13 +3140,12 @@ void FileStorage::ScanPinnedBackups() {
             if (gone) {
                 ts = Clock::now().time_since_epoch().count();
             }
-            if (backend->DemoteBackupBucket(b->bucket_id, ts)) {
+            if (backend->DemoteBackupBucket(b->bucket_id, ts, rereg_epoch)) {
                 ++(gone ? backup_scan_stats_.demoted_owner_gone
                         : backup_scan_stats_.demoted_cold);
+                backup_scan_state_.erase(b->bucket_id);
             }
-            backup_scan_state_.erase(b->bucket_id);
         }
-        i = j;
     }
     const auto stats = GetBackupScanStats();
     LOG(INFO) << "ssd_backup_scan pinned=" << pinned.size()
