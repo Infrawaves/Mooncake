@@ -1757,10 +1757,21 @@ BucketStorageBackend::ListPinnedBackupBuckets(size_t sample_keys,
 }
 
 bool BucketStorageBackend::DemoteBackupBucket(
-    int64_t bucket_id, std::optional<int64_t> access_ns) {
+    int64_t bucket_id, std::optional<int64_t> access_ns,
+    std::optional<uint64_t> expected_rereg_epoch) {
     SharedMutexLocker lock(&mutex_);
+    if (expected_rereg_epoch.has_value() &&
+        (rereg_pending_ || rereg_epoch_ != *expected_rereg_epoch)) {
+        return false;
+    }
     auto it = buckets_.find(bucket_id);
-    if (it == buckets_.end() || !it->second->pinned) return false;
+    // An accepted failover report is waiting to convert it (see
+    // convert_pending): demoting it now would let it be evicted as a backup
+    // while the master lists its keys as this client's primary copies.
+    if (it == buckets_.end() || !it->second->pinned ||
+        it->second->convert_pending) {
+        return false;
+    }
     auto& bucket = *it->second;
     AccountBackupLocked(bucket, -1);
     bucket.pinned = false;
@@ -1773,6 +1784,70 @@ bool BucketStorageBackend::DemoteBackupBucket(
             bucket.last_access_ns_.load(std::memory_order_relaxed), bucket_id);
     }
     return true;
+}
+
+void BucketStorageBackend::WakeDisplacedWaiters() {
+    {
+        std::lock_guard<std::mutex> cv_lock(displaced_cv_mutex_);
+        ++displaced_seq_;
+    }
+    displaced_cv_.notify_all();
+}
+
+void BucketStorageBackend::BeginReregEpoch(uint64_t epoch) {
+    {
+        SharedMutexLocker lock(&mutex_);
+        rereg_epoch_ = epoch;
+        rereg_pending_ = true;
+    }
+    WakeDisplacedWaiters();
+}
+
+void BucketStorageBackend::CompleteReregEpoch(uint64_t epoch) {
+    SharedMutexLocker lock(&mutex_);
+    if (rereg_epoch_ == epoch) {
+        rereg_pending_ = false;
+    }
+}
+
+BucketStorageBackend::ReregState BucketStorageBackend::GetReregState() const {
+    SharedMutexLocker lock(&mutex_, shared_lock);
+    return {rereg_epoch_, rereg_pending_};
+}
+
+bool BucketStorageBackend::IsReregPendingOrEpochChanged(
+    uint64_t expected_epoch) const {
+    SharedMutexLocker lock(&mutex_, shared_lock);
+    return rereg_pending_ || rereg_epoch_ != expected_epoch;
+}
+
+bool BucketStorageBackend::WaitDisplacedBucketsResolved(
+    const std::vector<int64_t>& bucket_ids, const std::function<bool()>& stop) {
+    if (bucket_ids.empty()) return true;
+    auto any_displaced = [&] {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        for (int64_t id : bucket_ids) {
+            if (displaced_backup_buckets_.count(id) != 0) return true;
+        }
+        return false;
+    };
+    for (;;) {
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> cv_lock(displaced_cv_mutex_);
+            seq = displaced_seq_;
+        }
+        if (stop && stop()) return false;
+        if (!any_displaced()) return true;
+        if (stop && stop()) return false;
+        // displaced_cv_mutex_ is a true leaf lock: never nested with mutex_.
+        // Reading displaced_seq_ before checking any_displaced() ensures any
+        // writer that releases mutex_ and bumps displaced_seq_ meanwhile wakes
+        // this wait_for immediately with zero missed wakeups.
+        std::unique_lock<std::mutex> cv_lock(displaced_cv_mutex_);
+        displaced_cv_.wait_for(cv_lock, std::chrono::milliseconds(50),
+                               [&] { return displaced_seq_ != seq; });
+    }
 }
 
 bool BucketStorageBackend::IsBackupMappedLocked(const std::string& key) const {
@@ -2055,6 +2130,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             if (IsBackupMappedLocked(bucket_keys[i])) {
                 const auto* old = object_bucket_map_.find(bucket_keys[i]);
                 replaced_backup_mappings.emplace_back(bucket_keys[i], *old);
+                if (complete_handler != nullptr) {
+                    ++displaced_backup_buckets_[old->bucket_id];
+                }
                 total_size_ -= old->data_size + old->key_size;
                 object_bucket_map_.erase_if(bucket_keys[i],
                                             [](const auto&) { return true; });
@@ -2098,6 +2176,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             ts = std::chrono::steady_clock::now().time_since_epoch().count();
             bucket->last_access_ns_.store(ts, std::memory_order_relaxed);
         }
+        if (bucket->backup) {
+            bucket->backup_rereg_epoch = rereg_epoch_;
+        }
         const bool pinned = bucket->pinned;
         AccountBackupLocked(*bucket, +1);
         buckets_.emplace(bucket_id, std::move(bucket));
@@ -2121,10 +2202,33 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     // metadatas[i].transport_endpoint is empty here (it gets populated by
     // complete_handler before the RPC); int64_t fields carry the metadata
     // from BuildBucket unchanged.
+    // Requires mutex_. Ends this write's claim on the backup buckets it
+    // displaced keys from (see displaced_backup_buckets_).
+    // Call after the displaced mappings were restored, if they were.
+    // Returns true if any bucket left displaced_backup_buckets_.
+    const auto release_displaced_locked = [&]() -> bool {
+        bool released_any = false;
+        for (const auto& [key, meta] : replaced_backup_mappings) {
+            auto it = displaced_backup_buckets_.find(meta.bucket_id);
+            if (it == displaced_backup_buckets_.end() || --it->second > 0) {
+                continue;
+            }
+            displaced_backup_buckets_.erase(it);
+            released_any = true;
+            auto bit = buckets_.find(meta.bucket_id);
+            if (bit != buckets_.end() && bit->second->convert_pending &&
+                bit->second->backup) {
+                ConvertBackupToPrimaryLocked(meta.bucket_id, *bit->second,
+                                             bit->second->convert_time);
+            }
+        }
+        return released_any;
+    };
     if (complete_handler != nullptr) {
         auto error_code = complete_handler(committed_keys, committed_metadatas);
         if (error_code == ErrorCode::OK) {
             std::vector<std::string> lost_backup_keys;
+            bool released_displaced = false;
             {
                 SharedMutexLocker lock(&mutex_);
                 // Keys the master refused (stale version): undo this write
@@ -2158,14 +2262,22 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
                 }
                 release_reserved_locked();
                 registering_buckets_.erase(bucket_id);
+                released_displaced = release_displaced_locked();
                 auto it = buckets_.find(bucket_id);
                 if (it != buckets_.end() && !it->second->pinned &&
                     bucket_backend_config_.eviction_policy ==
                         BucketEvictionPolicy::LRU) {
-                    lru_index_.emplace(it->second->last_access_ns_.load(
-                                           std::memory_order_relaxed),
-                                       bucket_id);
+                    if (!it->second->parked_lru_node.empty()) {
+                        RestoreParkedLruNodeLocked(bucket_id, *it->second);
+                    } else {
+                        lru_index_.emplace(it->second->last_access_ns_.load(
+                                               std::memory_order_relaxed),
+                                           bucket_id);
+                    }
                 }
+            }
+            if (released_displaced) {
+                WakeDisplacedWaiters();
             }
             if (!lost_backup_keys.empty()) {
                 ReportLostBackupKeys(std::move(lost_backup_keys),
@@ -2185,10 +2297,15 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             RollbackCommittedBucket(bucket_id, committed_keys,
                                     &replaced_backup_mappings,
                                     &lost_backup_keys);
+            bool released_displaced = false;
             {
                 SharedMutexLocker lock(&mutex_);
                 release_reserved_locked();
                 registering_buckets_.erase(bucket_id);
+                released_displaced = release_displaced_locked();
+            }
+            if (released_displaced) {
+                WakeDisplacedWaiters();
             }
             // Their backup bucket was evicted while they pointed at the new
             // primary, so that eviction never reported them: report now, or
@@ -2914,6 +3031,439 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(
     return {};
 }
 
+namespace {
+// (last_access_ns, bucket_id), most recently used first.
+void SortHotFirst(std::vector<std::pair<int64_t, int64_t>>& order) {
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a > b; });
+}
+}  // namespace
+
+void BucketStorageBackend::EnsureParkedLruNodeLocked(int64_t bucket_id,
+                                                     BucketMetadata& bucket,
+                                                     int64_t hint_time) {
+    if (bucket_backend_config_.eviction_policy != BucketEvictionPolicy::LRU ||
+        !bucket.parked_lru_node.empty()) {
+        return;
+    }
+    if (before_convert_lru_alloc_hook_for_test_) {
+        before_convert_lru_alloc_hook_for_test_();
+    }
+    // Allocate a std::set node now (before setting convert_pending) and park it
+    // on the bucket so BatchOffloadImpl's deferred conversion in ACK cleanup
+    // runs allocation-free (noexcept).
+    std::set<std::pair<int64_t, int64_t>> scratch;
+    auto it = scratch.emplace(hint_time, bucket_id).first;
+    bucket.parked_lru_node = scratch.extract(it);
+}
+
+void BucketStorageBackend::RestoreParkedLruNodeLocked(
+    int64_t bucket_id, BucketMetadata& bucket) noexcept {
+    if (bucket.parked_lru_node.empty()) return;
+    if (bucket_backend_config_.eviction_policy != BucketEvictionPolicy::LRU) {
+        bucket.parked_lru_node = BucketMetadata::LruNode();
+        return;
+    }
+    if (bucket.pinned || bucket.convert_pending) {
+        // Keep the parked node on the bucket so a later
+        // ConvertBackupToPrimaryLocked can reuse it without allocating.
+        return;
+    }
+    auto node = std::move(bucket.parked_lru_node);
+    node.value() = {bucket.last_access_ns_.load(std::memory_order_relaxed),
+                    bucket_id};
+    lru_index_.insert(std::move(node));
+}
+
+tl::expected<void, ErrorCode>
+BucketStorageBackend::ReportPinnedBackupsAsPrimary(
+    const ScanBatchHandler& handler, int64_t batch_keys,
+    std::vector<int64_t>* converted, std::vector<int64_t>* skipped_displaced,
+    const std::vector<int64_t>* only_buckets,
+    std::optional<uint64_t> before_rereg_epoch) {
+    const auto is_eligible = [&](const BucketMetadata& b) {
+        if (b.backup) {
+            if (before_rereg_epoch.has_value() &&
+                b.backup_rereg_epoch >= *before_rereg_epoch) {
+                return false;
+            }
+            return b.pinned || b.convert_pending;
+        }
+        // Follow-up pass for skipped_displaced buckets: a bucket that was
+        // convert_pending + displaced from an earlier failover finishes
+        // converting to converted_backup while we wait for the displacing
+        // write, so it still needs to be reported to the current master.
+        return only_buckets != nullptr && b.converted_backup;
+    };
+    std::vector<std::pair<int64_t, int64_t>> order;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        auto consider = [&](int64_t id, const BucketMetadata& bucket) {
+            if (!is_eligible(bucket)) return;
+            // A backup write still waiting for its NotifyBackupDone ACK owns
+            // the bucket (it may roll back), see registering_buckets_.
+            if (registering_buckets_.count(id) != 0) return;
+            // Keys displaced by a write whose registration may still roll
+            // back into this bucket, see displaced_backup_buckets_. Record it
+            // so the caller can wait for that write and report the bucket
+            // before ending the failover rescan round.
+            if (displaced_backup_buckets_.count(id) != 0) {
+                if (skipped_displaced != nullptr) {
+                    skipped_displaced->push_back(id);
+                }
+                return;
+            }
+            order.emplace_back(
+                bucket.last_access_ns_.load(std::memory_order_relaxed), id);
+        };
+        if (only_buckets != nullptr) {
+            std::unordered_set<int64_t> seen;
+            seen.reserve(only_buckets->size());
+            order.reserve(only_buckets->size());
+            for (int64_t id : *only_buckets) {
+                if (!seen.insert(id).second) continue;
+                auto it = buckets_.find(id);
+                if (it != buckets_.end()) {
+                    consider(id, *it->second);
+                }
+            }
+        } else {
+            for (const auto& [id, bucket] : buckets_) {
+                consider(id, *bucket);
+            }
+        }
+    }
+    SortHotFirst(order);
+    // A converted bucket holds what was in DRAM cluster-wide when the master
+    // was lost, now only on SSD: make the whole set the most recently used
+    // in this backend, above every primary bucket, so LRU does not evict it
+    // first (its own time is the backup's write time). Ranks keep the
+    // set's own order: new time = start + (n - rank) ns.
+    const int64_t hottest_base =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const int64_t n_pinned = static_cast<int64_t>(order.size());
+
+    std::vector<std::string> keys;
+    std::vector<StorageObjectMetadata> metadatas;
+    const size_t reserve_keys = std::min<size_t>(
+        static_cast<size_t>(std::max<int64_t>(1, batch_keys)), size_t{8192});
+    keys.reserve(reserve_keys);
+    metadatas.reserve(reserve_keys);
+    struct PendingPinnedBucket {
+        int64_t id = 0;
+        int64_t new_time = 0;
+        bool has_live_keys = false;
+    };
+    std::vector<PendingPinnedBucket> batch_buckets;
+    // Outer RAII guard spanning Phase 1, Phase 2, handler, and flush(): any
+    // exception (including bad_alloc while building the batch or pushing to
+    // converted) releases every bucket still listed in batch_buckets from
+    // registering_buckets_ and restores dropped LRU entries.
+    struct BatchReleaseGuard {
+        BucketStorageBackend* self;
+        std::vector<PendingPinnedBucket>& buckets;
+        ~BatchReleaseGuard() {
+            if (buckets.empty()) return;
+            SharedMutexLocker lock(&self->mutex_);
+            for (const auto& entry : buckets) {
+                const int64_t id = entry.id;
+                self->registering_buckets_.erase(id);
+                auto it = self->buckets_.find(id);
+                if (it != self->buckets_.end()) {
+                    self->RestoreParkedLruNodeLocked(id, *it->second);
+                }
+            }
+        }
+    } batch_release_guard{this, batch_buckets};
+    auto flush = [&]() -> ErrorCode {
+        if (batch_buckets.empty()) return ErrorCode::OK;
+        ErrorCode err = ErrorCode::OK;
+        if (!keys.empty()) err = handler(keys, metadatas);
+        std::vector<int64_t> done;
+        done.reserve(batch_buckets.size());
+        {
+            SharedMutexLocker lock(&mutex_);
+            for (const auto& entry : batch_buckets) {
+                const int64_t id = entry.id;
+                registering_buckets_.erase(id);
+                auto it = buckets_.find(id);
+                if (it == buckets_.end()) continue;
+                auto& bucket = *it->second;
+                bool converted_now = false;
+                if (err == ErrorCode::OK && entry.has_live_keys &&
+                    bucket.backup) {
+                    if (displaced_backup_buckets_.count(id) != 0) {
+                        // A write took over some of its keys after it was
+                        // read here; if that write rolls back, the keys go
+                        // back into this bucket as a backup. Pre-allocate a
+                        // parked LRU node NOW (before setting convert_pending)
+                        // so the displacing write's ACK cleanup converts this
+                        // bucket allocation-free and can never throw out of
+                        // BatchOffloadImpl / BackupTick.
+                        EnsureParkedLruNodeLocked(id, bucket, entry.new_time);
+                        bucket.convert_pending = true;
+                        bucket.convert_time = entry.new_time;
+                    } else {
+                        ConvertBackupToPrimaryLocked(id, bucket,
+                                                     entry.new_time);
+                        converted_now = true;
+                    }
+                    done.push_back(id);
+                }
+                // A backup left unconverted (and not waiting to convert) but
+                // demoted meanwhile restores its parked LRU node without
+                // allocating if SelectEvictionCandidate extracted it.
+                if (!converted_now) {
+                    RestoreParkedLruNodeLocked(id, bucket);
+                }
+            }
+            batch_buckets.clear();
+        }
+        keys.clear();
+        metadatas.clear();
+        // The ".backup" marker stays (see BucketMetadata::converted_backup):
+        // a client restart drops the bucket, as the master drops this
+        // client's replicas then anyway.
+        if (err == ErrorCode::OK && converted) {
+            converted->insert(converted->end(), done.begin(), done.end());
+        }
+        return err;
+    };
+    int64_t rank = 0;
+    while (rank < n_pinned) {
+        // Phase 1 (short exclusive lock): claim one batch's buckets in
+        // registering_buckets_ using O(1) bucket->keys.size() estimates, with
+        // no map lookups or string copies under the exclusive lock.
+        {
+            SharedMutexLocker lock(&mutex_);
+            int64_t est_keys = 0;
+            while (rank < n_pinned &&
+                   (batch_buckets.empty() || est_keys < batch_keys)) {
+                const int64_t id = order[rank].second;
+                const int64_t new_time = hottest_base + (n_pinned - rank);
+                ++rank;
+                auto it = buckets_.find(id);
+                if (it == buckets_.end() || !is_eligible(*it->second) ||
+                    registering_buckets_.count(id) != 0) {
+                    continue;  // evicted, demoted or claimed since the snapshot
+                }
+                if (displaced_backup_buckets_.count(id) != 0) {
+                    if (skipped_displaced != nullptr) {
+                        skipped_displaced->push_back(id);
+                    }
+                    continue;
+                }
+                batch_buckets.push_back(
+                    {id, new_time, /*has_live_keys=*/false});
+                try {
+                    registering_buckets_.insert(id);
+                } catch (...) {
+                    batch_buckets.pop_back();
+                    throw;
+                }
+                est_keys += static_cast<int64_t>(it->second->keys.size());
+            }
+        }
+        if (batch_buckets.empty()) break;
+        // Phase 2 (shared lock): all claimed buckets are protected from
+        // eviction in registering_buckets_, so reading keys and metadata runs
+        // without blocking concurrent BatchLoad/RefreshKeys.
+        {
+            SharedMutexLocker lock(&mutex_, shared_lock);
+            for (auto& entry : batch_buckets) {
+                auto it = buckets_.find(entry.id);
+                if (it == buckets_.end()) continue;
+                // A write may have displaced one of this bucket's keys between
+                // Phase 1 and Phase 2 (after releasing the exclusive lock).
+                // Reading now would miss that displaced key while flush()
+                // would still mark convert_pending assuming it was reported;
+                // defer the bucket to skipped_displaced instead.
+                if (displaced_backup_buckets_.count(entry.id) != 0) {
+                    if (skipped_displaced != nullptr) {
+                        skipped_displaced->push_back(entry.id);
+                    }
+                    continue;
+                }
+                const auto& bucket = *it->second;
+                const size_t first_key = keys.size();
+                for (size_t i = 0; i < bucket.keys.size(); ++i) {
+                    const auto* object =
+                        object_bucket_map_.find(bucket.keys[i]);
+                    if (object == nullptr || object->bucket_id != entry.id) {
+                        continue;
+                    }
+                    keys.emplace_back(bucket.keys[i]);
+                    metadatas.emplace_back(StorageObjectMetadata{
+                        entry.id, bucket.metadatas[i].offset,
+                        bucket.metadatas[i].key_size,
+                        bucket.metadatas[i].data_size, ""});
+                }
+                // No key maps here any more: do not convert to hottest
+                // primary; flush() still releases registering_buckets_.
+                entry.has_live_keys = keys.size() > first_key;
+            }
+        }
+        // Flush even if keys.empty() so every claimed bucket leaves
+        // registering_buckets_.
+        if (const ErrorCode err = flush(); err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+    return {};
+}
+
+void BucketStorageBackend::ConvertBackupToPrimaryLocked(int64_t bucket_id,
+                                                        BucketMetadata& bucket,
+                                                        int64_t new_time) {
+    // Allocate the LRU index entry BEFORE mutating role flags or backup
+    // accounting (strong exception guarantee): if a brand-new node allocation
+    // throws std::bad_alloc, the bucket stays an intact pinned/convert_pending
+    // backup so the next rescan retries it cleanly instead of stranding a
+    // primary outside lru_index_.
+    const bool need_lru =
+        bucket_backend_config_.eviction_policy == BucketEvictionPolicy::LRU &&
+        registering_buckets_.count(bucket_id) == 0;
+    if (need_lru && bucket.parked_lru_node.empty()) {
+        if (before_convert_lru_alloc_hook_for_test_) {
+            before_convert_lru_alloc_hook_for_test_();
+        }
+        lru_index_.emplace(new_time, bucket_id);
+    }
+    AccountBackupLocked(bucket, -1);
+    bucket.backup = false;
+    bucket.pinned = false;
+    bucket.converted_backup = true;
+    bucket.convert_pending = false;
+    bucket.last_access_ns_.store(new_time, std::memory_order_relaxed);
+    // Into eviction order at its new time (reusing any parked node without
+    // allocating). An older entry (a demoted backup) is repaired lazily by
+    // SelectEvictionCandidate.
+    if (need_lru && !bucket.parked_lru_node.empty()) {
+        RestoreParkedLruNodeLocked(bucket_id, bucket);
+    }
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::ScanMetaHotFirst(
+    const ScanBatchHandler& handler, int64_t batch_keys,
+    const std::vector<int64_t>& skip, bool hot_first) {
+    std::vector<std::pair<int64_t, int64_t>> order;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        order.reserve(buckets_.size());
+        for (const auto& [id, bucket] : buckets_) {
+            // Backups are registered by NotifyBackupDone only (as BucketScan).
+            if (bucket->backup) continue;
+            // Skip primary writes still waiting for their initial master ACK:
+            // reporting them here would race with rollback if that ACK fails.
+            if (registering_buckets_.count(id) != 0) continue;
+            if (std::binary_search(skip.begin(), skip.end(), id)) continue;
+            order.emplace_back(
+                bucket->last_access_ns_.load(std::memory_order_relaxed), id);
+        }
+    }
+    if (hot_first) {
+        SortHotFirst(order);
+    }
+    std::vector<std::string> keys;
+    std::vector<StorageObjectMetadata> metadatas;
+    const size_t reserve_keys = std::min<size_t>(
+        static_cast<size_t>(std::max<int64_t>(1, batch_keys)), size_t{8192});
+    keys.reserve(reserve_keys);
+    metadatas.reserve(reserve_keys);
+    std::vector<int64_t> batch_buckets;
+    // Outer RAII guard spanning Phase 1, Phase 2, handler, and flush() so any
+    // exception (including bad_alloc during Phase 2 key copying) releases all
+    // claimed buckets from registering_buckets_ and restores dropped LRU items.
+    struct BatchReleaseGuard {
+        BucketStorageBackend* self;
+        std::vector<int64_t>& buckets;
+        ~BatchReleaseGuard() {
+            if (buckets.empty()) return;
+            SharedMutexLocker lock(&self->mutex_);
+            for (int64_t id : buckets) {
+                self->registering_buckets_.erase(id);
+                auto it = self->buckets_.find(id);
+                if (it != self->buckets_.end()) {
+                    self->RestoreParkedLruNodeLocked(id, *it->second);
+                }
+            }
+        }
+    } batch_release_guard{this, batch_buckets};
+    auto flush = [&]() -> ErrorCode {
+        if (batch_buckets.empty()) return ErrorCode::OK;
+        ErrorCode err = ErrorCode::OK;
+        if (!keys.empty()) err = handler(keys, metadatas);
+        {
+            SharedMutexLocker lock(&mutex_);
+            for (int64_t id : batch_buckets) {
+                registering_buckets_.erase(id);
+                auto it = buckets_.find(id);
+                if (it != buckets_.end()) {
+                    RestoreParkedLruNodeLocked(id, *it->second);
+                }
+            }
+            batch_buckets.clear();
+        }
+        keys.clear();
+        metadatas.clear();
+        return err;
+    };
+    size_t idx = 0;
+    while (idx < order.size()) {
+        // Phase 1 (short exclusive lock): protect one batch of primary buckets
+        // in registering_buckets_ so concurrent watermark eviction cannot
+        // delete files before the re-registration RPC arrives at the master.
+        {
+            SharedMutexLocker lock(&mutex_);
+            int64_t est_keys = 0;
+            while (idx < order.size() &&
+                   (batch_buckets.empty() || est_keys < batch_keys)) {
+                const int64_t id = order[idx++].second;
+                auto it = buckets_.find(id);
+                if (it == buckets_.end() || it->second->backup ||
+                    registering_buckets_.count(id) != 0) {
+                    continue;
+                }
+                batch_buckets.push_back(id);
+                try {
+                    registering_buckets_.insert(id);
+                } catch (...) {
+                    batch_buckets.pop_back();
+                    throw;
+                }
+                est_keys += static_cast<int64_t>(it->second->keys.size());
+            }
+        }
+        if (batch_buckets.empty()) break;
+        // Phase 2 (shared lock): copy live keys and metadata without blocking
+        // concurrent BatchLoad/RefreshKeys.
+        {
+            SharedMutexLocker lock(&mutex_, shared_lock);
+            for (int64_t id : batch_buckets) {
+                auto it = buckets_.find(id);
+                if (it == buckets_.end()) continue;
+                const auto& bucket = *it->second;
+                for (size_t i = 0; i < bucket.keys.size(); ++i) {
+                    const auto* object =
+                        object_bucket_map_.find(bucket.keys[i]);
+                    if (object == nullptr || object->bucket_id != id) continue;
+                    keys.emplace_back(bucket.keys[i]);
+                    metadatas.emplace_back(StorageObjectMetadata{
+                        id, bucket.metadatas[i].offset,
+                        bucket.metadatas[i].key_size,
+                        bucket.metadatas[i].data_size, ""});
+                }
+            }
+        }
+        // Flush even if keys.empty() so every bucket leaves
+        // registering_buckets_.
+        if (const ErrorCode err = flush(); err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+    return {};
+}
+
 tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
     int64_t bucket_id, std::vector<std::string>& keys,
     std::vector<StorageObjectMetadata>& metadatas,
@@ -3512,7 +4062,7 @@ BucketStorageBackend::SelectEvictionCandidate() {
             // so the first unpinned entry is the oldest evictable bucket.
             auto it = buckets_.begin();
             while (it != buckets_.end() &&
-                   (it->second->pinned ||
+                   (it->second->pinned || it->second->convert_pending ||
                     registering_buckets_.count(it->first) != 0)) {
                 ++it;
             }
@@ -3535,9 +4085,21 @@ BucketStorageBackend::SelectEvictionCandidate() {
                 auto [ts, id] = *top_it;
                 auto bucket_it = buckets_.find(id);
                 if (bucket_it == buckets_.end() ||
+                    bucket_it->second->convert_pending ||
                     registering_buckets_.count(id) != 0) {
-                    // Gone, or not evictable yet (re-added once registered).
-                    lru_index_.erase(top_it);
+                    // Gone, or not evictable yet (re-added once registered or
+                    // converted). When protected in registering_buckets_,
+                    // extract the std::set node directly onto BucketMetadata so
+                    // restoring it on release allocates no memory (noexcept).
+                    if (bucket_it != buckets_.end() &&
+                        !bucket_it->second->convert_pending &&
+                        registering_buckets_.count(id) != 0 &&
+                        bucket_it->second->parked_lru_node.empty()) {
+                        bucket_it->second->parked_lru_node =
+                            lru_index_.extract(top_it);
+                    } else {
+                        lru_index_.erase(top_it);
+                    }
                     continue;
                 }
                 int64_t actual_ts = bucket_it->second->last_access_ns_.load(
@@ -3968,7 +4530,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
         if (bucket_cleanup_failed) {
             cleanup_failed_count++;
         }
-        if (bucket_meta->backup) RemoveBucketBackupMarker(bucket_id);
+        if (bucket_meta->backup || bucket_meta->converted_backup) {
+            RemoveBucketBackupMarker(bucket_id);
+        }
         VLOG(1) << "Evicted bucket with id: " << bucket_id
                 << ", policy: " << bucket_backend_config_.eviction_policy;
     }
