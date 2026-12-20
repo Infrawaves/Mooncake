@@ -786,6 +786,10 @@ class FileStorage {
     // ScanPinnedBackups); held without demotion up to kBackupAllMissingHold.
     static constexpr int kBackupAllMissingHold = 3;
     int backup_scan_all_missing_streak_ = 0;
+    // Epoch the streak above belongs to. The scan thread starts a fresh streak
+    // when it observes a new epoch (failover), so the next scans get the full
+    // hold again. Owned by the backup maintenance thread, like the streak.
+    uint64_t backup_scan_all_missing_epoch_ = 0;
 
     struct BackupScanState {
         std::chrono::steady_clock::time_point next_check{};

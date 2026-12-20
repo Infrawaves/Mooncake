@@ -4342,14 +4342,20 @@ bool WaitForExistHold(const std::atomic<int64_t>& hold_until_ns) {
     return true;
 }
 
-bool ExistFound(const tl::expected<bool, ErrorCode>& r) {
-    return r.has_value() && r.value();
+// Whether a non-found existence result is worth waiting for at the end of the
+// failover hold and asking again: an explicit miss or a transient RPC failure
+// may become a hit once SSD holders finish re-registering; deterministic
+// errors (e.g. INVALID_PARAMS) and hits return along the normal path at once.
+bool ExistWaitableMiss(const tl::expected<bool, ErrorCode>& r) {
+    if (r.has_value()) return !r.value();
+    return r.error() == ErrorCode::RPC_FAIL ||
+           r.error() == ErrorCode::RPC_TIMEOUT;
 }
 }  // namespace
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     auto result = master_client_.ExistKey(key);
-    if (!ExistFound(result) && WaitForExistHold(exist_hold_until_ns_)) {
+    if (ExistWaitableMiss(result) && WaitForExistHold(exist_hold_until_ns_)) {
         result = master_client_.ExistKey(key);
     }
     return result;
@@ -4387,13 +4393,15 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     // not only the misses: a hit from before the wait may have lost its read
     // lease and been evicted. One shared end time keeps a backlog of serial
     // queries (one query thread per prefill process) from waiting more than
-    // once.
+    // once. A deterministic error (e.g. INVALID_PARAMS) does not trigger the
+    // wait by itself; if the same batch also has a real miss, the whole batch
+    // still waits and is asked again.
     if (!IsExistHoldActive(exist_hold_until_ns_)) {
         return response;
     }
     const bool any_missing =
         std::any_of(response.begin(), response.end(),
-                    [](const auto& r) { return !ExistFound(r); });
+                    [](const auto& r) { return ExistWaitableMiss(r); });
     if (any_missing && WaitForExistHold(exist_hold_until_ns_)) {
         auto retry = master_client_.BatchExistKey(keys);
         if (retry.size() == keys.size()) {

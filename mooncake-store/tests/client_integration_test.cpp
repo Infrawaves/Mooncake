@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -28,6 +29,7 @@
 #include "test_server_helpers.h"
 #include "default_config.h"
 #include "crc_checksum.h"
+#include "tenant/quota_policy_store.h"
 #include "../src/config/client_object_checksum_config.h"
 
 DEFINE_string(protocol, "tcp", "Transfer protocol: rdma|tcp");
@@ -1608,6 +1610,59 @@ TEST_F(ClientIntegrationTest, FailoverHoldAsksMissingKeysAgainAtItsEnd) {
     EXPECT_TRUE(removed.has_value()) << toString(removed.error());
     removed = test_client_->Remove(late);
     EXPECT_TRUE(removed.has_value()) << toString(removed.error());
+}
+
+// A deterministic existence error (INVALID_PARAMS from a malformed tenant ID)
+// is not a failover miss: it must return at once without consuming the hold
+// window, for both IsExist and BatchIsExist.
+TEST_F(ClientIntegrationTest, FailoverHoldSkipsDeterministicExistError) {
+    using Clock = std::chrono::steady_clock;
+    const auto policy_path =
+        std::filesystem::temp_directory_path() /
+        ("mc_failover_hold_tenant_" + std::to_string(::getpid()) + ".yaml");
+    {
+        TenantQuotaPolicySnapshot policy;
+        policy.tenant_quotas = {
+            {std::string(TenantId::kDefaultValue), 256 * 1024 * 1024}};
+        std::ofstream out(policy_path);
+        ASSERT_TRUE(out.is_open());
+        out << FormatTenantQuotaPolicyYaml(policy);
+    }
+    InProcMaster tenant_master;
+    ASSERT_TRUE(tenant_master.Start(
+        InProcMasterConfigBuilder()
+            .set_enable_multi_tenants(true)
+            .set_tenant_quota_connector_uri(policy_path.string())
+            .build()));
+    auto client_opt = Client::Create(
+        "localhost:17814", "P2PHANDSHAKE", FLAGS_protocol, std::nullopt,
+        tenant_master.master_address(), nullptr, {}, "_bad");
+    ASSERT_TRUE(client_opt.has_value());
+    auto client = client_opt.value();
+    const auto kHold = std::chrono::milliseconds(600);
+    const auto kFast = std::chrono::milliseconds(300);
+
+    // Single-key IsExist returns INVALID_PARAMS at once, not at the hold end.
+    SetExistHold(*client, kHold);
+    auto t0 = Clock::now();
+    auto one = client->IsExist("any_key");
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_FALSE(one.has_value());
+    EXPECT_EQ(one.error(), ErrorCode::INVALID_PARAMS);
+
+    // BatchIsExist likewise; reset the hold first so the window has not
+    // expired from the previous call.
+    SetExistHold(*client, kHold);
+    t0 = Clock::now();
+    auto batch = client->BatchIsExist({"k1", "k2"});
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_EQ(batch.size(), 2u);
+    for (const auto& r : batch) {
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), ErrorCode::INVALID_PARAMS);
+    }
+    std::error_code ec;
+    std::filesystem::remove(policy_path, ec);
 }
 
 TEST_F(ClientIntegrationTest, BatchIsExistOperations) {

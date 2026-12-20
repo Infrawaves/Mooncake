@@ -2956,6 +2956,13 @@ void FileStorage::ScanPinnedBackups() {
     const auto rereg = backend->GetReregState();
     if (rereg.pending) return;
     const uint64_t rereg_epoch = rereg.epoch;
+    // The scan thread observed a new failover epoch: start a fresh all-missing
+    // streak so the next scans get the full hold again (the previous epoch's
+    // streak does not carry over).
+    if (rereg_epoch != backup_scan_all_missing_epoch_) {
+        backup_scan_all_missing_epoch_ = rereg_epoch;
+        backup_scan_all_missing_streak_ = 0;
+    }
     const auto now = Clock::now();
     const auto& cfg = backup_config_;
     // Jitter +-10% so clients do not scan in lockstep.

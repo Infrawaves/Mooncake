@@ -4024,6 +4024,53 @@ TEST_F(FileStorageBackupTest, EmptyScanDoesNotResetAllMissingStreak) {
         << "empty scans reset the all-missing streak";
 }
 
+// The all-missing streak belongs to one rereg epoch: once the scan thread
+// observes a new epoch (failover), it starts a fresh streak so the next scans
+// get the full kBackupAllMissingHold protection again. Without the reset, the
+// old epoch's streak would demote on the first all-missing scan of the new
+// epoch.
+TEST_F(FileStorageBackupTest, ScanAllMissingStreakResetsOnNewEpoch) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    auto backend = Backend(storage);
+    std::vector<std::string> data;
+    WritePinnedBackupBucket(*backend, "ep_", 4, data);
+    ConfigureBackup(storage, 4);
+    RunScan(storage);  // first sighting
+
+    client->residency = BackupResidency::kMissing;
+    // Old epoch: three all-missing scans reach the hold limit.
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        client->residency_calls = 0;
+        RunScan(storage);
+        EXPECT_GT(client->residency_calls.load(), 0) << "round " << r;
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+            << "demoted while held, old epoch round " << r;
+    }
+
+    // A new epoch starts a fresh streak: the next three scans are held again
+    // and the fourth demotes.
+    const uint64_t cur = backend->GetReregState().epoch;
+    backend->BeginReregEpoch(cur + 1);
+    backend->CompleteReregEpoch(cur + 1);
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        client->residency_calls = 0;
+        RunScan(storage);
+        EXPECT_GT(client->residency_calls.load(), 0) << "round " << r;
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+            << "demoted while held, new epoch round " << r;
+    }
+    ResetScanSchedule(storage);
+    client->residency_calls = 0;
+    RunScan(storage);
+    EXPECT_GT(client->residency_calls.load(), 0);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 0u)
+        << "still pinned after the new epoch hold";
+}
+
 // A bucket's first residency check is due one scan interval after it was
 // written, not one interval after the scan that first sees it: a bucket
 // already older than the interval is checked by its first scan, a fresh one
