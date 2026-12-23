@@ -24,6 +24,8 @@ class LocalSsdTaskMailbox {
     ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit);
     std::vector<OffloadTaskItem> SetOffloadingAndTakePending(bool enabled);
     bool RemoveOffload(const TenantId& tenant_id, std::string_view key);
+    [[nodiscard]] bool HasPendingOffload(const TenantId& tenant_id,
+                                         std::string_view key) const;
 
     ErrorCode EnqueuePromotion(PromotionTaskItem task);
     std::vector<PromotionTaskItem> TakePromotions(size_t max_items);
@@ -87,6 +89,9 @@ class LocalSsdManager {
     SetOffloadingAndTakePending(const UUID& client_id, bool enabled);
     bool RemoveOffload(const UUID& client_id, const TenantId& tenant_id,
                        std::string_view key);
+    [[nodiscard]] bool HasPendingOffload(const UUID& client_id,
+                                         const TenantId& tenant_id,
+                                         std::string_view key) const;
     size_t RemoveOffloadFromAll(const TenantId& tenant_id,
                                 std::string_view key);
     bool CancelOffloadsIfAllPending(const std::vector<UUID>& client_ids,

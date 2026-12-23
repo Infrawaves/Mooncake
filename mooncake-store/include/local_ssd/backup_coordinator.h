@@ -255,7 +255,8 @@ class SsdBackupCoordinator {
     // Physical host of `client`, from its segment mount (host_id). Batches
     // from a source whose host is unknown are not placed (fail closed), and
     // candidates with an unknown host are not chosen.
-    void SetClientHost(const UUID& client, const std::string& host);
+    void SetClientHost(const UUID& client, const std::string& host,
+                       Clock::time_point now = Clock::now());
 
     // Forget a client (unregistered or offboarded): drop its queued work and
     // its pending source batch.
@@ -266,6 +267,43 @@ class SsdBackupCoordinator {
     // batches it is the source of and its host are kept.
     void RemoveBackupHolder(const UUID& client,
                             Clock::time_point now = Clock::now());
+
+    // Drain: stop placing new backup batches on `clients` and on every other
+    // client of their hosts, and move their batches not yet handed out to
+    // other clients. Batches already handed out still complete and their
+    // backups stay readable. Tracked per `job_id`: a client stays blocked
+    // until every active `job_id` that blocked it calls UnblockClients, or
+    // the client is removed (RemoveClient).
+    void BlockClients(const UUID& job_id, const std::vector<UUID>& clients,
+                      Clock::time_point now = Clock::now());
+    // Undo `job_id`'s block for `clients`. Clients not blocked by `job_id`
+    // (including ones removed and later blocked by another job) are skipped.
+    void UnblockClients(const UUID& job_id, const std::vector<UUID>& clients);
+    // Whether `client` (or its known host, or `host` if given) is blocked by
+    // any drain job.
+    [[nodiscard]] bool IsClientBlocked(const UUID& client,
+                                       const std::string& host = {}) const;
+    // Point-in-time snapshot of blocked clients/hosts and known client hosts,
+    // taken once per drain round so per-key checks need not lock mutex_.
+    struct BlockSnapshot {
+        std::unordered_set<UUID, boost::hash<UUID>> blocked_clients;
+        std::unordered_set<std::string> blocked_hosts;
+        std::unordered_map<UUID, std::string, boost::hash<UUID>> hosts;
+
+        [[nodiscard]] const std::string* HostOf(const UUID& client) const {
+            auto it = hosts.find(client);
+            return it == hosts.end() ? nullptr : &it->second;
+        }
+        [[nodiscard]] bool IsBlocked(const UUID& client,
+                                     const std::string* host = nullptr) const {
+            if (blocked_clients.empty()) return false;
+            if (blocked_clients.contains(client)) return true;
+            const std::string* h =
+                (host != nullptr && !host->empty()) ? host : HostOf(client);
+            return h != nullptr && !h->empty() && blocked_hosts.contains(*h);
+        }
+    };
+    [[nodiscard]] BlockSnapshot SnapshotBlocked() const;
 
     [[nodiscard]] Stats GetStats() const;
 
@@ -500,6 +538,25 @@ class SsdBackupCoordinator {
     uint64_t WaitingBytesLocked() const;
     // GetHost for a caller holding mutex_.
     std::string HostOfLocked(const UUID& client) const;
+    // Clients blocked by BlockClients: active drain job IDs holding a block
+    // on the client, and its latest known host (empty: block the client only).
+    struct BlockedClient {
+        std::unordered_set<UUID, boost::hash<UUID>> jobs;
+        std::string host;
+    };
+    std::unordered_map<UUID, BlockedClient, boost::hash<UUID>> blocked_clients_
+        GUARDED_BY(mutex_);
+    // Whether `id` (on `host`) must not take new batches: blocked itself or
+    // on the host of a blocked client.
+    bool BlockedLocked(const UUID& id, const std::string& host) const;
+    // Expire stale reservations/waiting batches once, then requeue every
+    // undelivered queued batch sitting on a blocked candidate.
+    void RequeueBlockedCandidatesLocked(Clock::time_point now);
+    // Keep `blocked_clients_` and queued batches consistent after `client`'s
+    // host changed from `old_host` to `new_host`.
+    void SyncBlockedHostLocked(const UUID& client, const std::string& old_host,
+                               const std::string& new_host,
+                               Clock::time_point now);
     // Drop empty PendingSource entries that are no longer referenced by any
     // undelivered queued batch, bounding sources_ growth across cross-node
     // promotions and client churn.

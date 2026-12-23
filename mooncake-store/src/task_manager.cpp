@@ -12,6 +12,15 @@ std::optional<Task> ScopedTaskReadAccess::find_task_by_id(
     return std::nullopt;
 }
 
+std::optional<TaskStatus> ScopedTaskReadAccess::find_task_status(
+    const UUID& task_id) const {
+    auto it = manager_->all_tasks_.find(task_id);
+    if (it == manager_->all_tasks_.end()) {
+        return std::nullopt;
+    }
+    return it->second.status;
+}
+
 ScopedTaskReadAccess::task_iterator ScopedTaskReadAccess::begin() const {
     return manager_->all_tasks_.cbegin();
 }

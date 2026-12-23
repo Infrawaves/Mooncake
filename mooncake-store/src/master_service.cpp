@@ -142,6 +142,20 @@ int64_t BackupVersionOf(const ObjectMetadata& metadata) {
         .count();
 }
 
+// Releases an object's active offloading_task and its source replica refcnt.
+// Returns true when the settled task requested post-settle re-protection relay.
+bool FinishOffloadTaskLocked(ObjectMetadata& metadata,
+                             route::ObjectState& state) {
+    auto& task = state.offloading_task;
+    if (!task) return false;
+    const bool relay = task->reprotect_on_settle;
+    if (auto* source = metadata.GetReplicaByID(task->source_id)) {
+        source->dec_refcnt();
+    }
+    task.reset();
+    return relay;
+}
+
 }  // namespace
 
 // Defined unconditionally (CreateNofRuntime() exists in every build and
@@ -8609,14 +8623,15 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
             MakeObjectIdentity(task.key, TenantId(task.tenant_id));
         MetadataAccessorRW accessor(this, object_id);
         if (accessor.Exists()) {
-            auto& offloading_task = accessor.GetState().offloading_task;
-            if (offloading_task) {
-                auto source =
-                    accessor.Get().GetReplicaByID(offloading_task->source_id);
-                if (source) {
-                    source->dec_refcnt();
+            const auto& offloading_task = accessor.GetState().offloading_task;
+            if (offloading_task &&
+                (offloading_task->mirror_clients.empty() ||
+                 offloading_task->HasMirrorClient(client_id))) {
+                if (FinishOffloadTaskLocked(accessor.Get(),
+                                            accessor.GetState())) {
+                    RelayReprotectOnSettleLocked(object_id, accessor.Get(),
+                                                 accessor.GetState());
                 }
-                offloading_task.reset();
             }
         }
     }
@@ -8700,16 +8715,23 @@ auto MasterService::NotifyOffloadSuccess(
                 master_state_mutex_);
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
-                auto& offloading_task = accessor.GetState().offloading_task;
-                if (offloading_task) {
-                    auto source = accessor.Get().GetReplicaByID(
-                        offloading_task->source_id);
-                    if (source != nullptr) {
-                        source->dec_refcnt();
-                    }
-                    offloading_task.reset();
+                const auto& offloading_task =
+                    accessor.GetState().offloading_task;
+                if (offloading_task &&
+                    offloading_task->AcceptsCompletion(client_id) &&
+                    (!offloading_task->replace_primary ||
+                     !local_ssd_manager_.HasPendingOffload(
+                         client_id, request_object_id.tenant_id,
+                         request_object_id.user_key))) {
+                    const bool relay = FinishOffloadTaskLocked(
+                        accessor.Get(), accessor.GetState());
                     MasterMetricManager::instance().inc_offload_failed(
                         UuidToString(client_id));
+                    if (relay) {
+                        RelayReprotectOnSettleLocked(request_object_id,
+                                                     accessor.Get(),
+                                                     accessor.GetState());
+                    }
                 }
             }
             continue;
@@ -8752,16 +8774,74 @@ auto MasterService::NotifyOffloadSuccess(
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
 
+                const auto add_primary = [&] {
+                    std::vector<Replica> replicas;
+                    replicas.emplace_back(std::move(replica));
+                    obj_metadata.AddReplicas(std::move(replicas));
+                    SyncCacheTotalAccounting(obj_metadata);
+                    MasterMetricManager::instance().inc_offload_completed(
+                        UuidToString(client_id));
+                    added_new_local_disk_replica = true;
+                };
+
+                const auto size_matches = [&] {
+                    return metadata.data_size > 0 &&
+                           static_cast<uint64_t>(metadata.data_size) ==
+                               obj_metadata.TotalLength();
+                };
+
                 // Existing orphan objects can only bypass tenant registration
                 // for a master-admitted offload completion. Without this task
                 // marker, fall through to the regular registration check.
-                if (offloading_task) {
-                    auto source =
-                        obj_metadata.GetReplicaByID(offloading_task->source_id);
-                    if (source != nullptr) {
-                        source->dec_refcnt();
+                if (offloading_task && offloading_task->replace_primary) {
+                    // Never fall through to AddReplicaForRetainedClient for a
+                    // replacement task: unrelated clients, pending-mailbox
+                    // ScanMeta reports, size-mismatched reports, and rejected
+                    // replacements must stop here without corrupting primary.
+                    handled_existing_object = true;
+                    if (offloading_task->HasMirrorClient(client_id) &&
+                        size_matches() &&
+                        !local_ssd_manager_.HasPendingOffload(
+                            client_id, request_object_id.tenant_id,
+                            request_object_id.user_key)) {
+                        const bool relay = FinishOffloadTaskLocked(
+                            obj_metadata, accessor.GetState());
+                        if (!segment_mounted) {
+                            refused_unmounted = true;
+                        } else if (record->IsServing() &&
+                                   !ssd_backup_.IsClientBlocked(client_id) &&
+                                   !HasHealthyPrimarySsdLocked(obj_metadata,
+                                                               client_id)) {
+                            EraseReplicasWithCacheTotalAccounting(
+                                obj_metadata, [&client_id](const Replica& r) {
+                                    return r.is_local_disk_replica() ||
+                                           (r.is_local_disk_backup_replica() &&
+                                            r.get_local_disk_client_id() ==
+                                                client_id);
+                                });
+                            add_primary();
+                            SyncKvObjectState(
+                                request_object_id.user_key, obj_metadata,
+                                request_object_id.tenant_id, previous_kv_media);
+                        }
+                        if (relay) {
+                            RelayReprotectOnSettleLocked(request_object_id,
+                                                         obj_metadata,
+                                                         accessor.GetState());
+                        }
                     }
-                    offloading_task.reset();
+                } else if (offloading_task &&
+                           (!offloading_task->AcceptsCompletion(client_id) ||
+                            (offloading_task->reprotect_on_settle &&
+                             !size_matches()))) {
+                    // An in-flight offload marked reprotect_on_settle is
+                    // waiting on a size-matched completion from its original
+                    // mirror client(s); ignore unrelated or mismatched reports
+                    // without settling or falling through.
+                    handled_existing_object = true;
+                } else if (offloading_task) {
+                    const bool relay = FinishOffloadTaskLocked(
+                        obj_metadata, accessor.GetState());
 
                     if (!segment_mounted) {
                         // The offload bookkeeping above still ran; only the
@@ -8769,13 +8849,7 @@ auto MasterService::NotifyOffloadSuccess(
                         refused_unmounted = true;
                     } else if (!obj_metadata.HasReplica(
                                    &Replica::fn_is_local_disk_replica)) {
-                        std::vector<Replica> replicas;
-                        replicas.emplace_back(std::move(replica));
-                        obj_metadata.AddReplicas(std::move(replicas));
-                        SyncCacheTotalAccounting(obj_metadata);
-                        MasterMetricManager::instance().inc_offload_completed(
-                            UuidToString(client_id));
-                        added_new_local_disk_replica = true;
+                        add_primary();
                     } else {
                         obj_metadata.VisitReplicas(
                             [client_id](const Replica& rep) {
@@ -8803,6 +8877,11 @@ auto MasterService::NotifyOffloadSuccess(
                     SyncKvObjectState(request_object_id.user_key, obj_metadata,
                                       request_object_id.tenant_id,
                                       previous_kv_media);
+                    if (relay) {
+                        RelayReprotectOnSettleLocked(request_object_id,
+                                                     obj_metadata,
+                                                     accessor.GetState());
+                    }
                 }
             }
         }
@@ -8857,8 +8936,8 @@ auto MasterService::NotifyOffloadSuccess(
 void MasterService::ReprotectAfterBackupPromotion(
     const ObjectIdentity& object_id, ObjectMetadata& metadata,
     route::ObjectState& state, Replica& memory_replica) {
-    if (!ssd_backup_.Enabled() || !enable_offload_ || offload_on_evict_ ||
-        !memory_replica.is_memory_replica() || !memory_replica.is_completed() ||
+    if (!SsdReprotectionEnabled() || !memory_replica.is_memory_replica() ||
+        !memory_replica.is_completed() ||
         metadata.HasReplica(&Replica::fn_is_local_disk_replica)) {
         return;
     }
@@ -8980,9 +9059,14 @@ void MasterService::QueueBackupFromDram(const ObjectIdentity& object_id,
 
 auto MasterService::ReconcileBackup(const ObjectIdentity& object_id,
                                     const ObjectMetadata& metadata,
-                                    bool refresh_kept) -> BackupReconcile {
-    const auto dram = CurrentDramPlacement(metadata);
-    if (!dram) return BackupReconcile::kNoDramCopy;
+                                    bool refresh_kept,
+                                    const DramPlacement* dram_hint)
+    -> BackupReconcile {
+    const auto resolved =
+        dram_hint == nullptr ? CurrentDramPlacement(metadata) : std::nullopt;
+    const DramPlacement* dram =
+        dram_hint != nullptr ? dram_hint : (resolved ? &*resolved : nullptr);
+    if (dram == nullptr) return BackupReconcile::kNoDramCopy;
     if (const Replica* backup = OffHostBackup(metadata, *dram)) {
         if (refresh_kept) {
             ssd_backup_.EnqueueRefresh(
@@ -9006,8 +9090,8 @@ std::optional<UUID> MasterService::MemoryReplicaOwner(const Replica& replica) {
 void MasterService::RearmBackupAfterPrimaryPromotion(
     const ObjectIdentity& object_id, const ObjectMetadata& metadata,
     const Replica& memory_replica) {
-    if (!ssd_backup_.Enabled() || !enable_offload_ || offload_on_evict_ ||
-        !memory_replica.is_memory_replica() || !memory_replica.is_completed()) {
+    if (!SsdReprotectionEnabled() || !memory_replica.is_memory_replica() ||
+        !memory_replica.is_completed()) {
         return;
     }
     // Only a promotion from the primary SSD copy (from a backup, see
@@ -11037,13 +11121,12 @@ void MasterService::DiscardExpiredProcessingReplicas(
         if (ttl > now) {
             continue;
         }
-        auto source = accessor.Get().GetReplicaByID(task->source_id);
-        if (source != nullptr) {
-            source->dec_refcnt();
-        }
         LOG(WARNING) << "Offloading task expired for key: " << key
                      << " tenant=" << tenant_id;
-        task.reset();
+        if (FinishOffloadTaskLocked(accessor.Get(), accessor.GetState())) {
+            RelayReprotectOnSettleLocked(ObjectIdentity{tenant_id, key},
+                                         accessor.Get(), accessor.GetState());
+        }
     }
 
     for (const auto& key : keys) {
@@ -12045,6 +12128,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
     // segment this job has marked DRAINING without also seeing the job.
     std::lock_guard<std::mutex> lock(job_mutex_);
     std::vector<std::string> draining_segments;
+    std::vector<UUID> owners;
     {
         ScopedSegmentAccess segment_access =
             segment_manager_.getSegmentAccess();
@@ -12055,6 +12139,15 @@ tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
 
         draining_segments.reserve(request.segments.size());
         for (const auto& segment_name : request.segments) {
+            // The owner of the registration indexed under this name, the
+            // one marked DRAINING below.
+            UUID owner;
+            if (segment_access.GetClientIdBySegmentName(segment_name, owner) ==
+                    ErrorCode::OK &&
+                std::find(owners.begin(), owners.end(), owner) ==
+                    owners.end()) {
+                owners.push_back(owner);
+            }
             auto err = segment_access.SetSegmentStatusByName(
                 segment_name, SegmentStatus::DRAINING);
             if (err != ErrorCode::OK) {
@@ -12075,6 +12168,10 @@ tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
     job->last_updated_at = job->created_at;
     job->status = JobStatus::CREATED;
     job->message = "Drain job created";
+    job->backup_blocked_clients = owners;
+    // Stop sending new SSD backups to the departing clients (and their
+    // hosts); undone on cancel or failure, kept once the job succeeds.
+    ssd_backup_.BlockClients(job->id, owners);
     drain_jobs_.emplace(job->id, job);
     return job->id;
 }
@@ -12127,6 +12224,7 @@ tl::expected<void, ErrorCode> MasterService::CancelDrainJob(
     }
 
     std::vector<std::string> segments_to_restore;
+    std::vector<UUID> blocked_clients;
     {
         std::lock_guard<std::mutex> job_lock(job->mutex);
         if (job->status == JobStatus::SUCCEEDED ||
@@ -12140,6 +12238,7 @@ tl::expected<void, ErrorCode> MasterService::CancelDrainJob(
         job->last_updated_at = std::chrono::system_clock::now();
         job->message = "Drain job canceled";
         segments_to_restore = job->request.segments;
+        blocked_clients = job->backup_blocked_clients;
     }
 
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
@@ -12152,6 +12251,7 @@ tl::expected<void, ErrorCode> MasterService::CancelDrainJob(
                                                         SegmentStatus::OK);
         }
     }
+    ssd_backup_.UnblockClients(job_id, blocked_clients);
     return {};
 }
 
@@ -12164,7 +12264,9 @@ std::string MasterService::MakeDrainUnitKey(
 
 std::optional<std::string> MasterService::SelectDrainTargetForKey(
     const ObjectMetadata& metadata, const std::string& source_segment,
-    const std::vector<std::string>& requested_targets) {
+    const std::vector<std::string>& requested_targets,
+    const SsdBackupCoordinator::BlockSnapshot* backup_blocks,
+    DrainTargetMode mode) {
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     std::vector<std::string> candidate_segments = requested_targets;
     if (candidate_segments.empty()) {
@@ -12174,9 +12276,26 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
         }
     }
 
+    std::optional<UUID> backup_holder;
+    const std::string* backup_host = nullptr;
+    if (backup_blocks != nullptr &&
+        mode == DrainTargetMode::kPreferOffBackupHost) {
+        metadata.VisitReplicas(
+            &Replica::fn_is_local_disk_backup_replica, [&](const Replica& r) {
+                if (!backup_holder && IsReplicaReadable(r)) {
+                    backup_holder = r.get_local_disk_client_id();
+                }
+            });
+        if (backup_holder) backup_host = backup_blocks->HostOf(*backup_holder);
+    }
+
+    const size_t required_bytes = backup_holder ? metadata.TotalLength() : 0;
     const auto existing_segments = metadata.GetReplicaSegmentNames();
     double best_util = std::numeric_limits<double>::max();
     std::optional<std::string> best_target;
+    bool fallback_has_room = false;
+    double fallback_util = std::numeric_limits<double>::max();
+    std::optional<std::string> fallback_target;
     for (const auto& candidate : candidate_segments) {
         if (candidate == source_segment) {
             continue;
@@ -12188,44 +12307,222 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
         if (!segment_access.IsSegmentAllocatable(candidate)) {
             continue;
         }
+        bool conflicts_with_backup = false;
+        if (backup_blocks != nullptr) {
+            UUID candidate_client;
+            if (segment_access.GetClientIdBySegmentName(
+                    candidate, candidate_client) == ErrorCode::OK) {
+                if (backup_blocks->IsBlocked(candidate_client)) continue;
+                if (backup_holder) {
+                    const std::string* cand_host =
+                        backup_blocks->HostOf(candidate_client);
+                    conflicts_with_backup =
+                        candidate_client == *backup_holder ||
+                        (backup_host != nullptr && !backup_host->empty() &&
+                         cand_host != nullptr && *cand_host == *backup_host);
+                }
+            }
+        }
         size_t used = 0, capacity = 0;
         if (segment_access.QuerySegments(candidate, used, capacity) !=
                 ErrorCode::OK ||
             capacity == 0) {
             continue;
         }
+        if (mode == DrainTargetMode::kExistenceOnly) {
+            return candidate;
+        }
         const double util =
             static_cast<double>(used) / static_cast<double>(capacity);
-        if (util < best_util) {
+        const bool insufficient_room =
+            backup_holder &&
+            (used > capacity || required_bytes > capacity - used);
+        if (conflicts_with_backup || insufficient_room) {
+            const bool cand_has_room = !insufficient_room;
+            if ((cand_has_room && !fallback_has_room) ||
+                (cand_has_room == fallback_has_room && util < fallback_util)) {
+                fallback_has_room = cand_has_room;
+                fallback_util = util;
+                fallback_target = candidate;
+            }
+        } else if (util < best_util) {
             best_util = util;
             best_target = candidate;
         }
     }
-    return best_target;
+    return best_target.has_value() ? best_target : fallback_target;
 }
 
-void MasterService::RefreshDrainJobTasks(DrainJob& job) {
+bool MasterService::HasHealthyPrimarySsdLocked(
+    const ObjectMetadata& metadata, const UUID& candidate_client,
+    const SsdBackupCoordinator::BlockSnapshot* blocks) const {
+    for (const auto& r : metadata.GetAllReplicas()) {
+        if (!r.is_local_disk_replica() ||
+            (!r.is_completed() && !r.is_processing()) ||
+            OwnerIsTerminallyOffline(r)) {
+            continue;
+        }
+        const auto owner = r.get_local_disk_client_id();
+        if (!owner || *owner == candidate_client ||
+            !(blocks != nullptr ? blocks->IsBlocked(*owner)
+                                : ssd_backup_.IsClientBlocked(*owner))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MasterService::RelayReprotectOnSettleLocked(
+    const ObjectIdentity& object_id, ObjectMetadata& metadata,
+    route::ObjectState& state) {
+    if (const auto dram = CurrentDramPlacement(metadata)) {
+        TryEnqueueReplacementPrimaryOffloadLocked(object_id, metadata, state,
+                                                  *dram);
+    }
+}
+
+void MasterService::TryEnqueueReplacementPrimaryOffloadLocked(
+    const ObjectIdentity& object_id, ObjectMetadata& metadata,
+    route::ObjectState& state, const DramPlacement& dram,
+    const SsdBackupCoordinator::BlockSnapshot* blocks) {
+    if (!SsdReprotectionEnabled()) {
+        return;
+    }
+    const bool dram_blocked =
+        blocks != nullptr
+            ? blocks->IsBlocked(dram.client_id, &dram.host_id)
+            : ssd_backup_.IsClientBlocked(dram.client_id, dram.host_id);
+    if (dram_blocked ||
+        HasHealthyPrimarySsdLocked(metadata, dram.client_id, blocks)) {
+        return;
+    }
+    if (state.offloading_task) {
+        if (metadata.GetReplicaByID(state.offloading_task->source_id) !=
+            nullptr) {
+            return;
+        }
+        if (!CancelQueuedOffloadTask(metadata, state, object_id)) {
+            const bool any_mirror_mounted =
+                std::any_of(state.offloading_task->mirror_clients.begin(),
+                            state.offloading_task->mirror_clients.end(),
+                            [this](const UUID& mirror) {
+                                return HasMountedLocalDiskSegment(mirror);
+                            });
+            if (any_mirror_mounted) {
+                // The old offload is already in flight on the departing source;
+                // keep the marker so UpsertStart stays rejected, and hand off
+                // replacement offload once this task settles.
+                state.offloading_task->reprotect_on_settle = true;
+                return;
+            }
+            // All original offload clients have already unregistered their SSD;
+            // no late registration can land, so clear the dead marker now.
+            state.offloading_task.reset();
+        }
+    }
+
+    auto* dram_replica = metadata.GetFirstReplica([&](const Replica& r) {
+        return r.is_memory_replica() && IsReplicaReadable(r) &&
+               MemoryReplicaOwner(r) == dram.client_id;
+    });
+    if (dram_replica != nullptr) {
+        std::vector<UUID> mirror_clients;
+        if (PushOffloadingQueue(object_id, *dram_replica, &mirror_clients)) {
+            dram_replica->inc_refcnt();
+            state.offloading_task = OffloadingTask{
+                dram_replica->id(), std::chrono::system_clock::now(),
+                std::move(mirror_clients),
+                /*replace_primary=*/true};
+        }
+    }
+}
+
+void MasterService::ReprotectAfterDrainMoves(
+    const std::vector<CompletedDrainMove>& moves) {
+    if (moves.empty() || !SsdReprotectionEnabled()) {
+        return;
+    }
+    const auto blocks = ssd_backup_.SnapshotBlocked();
+    for (const auto& moved : moves) {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        const ObjectIdentity object_id{moved.tenant_id, moved.key};
+        MetadataAccessorRW accessor(this, object_id);
+        if (!accessor.IsPublished()) continue;
+        auto& metadata = accessor.Get();
+        const bool needs_verify = !moved.target_segment.empty();
+        if ((needs_verify && moved.expected_version == 0) ||
+            (moved.expected_version != 0 &&
+             BackupVersionOf(metadata) != moved.expected_version)) {
+            continue;
+        }
+        if (needs_verify) {
+            bool source_exists = false;
+            bool target_readable = false;
+            metadata.VisitReplicas(
+                &Replica::fn_is_memory_replica, [&](const Replica& r) {
+                    const AllocatedBuffer* buf = r.get_memory_buffer();
+                    if (buf == nullptr || !buf->isAllocatorValid()) return;
+                    const std::string seg = buf->getSegmentName();
+                    if (seg == moved.source_segment) source_exists = true;
+                    if (seg == moved.target_segment && IsReplicaReadable(r)) {
+                        target_readable = true;
+                    }
+                });
+            if (source_exists || !target_readable) continue;
+            VLOG(1) << "drain_move_reprotect_after_failed_task"
+                    << ", key=" << moved.key
+                    << ", source=" << moved.source_segment
+                    << ", target=" << moved.target_segment;
+        }
+        const auto dram = CurrentDramPlacement(metadata);
+        if (!dram) continue;
+
+        // Keep a primary SSD on a healthy node; offload a replacement when
+        // none exists or the existing one is on a blocked/offline client.
+        TryEnqueueReplacementPrimaryOffloadLocked(
+            object_id, metadata, accessor.GetState(), *dram, &blocks);
+
+        (void)ReconcileBackup(object_id, metadata, /*refresh_kept=*/false,
+                              &*dram);
+    }
+}
+
+std::vector<MasterService::CompletedDrainMove>
+MasterService::RefreshDrainJobTasks(DrainJob& job) {
     auto read_access = task_manager_.get_read_access();
     std::vector<UUID> finished_task_ids;
     finished_task_ids.reserve(job.active_tasks.size());
+    std::vector<CompletedDrainMove> moves;
+    const bool track_reprotect = SsdReprotectionEnabled();
+    const auto track_uncertain = [&](const ActiveDrainTask& task) {
+        if (track_reprotect) {
+            moves.push_back({task.tenant_id, task.key, task.expected_version,
+                             task.source_segment, task.target_segment});
+        }
+    };
 
     for (const auto& [task_id, active_task] : job.active_tasks) {
-        auto task_opt = read_access.find_task_by_id(task_id);
-        if (!task_opt.has_value()) {
+        const auto status = read_access.find_task_status(task_id);
+        if (!status.has_value()) {
             finished_task_ids.push_back(task_id);
             job.failed_units++;
             job.terminal_failed_unit_keys.insert(active_task.unit_key);
+            track_uncertain(active_task);
             continue;
         }
-        if (!task_opt->is_finished()) {
+        if (!is_finished_status(*status)) {
             continue;
         }
 
         finished_task_ids.push_back(task_id);
-        if (task_opt->status == TaskStatus::SUCCESS) {
+        if (*status == TaskStatus::SUCCESS) {
             job.succeeded_units++;
             job.migrated_bytes += active_task.bytes;
             job.completed_unit_keys.insert(active_task.unit_key);
+            if (track_reprotect) {
+                moves.push_back({active_task.tenant_id, active_task.key,
+                                 active_task.expected_version});
+            }
         } else {
             job.failed_units++;
             auto& retry_count = job.retry_counts[active_task.unit_key];
@@ -12233,12 +12530,14 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
             if (retry_count >= kMaxDrainUnitRetries) {
                 job.terminal_failed_unit_keys.insert(active_task.unit_key);
             }
+            track_uncertain(active_task);
         }
     }
 
     for (const auto& task_id : finished_task_ids) {
         job.active_tasks.erase(task_id);
     }
+    return moves;
 }
 
 void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
@@ -12253,21 +12552,17 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         return;
     }
 
-    struct DrainPlan {
-        TenantId tenant_id;
-        std::string key;
-        std::string source_segment;
-        std::string target_segment;
-        size_t bytes;
-        std::string unit_key;
-    };
-
-    const size_t slots = max_concurrency - job.active_tasks.size();
-    std::vector<DrainPlan> plans;
-    plans.reserve(slots);
+    const size_t initial_slots = max_concurrency - job.active_tasks.size();
+    std::vector<ActiveDrainTask> plans;
+    plans.reserve(max_concurrency);
     std::unordered_set<std::string> active_unit_keys;
     for (const auto& [_, task] : job.active_tasks) {
         active_unit_keys.insert(task.unit_key);
+    }
+
+    std::optional<SsdBackupCoordinator::BlockSnapshot> backup_blocks;
+    if (ssd_backup_.Enabled()) {
+        backup_blocks = ssd_backup_.SnapshotBlocked();
     }
 
     std::unordered_set<std::string> blocked_unit_keys;
@@ -12302,20 +12597,19 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
                     continue;
                 }
                 const auto& metadata = accessor.Get();
+                const auto replica_segments = metadata.GetReplicaSegmentNames();
                 for (const auto& source_segment : job.request.segments) {
+                    if (std::find(replica_segments.begin(),
+                                  replica_segments.end(),
+                                  source_segment) == replica_segments.end()) {
+                        continue;
+                    }
+
                     const auto unit_key =
                         MakeDrainUnitKey(tenant_id, key, source_segment);
                     if (job.completed_unit_keys.contains(unit_key) ||
                         active_unit_keys.contains(unit_key) ||
                         job.terminal_failed_unit_keys.contains(unit_key)) {
-                        continue;
-                    }
-
-                    const auto replica_segments =
-                        metadata.GetReplicaSegmentNames();
-                    if (std::find(replica_segments.begin(),
-                                  replica_segments.end(),
-                                  source_segment) == replica_segments.end()) {
                         continue;
                     }
 
@@ -12347,17 +12641,31 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
                         continue;
                     }
 
+                    // Only the first attempt of a key planned in this round
+                    // prefers a different host from the backup; once
+                    // max_concurrency candidates are collected we only check
+                    // whether any non-draining target exists to keep
+                    // blocked_units accurate.
+                    const bool can_schedule = plans.size() < max_concurrency;
+                    auto mode = DrainTargetMode::kLowestUtilization;
+                    if (!can_schedule) {
+                        mode = DrainTargetMode::kExistenceOnly;
+                    } else if (backup_blocks &&
+                               !job.retry_counts.contains(unit_key)) {
+                        mode = DrainTargetMode::kPreferOffBackupHost;
+                    }
                     auto target = SelectDrainTargetForKey(
-                        metadata, source_segment, job.request.target_segments);
+                        metadata, source_segment, job.request.target_segments,
+                        backup_blocks ? &*backup_blocks : nullptr, mode);
                     if (!target.has_value()) {
                         blocked_unit_keys.insert(unit_key);
                         continue;
                     }
 
-                    if (plans.size() < slots) {
+                    if (can_schedule) {
                         plans.push_back({tenant_id, key, source_segment,
                                          *target, metadata.TotalLength(),
-                                         unit_key});
+                                         unit_key, BackupVersionOf(metadata)});
                     }
                 }
             }
@@ -12366,23 +12674,28 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
 
     job.blocked_units = blocked_unit_keys.size();
 
-    for (const auto& plan : plans) {
+    if (plans.size() > initial_slots) {
+        const auto completed_moves = RefreshDrainJobTasks(job);
+        ReprotectAfterDrainMoves(completed_moves);
+        const size_t available_slots =
+            max_concurrency - job.active_tasks.size();
+        if (plans.size() > available_slots) {
+            plans.resize(available_slots);
+        }
+    }
+
+    for (auto& plan : plans) {
         auto task_id = CreateMoveTask(plan.key, plan.tenant_id,
                                       plan.source_segment, plan.target_segment);
         if (task_id.has_value()) {
-            ActiveDrainTask active_task;
-            active_task.task_id = task_id.value();
-            active_task.tenant_id = plan.tenant_id;
-            active_task.key = plan.key;
-            active_task.source_segment = plan.source_segment;
-            active_task.target_segment = plan.target_segment;
-            active_task.bytes = plan.bytes;
-            active_task.unit_key = plan.unit_key;
-            job.active_tasks.emplace(task_id.value(), std::move(active_task));
+            job.active_tasks.emplace(task_id.value(), std::move(plan));
         } else if (task_id.error() == ErrorCode::NO_AVAILABLE_HANDLE ||
                    task_id.error() ==
                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
                    task_id.error() == ErrorCode::OBJECT_HAS_REPLICATION_TASK) {
+            // A failed submission also drops the preference, without
+            // consuming a retry for a transient scheduling failure.
+            if (backup_blocks) job.retry_counts.try_emplace(plan.unit_key, 0);
             job.blocked_units++;
         } else {
             job.failed_units++;
@@ -12469,6 +12782,7 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
         }
     }
 
+    ssd_backup_.UnblockClients(job.id, job.backup_blocked_clients);
     job.status = JobStatus::FAILED;
     job.last_updated_at = std::chrono::system_clock::now();
     job.message = "Drain job failed: unrecoverable units remain";
@@ -12495,7 +12809,8 @@ void MasterService::ProcessDrainJobs() {
             job->status == JobStatus::CANCELED) {
             continue;
         }
-        RefreshDrainJobTasks(*job);
+        const auto refresh_moves = RefreshDrainJobTasks(*job);
+        ReprotectAfterDrainMoves(refresh_moves);
         if (MaybeCompleteDrainJob(*job)) {
             continue;
         }
