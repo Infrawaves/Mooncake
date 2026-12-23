@@ -2810,6 +2810,10 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                     *capacity);
                 quota_recompute_needed = true;
             }
+            if (SsdReprotectionEnabled() && job.liveness &&
+                !job.liveness->ShouldRetainResources()) {
+                RelayOffloadsForOfflineClient(job.client_id);
+            }
             job.local_ssd_unregistered = true;
         }
 
@@ -12171,7 +12175,19 @@ tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
     job->backup_blocked_clients = owners;
     // Stop sending new SSD backups to the departing clients (and their
     // hosts); undone on cancel or failure, kept once the job succeeds.
-    ssd_backup_.BlockClients(job->id, owners);
+    if (ssd_backup_.Enabled()) {
+        ssd_backup_.BlockClients(job->id, owners);
+        // If a client finished offboarding (and RemoveClient) between
+        // resolving owners above and BlockClients, drop the stale block entry
+        // for this job without disturbing other active jobs.
+        for (const auto& owner : owners) {
+            const auto record = FindClientRecord(owner);
+            if (!record || (!record->ShouldRetainResources() &&
+                            ssd_backup_.GetHost(owner).empty())) {
+                ssd_backup_.UnblockClients(job->id, {owner});
+            }
+        }
+    }
     drain_jobs_.emplace(job->id, job);
     return job->id;
 }
@@ -12379,6 +12395,43 @@ void MasterService::RelayReprotectOnSettleLocked(
         TryEnqueueReplacementPrimaryOffloadLocked(object_id, metadata, state,
                                                   *dram);
     }
+}
+
+void MasterService::RelayOffloadsForOfflineClient(const UUID& client_id) {
+    const auto matches = [&](const route::ObjectState& state) {
+        const auto& task = state.offloading_task;
+        return task && task->reprotect_on_settle &&
+               !task->mirror_clients.empty() &&
+               std::all_of(task->mirror_clients.begin(),
+                           task->mirror_clients.end(),
+                           [&](const UUID& id) { return id == client_id; });
+    };
+
+    VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
+        for (const auto& key : ns.InFlightKeys()) {
+            auto read = ns.objects.Read(key);
+            if (!read || !matches(read->state())) {
+                continue;
+            }
+            const auto ref = read->ref();
+            read.reset();
+
+            auto write = ns.objects.Write(ref);
+            if (!write || !matches(write->state())) {
+                continue;
+            }
+            auto& metadata = write->metadata();
+            auto& state = write->state();
+            if (metadata.GetReplicaByID(state.offloading_task->source_id) !=
+                nullptr) {
+                continue;
+            }
+            if (FinishOffloadTaskLocked(metadata, state)) {
+                RelayReprotectOnSettleLocked(ObjectIdentity{tenant_id, key},
+                                             metadata, state);
+            }
+        }
+    });
 }
 
 void MasterService::TryEnqueueReplacementPrimaryOffloadLocked(

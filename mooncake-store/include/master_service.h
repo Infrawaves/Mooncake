@@ -2464,6 +2464,7 @@ class MasterService {
     void RelayReprotectOnSettleLocked(const ObjectIdentity& object_id,
                                       ObjectMetadata& metadata,
                                       route::ObjectState& state);
+    void RelayOffloadsForOfflineClient(const UUID& client_id);
     void ReprotectAfterDrainMoves(const std::vector<CompletedDrainMove>& moves);
     void ScheduleDrainJobTasks(DrainJob& job);
     bool MaybeCompleteDrainJob(DrainJob& job);

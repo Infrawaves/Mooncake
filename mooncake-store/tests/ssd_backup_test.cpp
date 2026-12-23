@@ -9816,4 +9816,184 @@ INSTANTIATE_TEST_SUITE_P(CompletedDuringScan,
                          SsdBackupDrainSecondaryRefreshTest,
                          ::testing::Values(0u, 1u, 2u, 3u));
 
+class SsdBackupDrainOfflineRelayTest
+    : public SsdBackupDrainMoveTest,
+      public ::testing::WithParamInterface<bool> {};
+
+// P1: When the sole mirror client of a reprotect_on_settle offload enters
+// terminal OFFLINE and runs offboarding cleanup (either directly or after a
+// prior UnmountLocalDiskSegment), the orphaned task settles and relays a
+// replacement primary SSD offload to the new DRAM owner without waiting for
+// TTL.
+TEST_P(SsdBackupDrainOfflineRelayTest,
+       OfflineOffboardingRelaysReprotectWithoutWaitingForTtl) {
+    const bool unmount_ssd_first = GetParam();
+
+    FillC();
+    PutOn(a_, "k_off_relay");
+    auto a_inflight = PollOffload(a_);
+    ASSERT_EQ(a_inflight.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    if (unmount_ssd_first) {
+        // Unmounting A's local SSD alone while A is still online must NOT
+        // settle or relay early.
+        ASSERT_TRUE(service_->UnmountLocalDiskSegment(a_).has_value());
+        EXPECT_TRUE(PollOffload(c_).empty());
+    }
+
+    // SUSPECTED must keep the old task and preserve Upsert protection.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::SUSPECTED);
+    EXPECT_TRUE(PollOffload(c_).empty());
+    ReplicateConfig upsert_cfg;
+    upsert_cfg.replica_num = 1;
+    auto upsert_res = service_->UpsertStart(
+        c_, "k_off_relay", TenantId::Default(), 1024, upsert_cfg);
+    ASSERT_FALSE(upsert_res.has_value());
+    EXPECT_EQ(upsert_res.error(), ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+
+    // Once A transitions to terminal OFFLINE and runs offboarding, C receives
+    // exactly one replacement primary offload immediately without TTL expiry.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::OFFLINE);
+    ClientOffboardingJob off_job;
+    off_job.client_id = a_;
+    off_job.liveness = MasterServiceTestPeer(*service_).FindClientRecord(a_);
+    ASSERT_NE(off_job.liveness, nullptr);
+    ASSERT_EQ(off_job.liveness->state(), ClientLivenessState::OFFLINE);
+    ASSERT_TRUE(
+        MasterServiceTestPeer(*service_).ProcessClientOffboardingJob(off_job));
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_off_relay");
+    ASSERT_NO_FATAL_FAILURE(AssertReplacementTaskActive("k_off_relay", c_));
+
+    // Late ACK/NACK from offline A are rejected and must not clear C's task or
+    // its DRAM refcnt.
+    StorageObjectMetadata late_meta;
+    late_meta.data_size = 1024;
+    late_meta.transport_endpoint = "seg_a";
+    EXPECT_FALSE(service_->NotifyOffloadSuccess(a_, a_inflight, {late_meta})
+                     .has_value());
+    late_meta.data_size = -1;
+    EXPECT_FALSE(service_->NotifyOffloadSuccess(a_, a_inflight, {late_meta})
+                     .has_value());
+    ASSERT_NO_FATAL_FAILURE(AssertReplacementTaskActive("k_off_relay", c_));
+
+    CompleteOffload(c_, "seg_c", c_offloads);
+    const std::string desc = Describe("k_off_relay");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+INSTANTIATE_TEST_SUITE_P(UnmountSsdBeforeOffline,
+                         SsdBackupDrainOfflineRelayTest, ::testing::Bool());
+
+// P1 negative guard: when an in-flight reprotect_on_settle offload still lists
+// another distinct mirror client besides the offline client, offboarding must
+// leave the task intact so the other writer stays protected.
+TEST_F(SsdBackupDrainMoveTest,
+       OfflineOffboardingSkipsRelayWhenAnotherMirrorClientRemains) {
+    FillC();
+    PutOn(a_, "k_multi_mirror");
+    auto a_inflight = PollOffload(a_);
+    ASSERT_EQ(a_inflight.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    // Simulate a multi-mirror offload task that includes healthy client b_.
+    {
+        auto obj = MasterServiceTestPeer::WriteObject(
+            *service_, {TenantId::Default(), "k_multi_mirror"});
+        ASSERT_TRUE(obj.has_value());
+        ASSERT_TRUE(obj->state().offloading_task.has_value());
+        EXPECT_TRUE(obj->state().offloading_task->reprotect_on_settle);
+        obj->state().offloading_task->mirror_clients.push_back(b_);
+    }
+
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::OFFLINE);
+    ClientOffboardingJob off_job;
+    off_job.client_id = a_;
+    off_job.liveness = MasterServiceTestPeer(*service_).FindClientRecord(a_);
+    ASSERT_TRUE(
+        MasterServiceTestPeer(*service_).ProcessClientOffboardingJob(off_job));
+
+    EXPECT_TRUE(PollOffload(c_).empty());
+    {
+        auto obj = MasterServiceTestPeer::WriteObject(
+            *service_, {TenantId::Default(), "k_multi_mirror"});
+        ASSERT_TRUE(obj.has_value());
+        ASSERT_TRUE(obj->state().offloading_task.has_value());
+        EXPECT_TRUE(obj->state().offloading_task->reprotect_on_settle);
+        EXPECT_TRUE(obj->state().offloading_task->HasMirrorClient(b_));
+    }
+}
+
+// P2-1: CreateDrainJob post-check drops a stale block entry when the owner has
+// already finished OFFLINE cleanup (coordinator forgot its host), while keeping
+// blocks for SUSPECTED owners and OFFLINE owners whose host is still tracked.
+TEST_F(SsdBackupDrainTest, CreateDrainJobReconcilesStaleOfflineBlocks) {
+    // 1. Offline owner whose coordinator host was already cleared by
+    //    RemoveClient: CreateDrainJob must not leave a stale block entry.
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, d, ClientLivenessState::OFFLINE);
+    MasterServiceTestPeer::ForgetBackupClientHostForTesting(*service_, d);
+
+    auto job_stale = Drain("seg_d");
+    ASSERT_TRUE(job_stale.has_value());
+    const auto snap_after_stale =
+        MasterServiceTestPeer::SnapshotBackupBlocksForTesting(*service_);
+    EXPECT_FALSE(snap_after_stale.blocked_clients.contains(d));
+    EXPECT_TRUE(snap_after_stale.blocked_clients.empty());
+
+    // 2. SUSPECTED owner: block must remain active.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::SUSPECTED);
+    auto job_suspect = Drain("seg_a");
+    ASSERT_TRUE(job_suspect.has_value());
+    EXPECT_TRUE(MasterServiceTestPeer::SnapshotBackupBlocksForTesting(*service_)
+                    .IsBlocked(a_));
+
+    // 3. OFFLINE owner whose host is still present in coordinator (RemoveClient
+    //    has not run yet): block must stay active so same-host clients stay
+    //    blocked until normal RemoveClient cleanup.
+    const UUID b_peer = generate_uuid();
+    Mount(b_peer, "seg_b_peer", 0x500000000, "host_seg_b");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(b_peer, "seg_b_peer", 0, 1 << 30)
+            .has_value());
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, b_, ClientLivenessState::OFFLINE);
+    auto job_offline_with_host = Drain("seg_b");
+    ASSERT_TRUE(job_offline_with_host.has_value());
+    const auto snap_with_host =
+        MasterServiceTestPeer::SnapshotBackupBlocksForTesting(*service_);
+    EXPECT_TRUE(snap_with_host.blocked_clients.contains(b_));
+    EXPECT_TRUE(snap_with_host.IsBlocked(b_peer));
+}
+
 }  // namespace mooncake::test
