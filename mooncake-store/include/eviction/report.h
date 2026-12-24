@@ -34,6 +34,8 @@ enum class DropReason : uint8_t {
     kOffloadCap,
     // The offload could not be queued.
     kOffloadRejected,
+    // The same object has already used its eviction offload budget.
+    kOffloadRetryExhausted,
 };
 
 // What reclaiming one object did. Move-only: it carries the replicas taken off
@@ -71,6 +73,7 @@ struct Report {
     // Objects dropped without the offload due for them, by DropReason.
     uint64_t offload_cap_drops = 0;
     uint64_t offload_rejected_drops = 0;
+    uint64_t offload_retry_exhausted_drops = 0;
     // An OpLog write failed and cut the run short.
     bool stopped = false;
     uint64_t visited = 0;
@@ -97,6 +100,7 @@ struct Report {
         offload_bytes += other.offload_bytes;
         offload_cap_drops += other.offload_cap_drops;
         offload_rejected_drops += other.offload_rejected_drops;
+        offload_retry_exhausted_drops += other.offload_retry_exhausted_drops;
         stopped = stopped || other.stopped;
         visited += other.visited;
         moved += other.moved;
@@ -120,6 +124,8 @@ struct Report {
             ++offload_cap_drops;
         } else if (effect.reason == DropReason::kOffloadRejected) {
             ++offload_rejected_drops;
+        } else if (effect.reason == DropReason::kOffloadRetryExhausted) {
+            ++offload_retry_exhausted_drops;
         }
     }
 };

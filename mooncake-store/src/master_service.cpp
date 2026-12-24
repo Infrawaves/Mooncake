@@ -5993,9 +5993,14 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     }
 
     if (!replacing_existing) {
+        const bool primary_complete =
+            replica.is_local_disk_replica() && replica.is_completed();
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(replica));
         metadata.AddReplicas(std::move(replicas));
+        if (primary_complete) {
+            accessor.GetState().eviction_offloads = 0;
+        }
         SyncCacheTotalAccounting(metadata);
         SyncKvObjectState(key, metadata, object_id.tenant_id,
                           previous_kv_media);
@@ -6452,6 +6457,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     metadata.put_start_time = now;
                     // A new version: reads of the old one do not count.
                     metadata.ClearUserReadSincePut();
+                    accessor.GetState().eviction_offloads = 0;
 
                     const auto previous_kv_media = KvMediaSnapshot(metadata);
 
@@ -8782,6 +8788,7 @@ auto MasterService::NotifyOffloadSuccess(
                     std::vector<Replica> replicas;
                     replicas.emplace_back(std::move(replica));
                     obj_metadata.AddReplicas(std::move(replicas));
+                    accessor.GetState().eviction_offloads = 0;
                     SyncCacheTotalAccounting(obj_metadata);
                     MasterMetricManager::instance().inc_offload_completed(
                         UuidToString(client_id));

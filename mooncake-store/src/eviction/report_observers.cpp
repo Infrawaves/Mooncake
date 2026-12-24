@@ -45,6 +45,8 @@ void LogObserver::OnRunEnd(const Scope& scope, const Report& report) {
                 << ", offload_cap_forced=" << report.offload_cap_drops
                 << ", offload_push_failed_forced="
                 << report.offload_rejected_drops
+                << ", offload_retry_exhausted_forced="
+                << report.offload_retry_exhausted_drops
                 << ", total_freed_size=" << report.released_bytes
                 << ", eviction_base=" << report.filed
                 << ", actual_evict_ratio=" << actual_evict_ratio;
@@ -79,6 +81,11 @@ void LogObserver::OnRunEnd(const Scope& scope, const Report& report) {
                      << " for " << report.offload_rejected_drops
                      << " object(s); force-evicted without disk offload "
                         "(offload_force_evict=true).";
+    }
+    if (report.offload_retry_exhausted_drops > 0) {
+        LOG(WARNING) << prefix << "Offload retry limit reached" << whose
+                     << ", offload_retry_exhausted_drops="
+                     << report.offload_retry_exhausted_drops;
     }
 }
 
