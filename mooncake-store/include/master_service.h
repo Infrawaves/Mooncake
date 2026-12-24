@@ -1693,6 +1693,10 @@ class MasterService {
     // Pushes an offload mirror for `replica` onto its host client's LocalSSD
     // mailbox. When `mirror_clients` is non-null, the destination client is
     // appended to it on success.
+    [[nodiscard]] bool SsdReprotectionEnabled() const {
+        return ssd_backup_.Enabled() && enable_offload_ && !offload_on_evict_;
+    }
+
     // Re-protection of an object promoted while it has no primary SSD copy
     // (typically read from its backup). From the new DRAM copy: the DRAM
     // owner's SSD is offered the primary copy, and a backup is queued unless
@@ -1769,7 +1773,8 @@ class MasterService {
     enum class BackupReconcile { kNoDramCopy, kKept, kQueued };
     BackupReconcile ReconcileBackup(const ObjectIdentity& object_id,
                                     const ObjectMetadata& metadata,
-                                    bool refresh_kept);
+                                    bool refresh_kept,
+                                    const DramPlacement* dram_hint = nullptr);
 
     // Queues a refresh of `object_id`'s LRU time on `disk_client`, which holds
     // its LOCAL_DISK replica (refresh_disk_on_evict). Best effort: dropped
@@ -2401,13 +2406,13 @@ class MasterService {
     ClientTaskManager task_manager_;
 
     struct ActiveDrainTask {
-        UUID task_id;
         TenantId tenant_id;
         std::string key;
         std::string source_segment;
         std::string target_segment;
         size_t bytes;
         std::string unit_key;
+        int64_t expected_version{0};
     };
 
     struct DrainJob {
@@ -2428,20 +2433,52 @@ class MasterService {
         std::unordered_set<std::string> completed_unit_keys;
         std::unordered_map<std::string, uint32_t> retry_counts;
         std::unordered_set<std::string> terminal_failed_unit_keys;
+        // Owners of the source segments when the job was created, blocked
+        // as SSD backup targets until the job is canceled or fails.
+        std::vector<UUID> backup_blocked_clients;
     };
 
     static constexpr uint32_t kMaxDrainUnitRetries = 3;
+
+    struct CompletedDrainMove {
+        TenantId tenant_id;
+        std::string key;
+        int64_t expected_version{0};
+        // Non-empty only for abnormal tasks that need committed-move check.
+        std::string source_segment{};
+        std::string target_segment{};
+    };
 
     tl::expected<void, ErrorCode> ValidateDrainRequestLocked(
         ScopedSegmentAccess& segment_access,
         const CreateDrainJobRequest& request);
     void ProcessDrainJobs();
-    void RefreshDrainJobTasks(DrainJob& job);
+    std::vector<CompletedDrainMove> RefreshDrainJobTasks(DrainJob& job);
+    [[nodiscard]] bool HasHealthyPrimarySsdLocked(
+        const ObjectMetadata& metadata, const UUID& candidate_client,
+        const SsdBackupCoordinator::BlockSnapshot* blocks = nullptr) const;
+    void TryEnqueueReplacementPrimaryOffloadLocked(
+        const ObjectIdentity& object_id, ObjectMetadata& metadata,
+        route::ObjectState& state, const DramPlacement& dram,
+        const SsdBackupCoordinator::BlockSnapshot* blocks = nullptr);
+    void RelayReprotectOnSettleLocked(const ObjectIdentity& object_id,
+                                      ObjectMetadata& metadata,
+                                      route::ObjectState& state);
+    void RelayOffloadsForOfflineClient(const UUID& client_id);
+    void ReprotectAfterDrainMoves(const std::vector<CompletedDrainMove>& moves);
     void ScheduleDrainJobTasks(DrainJob& job);
     bool MaybeCompleteDrainJob(DrainJob& job);
+    enum class DrainTargetMode {
+        kPreferOffBackupHost,
+        kLowestUtilization,
+        kExistenceOnly,
+    };
+
     std::optional<std::string> SelectDrainTargetForKey(
         const ObjectMetadata& metadata, const std::string& source_segment,
-        const std::vector<std::string>& requested_targets);
+        const std::vector<std::string>& requested_targets,
+        const SsdBackupCoordinator::BlockSnapshot* backup_blocks,
+        DrainTargetMode mode);
     std::string MakeDrainUnitKey(const TenantId& tenant_id,
                                  const std::string& key,
                                  const std::string& source_segment) const;

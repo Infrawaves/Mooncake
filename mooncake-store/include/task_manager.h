@@ -2,6 +2,7 @@
 
 #include <boost/functional/hash.hpp>
 #include <deque>
+#include <optional>
 #include <queue>
 #include <vector>
 #include <string>
@@ -145,6 +146,9 @@ class ScopedTaskReadAccess {
     ~ScopedTaskReadAccess() = default;
 
     std::optional<Task> find_task_by_id(const UUID& task_id) const;
+
+    [[nodiscard]] std::optional<TaskStatus> find_task_status(
+        const UUID& task_id) const;
 
     using task_iterator =
         std::unordered_map<UUID, Task, boost::hash<UUID>>::const_iterator;

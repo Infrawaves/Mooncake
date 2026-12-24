@@ -4,6 +4,7 @@
 // promotion bookkeeping that belongs to one object key. Moved out of
 // MasterService unchanged; each record is small state, not a container.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -47,6 +48,24 @@ struct OffloadingTask {
     // offload is pushed once per completed MEMORY replica and those
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
+    // When true (drain migration re-protection), a completion from one of
+    // `mirror_clients` replaces an existing primary LOCAL_DISK replica owned
+    // by another client.
+    bool replace_primary = false;
+    // When true, the DRAM copy moved off the original offload source while
+    // this offload was already in flight; once this task settles (ACK, NACK,
+    // TTL expiry, or offload disable), enqueue a replacement primary offload
+    // on the new DRAM.
+    bool reprotect_on_settle = false;
+
+    [[nodiscard]] bool HasMirrorClient(const UUID& client_id) const {
+        return std::find(mirror_clients.begin(), mirror_clients.end(),
+                         client_id) != mirror_clients.end();
+    }
+    [[nodiscard]] bool AcceptsCompletion(const UUID& client_id) const {
+        return (!replace_primary && !reprotect_on_settle) ||
+               HasMirrorClient(client_id);
+    }
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source

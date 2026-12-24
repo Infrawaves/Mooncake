@@ -55,6 +55,14 @@ bool LocalSsdTaskMailbox::RemoveOffload(const TenantId& tenant_id,
     return pending_offloads_.erase(tenant_id.MakeScopedKey(key)) != 0;
 }
 
+bool LocalSsdTaskMailbox::HasPendingOffload(const TenantId& tenant_id,
+                                            std::string_view key) const {
+    MutexLocker lock(&mutex_);
+    auto it = pending_offloads_.find(tenant_id.MakeScopedKey(key));
+    return it != pending_offloads_.end() &&
+           it->second.size != kLocalDiskRefreshTaskSize;
+}
+
 ErrorCode LocalSsdTaskMailbox::EnqueuePromotion(PromotionTaskItem task) {
     MutexLocker lock(&mutex_);
     auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
@@ -251,6 +259,13 @@ bool LocalSsdManager::RemoveOffload(const UUID& client_id,
                                     std::string_view key) {
     auto client = FindClient(client_id);
     return client && client->record->mailbox.RemoveOffload(tenant_id, key);
+}
+
+bool LocalSsdManager::HasPendingOffload(const UUID& client_id,
+                                        const TenantId& tenant_id,
+                                        std::string_view key) const {
+    auto client = FindClient(client_id);
+    return client && client->record->mailbox.HasPendingOffload(tenant_id, key);
 }
 
 size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,

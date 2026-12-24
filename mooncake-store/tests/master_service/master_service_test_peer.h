@@ -44,6 +44,11 @@ class MasterServiceTestPeer {
         service.ssd_backup_.RemoveClient(client);
     }
 
+    static SsdBackupCoordinator::BlockSnapshot SnapshotBackupBlocksForTesting(
+        const MasterService& service) {
+        return service.ssd_backup_.SnapshotBlocked();
+    }
+
     static void RunBackupMaintenanceForTesting(
         MasterService& service, SsdBackupCoordinator::Clock::time_point now =
                                     SsdBackupCoordinator::Clock::now()) {

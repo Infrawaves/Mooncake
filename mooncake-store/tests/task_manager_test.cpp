@@ -457,4 +457,57 @@ INSTANTIATE_TEST_SUITE_P(
                                          TaskStatus::FAILED),
                        ::testing::Bool()));
 
+TEST_F(ClientTaskManagerTest, FindTaskStatusTracksLifecycleAndMissingTasks) {
+    ClientTaskManager manager({/*max_total_finished_tasks=*/0,
+                               /*max_total_pending_tasks=*/100,
+                               /*max_total_processing_tasks=*/100,
+                               /*pending_task_timeout_sec=*/0,
+                               /*processing_task_timeout_sec=*/0,
+                               /*max_retry_attempts=*/3});
+    const UUID client_id = generate_uuid();
+    const ReplicaMovePayload payload{
+        .key = "k_status", .source = "seg_a", .target = "seg_b"};
+
+    EXPECT_FALSE(manager.get_read_access()
+                     .find_task_status(generate_uuid())
+                     .has_value());
+
+    auto t_ok =
+        manager.get_write_access().submit_task_typed<TaskType::REPLICA_MOVE>(
+            client_id, payload);
+    auto t_fail =
+        manager.get_write_access().submit_task_typed<TaskType::REPLICA_MOVE>(
+            client_id, payload);
+    ASSERT_TRUE(t_ok.has_value());
+    ASSERT_TRUE(t_fail.has_value());
+
+    EXPECT_EQ(manager.get_read_access().find_task_status(*t_ok),
+              TaskStatus::PENDING);
+    EXPECT_EQ(manager.get_read_access().find_task_status(*t_fail),
+              TaskStatus::PENDING);
+
+    auto popped = manager.get_write_access().pop_tasks(client_id, 2);
+    ASSERT_EQ(popped.size(), 2u);
+    EXPECT_EQ(manager.get_read_access().find_task_status(*t_ok),
+              TaskStatus::PROCESSING);
+    EXPECT_EQ(manager.get_read_access().find_task_status(*t_fail),
+              TaskStatus::PROCESSING);
+
+    ASSERT_EQ(manager.get_write_access().complete_task(
+                  client_id, *t_ok, TaskStatus::SUCCESS, "ok"),
+              ErrorCode::OK);
+    ASSERT_EQ(manager.get_write_access().complete_task(
+                  client_id, *t_fail, TaskStatus::FAILED, "err"),
+              ErrorCode::OK);
+    EXPECT_EQ(manager.get_read_access().find_task_status(*t_ok),
+              TaskStatus::SUCCESS);
+    EXPECT_EQ(manager.get_read_access().find_task_status(*t_fail),
+              TaskStatus::FAILED);
+
+    manager.get_write_access().prune_finished_tasks();
+    EXPECT_FALSE(manager.get_read_access().find_task_status(*t_ok).has_value());
+    EXPECT_FALSE(
+        manager.get_read_access().find_task_status(*t_fail).has_value());
+}
+
 }  // namespace mooncake

@@ -752,6 +752,8 @@ bool SsdBackupCoordinator::Eligible(const UUID& id, const Candidate& c,
     // The same rule registration applies (NotifyBackupDone): off the
     // client and host of the source and of every other copy, all known.
     if (!PlacementAllowed({id, c.host}, pending.resolved)) return false;
+    // Draining (BlockClients): not a candidate while blocked.
+    if (!blocked_clients_.empty() && BlockedLocked(id, c.host)) return false;
     if (c.capacity_bytes <= 0) return false;
     // A batch larger than the whole inflight budget never fits any client:
     // check this before temporary busy conditions (stale / cooldown) so an
@@ -995,6 +997,9 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     if (!config_.enabled) return response;
     MutexLocker lock(&mutex_);
     auto& c = clients_[client];
+    const bool has_blocks = !blocked_clients_.empty();
+    std::string old_host;
+    if (has_blocks) old_host = c.host;
     const bool host_was_empty = c.host.empty();
     if (!client_host.empty()) {
         c.host = client_host;
@@ -1024,6 +1029,9 @@ BackupHeartbeatResponse SsdBackupCoordinator::OnHeartbeat(
     // batches first; cluster-wide expiry, stale requeueing, aged source
     // flushing, and source pruning run on the periodic maintenance tick.
     ExpireInflight(client, c, now);
+    if (has_blocks && c.host != old_host) {
+        SyncBlockedHostLocked(client, old_host, c.host, now);
+    }
     if (deferred_batches_ > 0 && deferred_room_changed_) {
         RetryAllDeferred(now);
     }
@@ -1282,12 +1290,19 @@ void SsdBackupCoordinator::EnqueueRefreshes(
 }
 
 void SsdBackupCoordinator::SetClientHost(const UUID& client,
-                                         const std::string& host) {
+                                         const std::string& host,
+                                         Clock::time_point now) {
     if (!config_.enabled || host.empty()) return;
     MutexLocker lock(&mutex_);
+    const bool has_blocks = !blocked_clients_.empty();
+    std::string old_host;
+    if (has_blocks) old_host = HostOfLocked(client);
     hosts_[client] = host;
     auto it = clients_.find(client);
     if (it != clients_.end()) it->second.host = host;
+    if (has_blocks && host != old_host) {
+        SyncBlockedHostLocked(client, old_host, host, now);
+    }
 }
 
 std::string SsdBackupCoordinator::GetEndpoint(const UUID& client) const {
@@ -1349,6 +1364,116 @@ void SsdBackupCoordinator::RemoveBackupHolder(const UUID& client,
     RequeueRemovedHolderLocked(RemoveHolderLocked(client), now);
 }
 
+bool SsdBackupCoordinator::BlockedLocked(const UUID& id,
+                                         const std::string& host) const {
+    if (blocked_clients_.contains(id)) return true;
+    if (host.empty()) return false;
+    for (const auto& [blocked, entry] : blocked_clients_) {
+        if (entry.host == host) return true;
+    }
+    return false;
+}
+
+void SsdBackupCoordinator::RequeueBlockedCandidatesLocked(
+    Clock::time_point now) {
+    if (blocked_clients_.empty()) return;
+    bool expired = false;
+    for (auto& [id, cand] : clients_) {
+        if (cand.queued.empty() || !BlockedLocked(id, cand.host)) continue;
+        if (!expired) {
+            // Expire timed-out reservations on remaining holders and aged
+            // waiting batches before re-queueing blocked candidates'
+            // undelivered work, so stale entries do not block re-placement
+            // or cause false overflow. ExpireAllLocked never mutates clients_
+            // structure.
+            ExpireAllLocked(now);
+            expired = true;
+        }
+        if (!cand.queued.empty()) {
+            RequeueUndelivered(cand, now);
+        }
+    }
+}
+
+void SsdBackupCoordinator::SyncBlockedHostLocked(const UUID& client,
+                                                 const std::string& old_host,
+                                                 const std::string& new_host,
+                                                 Clock::time_point now) {
+    const bool was_blocked = BlockedLocked(client, old_host);
+    if (auto bit = blocked_clients_.find(client);
+        bit != blocked_clients_.end() && !new_host.empty() &&
+        bit->second.host != new_host) {
+        if (!bit->second.host.empty()) deferred_room_changed_ = true;
+        bit->second.host = new_host;
+        RequeueBlockedCandidatesLocked(now);
+    } else if (BlockedLocked(client, new_host)) {
+        RequeueBlockedCandidatesLocked(now);
+    } else if (was_blocked) {
+        deferred_room_changed_ = true;
+    }
+}
+
+void SsdBackupCoordinator::BlockClients(const UUID& job_id,
+                                        const std::vector<UUID>& clients,
+                                        Clock::time_point now) {
+    if (!config_.enabled || clients.empty()) return;
+    MutexLocker lock(&mutex_);
+    for (const auto& id : clients) {
+        auto& entry = blocked_clients_[id];
+        entry.jobs.insert(job_id);
+        if (const std::string host = HostOfLocked(id); !host.empty()) {
+            if (!entry.host.empty() && entry.host != host) {
+                deferred_room_changed_ = true;
+            }
+            entry.host = host;
+        }
+    }
+    // Every client is blocked before any batch moves, so none moves onto
+    // another client blocked by this call.
+    RequeueBlockedCandidatesLocked(now);
+}
+
+void SsdBackupCoordinator::UnblockClients(const UUID& job_id,
+                                          const std::vector<UUID>& clients) {
+    if (!config_.enabled || clients.empty()) return;
+    MutexLocker lock(&mutex_);
+    for (const auto& id : clients) {
+        auto it = blocked_clients_.find(id);
+        if (it == blocked_clients_.end()) continue;
+        if (it->second.jobs.erase(job_id) > 0 && it->second.jobs.empty()) {
+            blocked_clients_.erase(it);
+            // Waiting batches may be placed on it again.
+            deferred_room_changed_ = true;
+        }
+    }
+}
+
+bool SsdBackupCoordinator::IsClientBlocked(const UUID& client,
+                                           const std::string& host) const {
+    if (!config_.enabled) return false;
+    MutexLocker lock(&mutex_);
+    if (blocked_clients_.empty()) return false;
+    const std::string resolved_host =
+        host.empty() ? HostOfLocked(client) : host;
+    return BlockedLocked(client, resolved_host);
+}
+
+SsdBackupCoordinator::BlockSnapshot SsdBackupCoordinator::SnapshotBlocked()
+    const {
+    BlockSnapshot snap;
+    if (!config_.enabled) return snap;
+    MutexLocker lock(&mutex_);
+    snap.hosts = hosts_;
+    for (const auto& [id, cand] : clients_) {
+        if (!cand.host.empty()) snap.hosts.try_emplace(id, cand.host);
+    }
+    for (const auto& [id, entry] : blocked_clients_) {
+        snap.blocked_clients.insert(id);
+        if (!entry.host.empty()) snap.blocked_hosts.insert(entry.host);
+    }
+    return snap;
+}
+
 std::string SsdBackupCoordinator::HostOfLocked(const UUID& client) const {
     if (auto hit = hosts_.find(client); hit != hosts_.end()) {
         return hit->second;
@@ -1388,6 +1513,9 @@ void SsdBackupCoordinator::RemoveClient(const UUID& client,
         }
     }
     hosts_.erase(client);
+    // Gone: it no longer blocks its host, and a later UnblockClients for it
+    // is a no-op.
+    blocked_clients_.erase(client);
     // After both: a batch whose source was this client too is dropped, and
     // the client cannot be picked again.
     RequeueRemovedHolderLocked(std::move(undelivered), now);

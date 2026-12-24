@@ -3418,6 +3418,231 @@ TEST(SsdBackupCoordinatorTest,
     EXPECT_EQ(coord.GetStats().candidates_cooling_down, 1u);
 }
 
+// Drain: a blocked client takes no new batch, its batches not yet handed out
+// move to another client, and it is a candidate again once unblocked.
+TEST(SsdBackupCoordinatorTest, BlockedClientTakesNoNewBatches) {
+    SsdBackupCoordinator coord(TestConfig());
+    const UUID src{1, 1}, a{2, 2}, b{3, 3}, job1{10, 1};
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30);
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100);  // full: a is picked
+    coord.OnPut(src, "", Item("q0"));
+    coord.OnPut(src, "", Item("q1"));
+    ASSERT_EQ(coord.SnapshotForTest(a)->queued_batches, 1u);
+    coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30);  // b has room again
+
+    coord.BlockClients(job1, {a});
+    auto snap_a = coord.SnapshotForTest(a);
+    ASSERT_TRUE(snap_a.has_value());
+    EXPECT_EQ(snap_a->queued_batches, 0u);
+    EXPECT_EQ(snap_a->inflight_bytes, 0u);
+    EXPECT_EQ(coord.GetStats().batches_requeued, 1u);
+    EXPECT_EQ(Keys(coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30).batches),
+              (std::set<std::string>{"q0", "q1"}));
+
+    // New batches skip a while it is blocked.
+    coord.OnPut(src, "", Item("n0"));
+    coord.OnPut(src, "", Item("n1"));
+    EXPECT_TRUE(coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30).batches.empty());
+    EXPECT_EQ(Keys(coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30).batches),
+              (std::set<std::string>{"n0", "n1"}));
+
+    coord.UnblockClients(job1, {a});
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100);  // full: only a is left
+    coord.OnPut(src, "", Item("u0"));
+    coord.OnPut(src, "", Item("u1"));
+    EXPECT_EQ(Keys(coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30).batches),
+              (std::set<std::string>{"u0", "u1"}));
+}
+
+// Drain: a block covers every client on the blocked client's host, is tracked
+// per job_id so removing and remounting under a new job is not undone by the
+// old job, and ends when the client is removed.
+TEST(SsdBackupCoordinatorTest, BlockCountsCallsAndCoversTheHost) {
+    SsdBackupCoordinator coord(TestConfig());
+    const UUID src{1, 1}, a{2, 2}, same_host{4, 4}, b{3, 3};
+    const UUID job1{10, 1}, job2{10, 2}, job3{10, 3};
+    coord.SetClientHost(src, "h1");
+    coord.SetClientHost(a, "h2");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30);
+    coord.OnHeartbeat(same_host, "h2", "ep_s", 0, 1 << 30);
+    coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30);
+    const auto put_batch = [&](const std::string& p) {
+        coord.OnPut(src, "", Item(p + "0"));
+        coord.OnPut(src, "", Item(p + "1"));
+    };
+    const auto batches = [&](const UUID& c, const std::string& host) {
+        return coord.OnHeartbeat(c, host, "ep", 0, 1 << 30).batches.size();
+    };
+
+    coord.BlockClients(job1, {a, a});  // duplicates in one job count once
+    coord.BlockClients(job2, {a});     // a second drain job
+    put_batch("x");
+    EXPECT_EQ(batches(a, "h2"), 0u);
+    EXPECT_EQ(batches(same_host, "h2"), 0u);
+    EXPECT_EQ(batches(b, "h3"), 1u);
+
+    coord.UnblockClients(job1, {a});              // job2 still blocks a
+    coord.OnHeartbeat(b, "h3", "ep_b", 99, 100);  // full: no candidate left
+    put_batch("y");
+    EXPECT_EQ(coord.GetStats().batches_unplaced, 1u);
+    EXPECT_EQ(batches(a, "h2"), 0u);
+    EXPECT_EQ(batches(same_host, "h2"), 0u);
+
+    coord.UnblockClients(job2, {a});
+    put_batch("z");
+    EXPECT_EQ(batches(a, "h2") + batches(same_host, "h2"), 1u);
+    EXPECT_EQ(coord.GetStats().batches_unplaced, 1u);
+
+    // P1: a removed client no longer blocks its host; if it reconnects with
+    // the same UUID and a new job blocks it, canceling the old job must not
+    // unblock the new job.
+    coord.BlockClients(job1, {a});
+    coord.RemoveClient(a);
+    put_batch("w");
+    EXPECT_EQ(batches(same_host, "h2"), 1u);
+
+    coord.SetClientHost(a, "h2");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30);
+    coord.BlockClients(job3, {a});
+    coord.UnblockClients(job1, {a});  // stale job1 must not undo job3
+    put_batch("stale_cancel");
+    EXPECT_EQ(batches(a, "h2"), 0u);
+    EXPECT_EQ(batches(same_host, "h2"), 0u);
+
+    coord.UnblockClients(job3, {a});
+    put_batch("v");
+    EXPECT_EQ(batches(a, "h2") + batches(same_host, "h2"), 1u);
+}
+
+// Drain: a batch already handed out before the block is still acknowledged
+// and its reservation released.
+TEST(SsdBackupCoordinatorTest, BlockedClientCompletesDeliveredBatch) {
+    SsdBackupCoordinator coord(TestConfig());
+    const UUID src{1, 1}, a{2, 2}, job1{10, 1};
+    coord.SetClientHost(src, "h1");
+    coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30);
+    coord.OnPut(src, "", Item("d0"));
+    coord.OnPut(src, "", Item("d1"));
+    const auto got = coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30).batches;
+    ASSERT_EQ(got.size(), 1u);
+
+    coord.BlockClients(job1, {a});
+    auto snap = coord.SnapshotForTest(a);
+    ASSERT_TRUE(snap.has_value());
+    EXPECT_EQ(snap->inflight_batches,
+              std::vector<uint64_t>{got[0].batch_id});  // not taken back
+    EXPECT_EQ(coord.GetStats().batches_requeued, 0u);
+    EXPECT_TRUE(coord.OnBatchDone(a, got[0].batch_id));
+    EXPECT_EQ(coord.GetStats().batches_completed, 1u);
+    EXPECT_EQ(coord.SnapshotForTest(a)->inflight_bytes, 0u);
+}
+
+// P2: BlockClients expires aged deferred batches and timed-out inflight
+// reservations before requeueing undelivered batches off blocked clients.
+TEST(SsdBackupCoordinatorTest, BlockClientsExpiresBeforeRequeue) {
+    // Case 1: expired deferred batch fills the only waiting slot.
+    {
+        auto cfg = LivenessConfig();
+        cfg.defer_max_age = seconds(10);
+        cfg.candidate_stale_after = seconds(60);
+        cfg.max_inflight_bytes_per_client = 100;
+        cfg.max_deferred_tasks_total = 1;
+        SsdBackupCoordinator coord(cfg);
+        const UUID src1{1, 1}, src2{2, 2}, a{3, 3}, b{4, 4}, job{20, 1};
+        const auto t0 = CoordClock::now();
+        coord.SetClientHost(src1, "h1");
+        coord.SetClientHost(src2, "h2");
+        coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0);
+        coord.OnPut(src1, "", Item("in_a", 100), t0);
+        auto a_deliv = coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0);
+        ASSERT_EQ(Keys(a_deliv.batches), (std::set<std::string>{"in_a"}));
+        coord.OnPut(src1, "", Item("old_wait", 100), t0);
+        ASSERT_EQ(coord.GetStats().waiting_batches, 1u);
+        coord.OnHeartbeat(b, "h1", "ep_b", 0, 1 << 30, t0 + seconds(2));
+        coord.OnPut(src2, "", Item("live_on_b", 100), t0 + seconds(2));
+        coord.BlockClients(job, {b}, t0 + seconds(11));
+        const auto st = coord.GetStats();
+        EXPECT_EQ(st.deferred_expired, 1u);
+        EXPECT_EQ(st.deferred_overflow, 0u);
+        EXPECT_EQ(st.waiting_batches, 1u);
+        coord.OnBatchDone(a, a_deliv.batches[0].batch_id);
+        auto got =
+            coord.OnHeartbeat(a, "h3", "ep_a", 0, 1 << 30, t0 + seconds(11));
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"live_on_b"}));
+    }
+    // Case 2: defer_max_age == 0 and another holder's delivered batch timed
+    // out; expiring it first lets the requeued batch land on that holder.
+    {
+        auto cfg = LivenessConfig();
+        cfg.defer_max_age = milliseconds(0);
+        cfg.candidate_stale_after = seconds(60);
+        cfg.task_timeout = seconds(2);
+        cfg.max_inflight_bytes_per_client = 100;
+        cfg.max_consecutive_timeouts = 10;
+        SsdBackupCoordinator coord(cfg);
+        const UUID src{1, 1}, a{2, 2}, b{3, 3}, job{20, 2};
+        const auto t0 = CoordClock::now();
+        coord.SetClientHost(src, "h1");
+        coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        coord.OnPut(src, "", Item("on_b", 100), t0);
+        auto b_deliv = coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0);
+        ASSERT_EQ(Keys(b_deliv.batches), (std::set<std::string>{"on_b"}));
+        coord.OnHeartbeat(a, "h2", "ep_a", 0, 1 << 30, t0);
+        coord.OnPut(src, "", Item("on_a", 100), t0);
+        coord.BlockClients(job, {a}, t0 + seconds(2));
+        EXPECT_EQ(coord.GetStats().objects_unplaced, 0u);
+        auto got =
+            coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30, t0 + seconds(2));
+        EXPECT_EQ(Keys(got.batches), (std::set<std::string>{"on_a"}));
+    }
+}
+
+// P3: late host updates on a blocked client or on a peer joining a blocked
+// host keep host-level blocking accurate and move queued batches off it.
+TEST(SsdBackupCoordinatorTest, BlockHostUpdatesRequeuePeerBatches) {
+    // Case 1: blocked client learns its host later via SetClientHost.
+    {
+        SsdBackupCoordinator coord(TestConfig());
+        const UUID src{1, 1}, a{2, 2}, peer{4, 4}, b{3, 3}, job{30, 1};
+        coord.SetClientHost(src, "h1");
+        coord.OnHeartbeat(peer, "h2", "ep_p", 0, 1 << 30);
+        coord.OnHeartbeat(b, "h3", "ep_b", 99, 100);  // full: peer gets batch
+        coord.BlockClients(job, {a});                 // a's host not known yet
+        coord.OnPut(src, "", Item("p0"));
+        coord.OnPut(src, "", Item("p1"));
+        ASSERT_EQ(coord.SnapshotForTest(peer)->queued_batches, 1u);
+        coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30);  // b has room
+
+        coord.SetClientHost(a, "h2");
+        EXPECT_EQ(coord.SnapshotForTest(peer)->queued_batches, 0u);
+        EXPECT_TRUE(
+            coord.OnHeartbeat(peer, "h2", "ep_p", 0, 1 << 30).batches.empty());
+        EXPECT_EQ(Keys(coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30).batches),
+                  (std::set<std::string>{"p0", "p1"}));
+    }
+    // Case 2: peer already has a queued batch, then its heartbeat reports the
+    // blocked host; OnHeartbeat must requeue instead of delivering it.
+    {
+        SsdBackupCoordinator coord(TestConfig());
+        const UUID src{1, 1}, a{2, 2}, peer{4, 4}, b{3, 3}, job{30, 2};
+        coord.SetClientHost(src, "h1");
+        coord.SetClientHost(a, "h2");
+        coord.BlockClients(job, {a});
+        coord.OnHeartbeat(peer, "h4", "ep_p", 0, 1 << 30);
+        coord.OnHeartbeat(b, "h3", "ep_b", 99, 100);
+        coord.OnPut(src, "", Item("q0"));
+        coord.OnPut(src, "", Item("q1"));
+        ASSERT_EQ(coord.SnapshotForTest(peer)->queued_batches, 1u);
+        coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30);
+
+        EXPECT_TRUE(
+            coord.OnHeartbeat(peer, "h2", "ep_p", 0, 1 << 30).batches.empty());
+        EXPECT_EQ(Keys(coord.OnHeartbeat(b, "h3", "ep_b", 0, 1 << 30).batches),
+                  (std::set<std::string>{"q0", "q1"}));
+    }
+}
+
 // R1-F08: master and worker parse MC_SSD_BACKUP_ENABLE the same way.
 TEST(SsdBackupConfigTest, EnableParsedLikeWorker) {
     for (const char* v : {"1", "true", "TRUE", "True", "on", "ON", "yes"}) {
@@ -7905,6 +8130,1870 @@ TEST(SsdBackupMaintenanceThreadTest,
             std::_Exit(0);
         },
         ::testing::ExitedWithCode(0), "");
+}
+
+// Drain jobs and SSD backups: CreateDrainJob stops new backups to the owner
+// of each source segment (and its host) until the job is canceled or fails;
+// drain moves avoid backup/draining hosts and re-protect primary SSD + backup
+// after each completed move.
+class SsdBackupDrainTest : public SsdBackupMasterTest {
+   protected:
+    void SetUp() override {
+        // A read lease keeps an object on its segment, so a drain job of
+        // that segment stays running (and cancelable) during the test.
+        lease_ttl_ms_ = 60000;
+        SsdBackupMasterTest::SetUp();
+        Mount(c_, "seg_c", 0x300000000);
+        Heartbeat(c_);
+    }
+    static std::string SegName(const UUID& c, const UUID& a, const UUID& b) {
+        return c == a ? "seg_a" : (c == b ? "seg_b" : "seg_c");
+    }
+    void PutOn(const UUID& owner, const std::string& key,
+               const std::string& seg = {}, uint64_t size = 1024) {
+        ReplicateConfig rc;
+        rc.replica_num = 1;
+        rc.preferred_segments = {seg.empty() ? SegName(owner, a_, b_) : seg};
+        ASSERT_TRUE(
+            service_->PutStart(owner, key, TenantId::Default(), size, rc)
+                .has_value());
+        ASSERT_TRUE(
+            service_
+                ->PutEnd(owner, key, TenantId::Default(), ReplicaType::MEMORY)
+                .has_value());
+    }
+    tl::expected<UUID, ErrorCode> Drain(
+        const std::vector<std::string>& segments,
+        const std::vector<std::string>& targets = {},
+        uint32_t max_concurrency = 4) {
+        CreateDrainJobRequest request;
+        request.segments = segments;
+        request.target_segments = targets;
+        request.max_concurrency = max_concurrency;
+        return service_->CreateDrainJob(request);
+    }
+    tl::expected<UUID, ErrorCode> Drain(const std::string& segment) {
+        return Drain(std::vector<std::string>{segment});
+    }
+    // c reports its backup space full: it takes no new batch.
+    void FillC() {
+        ASSERT_TRUE(
+            service_->BackupObjectHeartbeat(c_, "seg_c", 1 << 30, 1 << 30)
+                .has_value());
+    }
+    std::set<std::string> TakeKeys(const UUID& holder) {
+        std::set<std::string> keys;
+        for (const auto& batch : Heartbeat(holder).batches) {
+            for (const auto& task : batch.tasks) keys.insert(task.key);
+        }
+        return keys;
+    }
+    bool WaitForStatus(const UUID& job, JobStatus status) {
+        for (int i = 0; i < 120; ++i) {
+            auto q = service_->QueryDrainJob(job);
+            if (q.has_value() && q->status == status) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return false;
+    }
+    bool ExecutePendingMoveTasks(const UUID& client_id) {
+        auto fetched = service_->FetchTasks(client_id, /*batch_size=*/16);
+        EXPECT_TRUE(fetched.has_value());
+        if (!fetched.has_value() || fetched->empty()) return false;
+        bool processed = false;
+        for (const auto& assignment : *fetched) {
+            if (assignment.type != TaskType::REPLICA_MOVE) continue;
+            ReplicaMovePayload payload;
+            struct_json::from_json(payload, assignment.payload);
+            const TenantId tenant_id(payload.tenant_id);
+            auto start = service_->MoveStart(client_id, payload.key, tenant_id,
+                                             payload.source, payload.target);
+            EXPECT_TRUE(start.has_value()) << start.error();
+            EXPECT_TRUE(service_->MoveEnd(client_id, payload.key, tenant_id)
+                            .has_value());
+            TaskCompleteRequest done;
+            done.id = assignment.id;
+            done.status = TaskStatus::SUCCESS;
+            done.message = "move_done";
+            EXPECT_TRUE(
+                service_->MarkTaskToComplete(client_id, done).has_value());
+            processed = true;
+        }
+        return processed;
+    }
+    bool FailPendingMoveTasks(const UUID& client_id,
+                              const std::string& expected_target = {}) {
+        auto fetched = service_->FetchTasks(client_id, /*batch_size=*/16);
+        EXPECT_TRUE(fetched.has_value());
+        if (!fetched.has_value() || fetched->empty()) return false;
+        bool processed = false;
+        for (const auto& assignment : *fetched) {
+            if (assignment.type != TaskType::REPLICA_MOVE) continue;
+            if (!expected_target.empty()) {
+                ReplicaMovePayload payload;
+                struct_json::from_json(payload, assignment.payload);
+                EXPECT_EQ(payload.target, expected_target);
+            }
+            TaskCompleteRequest done;
+            done.id = assignment.id;
+            done.status = TaskStatus::FAILED;
+            done.message = "move_failed";
+            EXPECT_TRUE(
+                service_->MarkTaskToComplete(client_id, done).has_value());
+            processed = true;
+        }
+        return processed;
+    }
+    std::string Describe(const std::string& key) {
+        return service_->DescribeSsdBackupsForAdmin({key}, TenantId::Default())
+            .at(0);
+    }
+    std::vector<OffloadTaskItem> PollOffload(const UUID& client_id) {
+        auto r = service_->OffloadObjectHeartbeat(client_id, true);
+        EXPECT_TRUE(r.has_value());
+        return r ? std::move(*r) : std::vector<OffloadTaskItem>{};
+    }
+    void CompleteOffload(const UUID& client_id, const std::string& endpoint,
+                         const std::vector<OffloadTaskItem>& tasks) {
+        std::vector<StorageObjectMetadata> metas(tasks.size());
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            metas[i].data_size = tasks[i].size;
+            metas[i].transport_endpoint = endpoint;
+        }
+        ASSERT_TRUE(service_->NotifyOffloadSuccess(client_id, tasks, metas)
+                        .has_value());
+    }
+    void DrainOffloadMailbox(const UUID& client_id,
+                             const std::string& endpoint) {
+        auto tasks = PollOffload(client_id);
+        if (!tasks.empty()) CompleteOffload(client_id, endpoint, tasks);
+    }
+    void AckBackup(const UUID& holder, const std::string& endpoint,
+                   const BackupBatch& batch) {
+        std::vector<StorageObjectMetadata> metas(batch.tasks.size());
+        for (size_t i = 0; i < batch.tasks.size(); ++i) {
+            metas[i].data_size =
+                batch.tasks[i].size > 0 ? batch.tasks[i].size : 1024;
+            metas[i].transport_endpoint = endpoint;
+        }
+        auto done = service_->NotifyBackupDone(holder, batch.batch_id,
+                                               batch.tasks, metas);
+        ASSERT_TRUE(done.has_value());
+        EXPECT_TRUE(done->empty());
+    }
+};
+
+TEST_F(SsdBackupDrainTest, DrainJobStopsNewBackupsToItsClient) {
+    // Give b an extra segment with a leased object so b can still take a Put
+    // as a backup source while seg_b is draining.
+    Segment seg_b2;
+    seg_b2.id = generate_uuid();
+    seg_b2.name = "seg_b2";
+    seg_b2.base = 0x500000000;
+    seg_b2.size = 64 * 1024 * 1024;
+    seg_b2.te_endpoint = "seg_b2";
+    seg_b2.host_id = "host_seg_b";
+    ASSERT_TRUE(service_->MountSegment(seg_b2, b_).has_value());
+
+    auto job = Drain("seg_b");
+    ASSERT_TRUE(job.has_value());
+    std::set<std::string> want;
+    for (int i = 0; i < 6; ++i) {
+        PutOn(a_, "d" + std::to_string(i));
+        want.insert("d" + std::to_string(i));
+    }
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    std::set<std::string> on_c = TakeKeys(c_);
+    const auto more = TakeKeys(c_);
+    on_c.insert(more.begin(), more.end());
+    EXPECT_EQ(on_c, want);
+
+    // The draining client's own DRAM is still backed up elsewhere (off b).
+    PutOn(b_, "from_b", "seg_b2");
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    auto backed = TakeKeys(a_);
+    const auto backed_c = TakeKeys(c_);
+    backed.insert(backed_c.begin(), backed_c.end());
+    EXPECT_EQ(backed, (std::set<std::string>{"from_b"}));
+
+    // Still stopped once the job has succeeded: fill c so b is the only
+    // candidate with space, removing random-choice noise.
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::SUCCEEDED));
+    FillC();
+    PutOn(a_, "after");
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    // c reports room again and picks up the waiting batch in the same
+    // heartbeat.
+    EXPECT_EQ(TakeKeys(c_), (std::set<std::string>{"after"}));
+}
+
+TEST_F(SsdBackupDrainTest, QueuedBatchMovesOffDrainingClient) {
+    FillC();
+    PutOn(a_, "q");  // queued on b, not handed out yet
+    Heartbeat(c_);   // c has room again
+    ASSERT_TRUE(Drain("seg_b").has_value());
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_requeued, 1u);
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    EXPECT_EQ(TakeKeys(c_), (std::set<std::string>{"q"}));
+}
+
+TEST_F(SsdBackupDrainTest, DeliveredBatchRegistersAfterDrain) {
+    FillC();
+    PutOn(a_, "r");
+    auto r = service_->BackupObjectHeartbeat(b_, "seg_b", 0, 1 << 30);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->batches.size(), 1u);
+    const BackupBatch batch = r->batches[0];
+    ASSERT_TRUE(Drain("seg_b").has_value());
+    AckBackup(b_, "seg_b", batch);
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_completed, 1u);
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_requeued, 0u);
+}
+
+TEST_F(SsdBackupDrainTest, SameHostClientAlsoStops) {
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_seg_b");  // b's host
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    ASSERT_TRUE(Drain("seg_b").has_value());
+    for (int i = 0; i < 4; ++i) PutOn(a_, "h" + std::to_string(i));
+    auto on_d = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+    ASSERT_TRUE(on_d.has_value());
+    EXPECT_TRUE(on_d->batches.empty());
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    EXPECT_EQ(TakeKeys(c_), (std::set<std::string>{"h0", "h1", "h2", "h3"}));
+}
+
+TEST_F(SsdBackupDrainTest, CanceledDrainTakesBackupsAgain) {
+    PutOn(b_, "held");
+    ASSERT_TRUE(service_->GetReplicaList("held", TenantId::Default())
+                    .has_value());  // leased: the job cannot move it
+    auto job = Drain("seg_b");
+    ASSERT_TRUE(job.has_value());
+    FillC();
+    PutOn(a_, "p");  // b blocked, c full: the batch waits
+    EXPECT_TRUE(TakeKeys(b_).empty());
+
+    ASSERT_TRUE(service_->CancelDrainJob(*job).has_value());
+    EXPECT_EQ(service_->QuerySegmentStatus("seg_b").value(), SegmentStatus::OK);
+    EXPECT_TRUE(TakeKeys(b_).contains("p"));
+}
+
+// Two real DrainJobs on two segments owned by the same client: canceling one
+// keeps backups blocked until the second is also canceled.
+TEST_F(SsdBackupDrainTest, TwoDrainJobsOnSameClientStayBlockedUntilBothEnd) {
+    Segment seg_b2;
+    seg_b2.id = generate_uuid();
+    seg_b2.name = "seg_b2";
+    seg_b2.base = 0x500000000;
+    seg_b2.size = 64 * 1024 * 1024;
+    seg_b2.te_endpoint = "seg_b2";
+    seg_b2.host_id = "host_seg_b";
+    ASSERT_TRUE(service_->MountSegment(seg_b2, b_).has_value());
+
+    PutOn(b_, "held1", "seg_b");
+    PutOn(b_, "held2", "seg_b2");
+    ASSERT_TRUE(
+        service_->GetReplicaList("held1", TenantId::Default()).has_value());
+    ASSERT_TRUE(
+        service_->GetReplicaList("held2", TenantId::Default()).has_value());
+
+    auto job1 = Drain("seg_b");
+    auto job2 = Drain("seg_b2");
+    ASSERT_TRUE(job1.has_value());
+    ASSERT_TRUE(job2.has_value());
+
+    FillC();
+    ASSERT_TRUE(service_->CancelDrainJob(*job1).has_value());
+    PutOn(a_, "still_blocked");
+    EXPECT_TRUE(TakeKeys(b_).empty());
+
+    ASSERT_TRUE(service_->CancelDrainJob(*job2).has_value());
+    EXPECT_TRUE(TakeKeys(b_).contains("still_blocked"));
+}
+
+// Drain move tests need lease_ttl_ms = 0 so drain can move objects right away.
+class SsdBackupDrainMoveTest : public SsdBackupDrainTest {
+   protected:
+    struct StartedMove {
+        UUID task_id;
+        ReplicaMovePayload payload;
+        TenantId tenant_id{TenantId::Default()};
+    };
+
+    void SetUp() override {
+        lease_ttl_ms_ = 0;
+        SsdBackupMasterTest::SetUp();
+        Mount(c_, "seg_c", 0x300000000);
+        Heartbeat(c_);
+    }
+
+    bool RunDrainToCompletion(const UUID& job_id, const UUID& source_client) {
+        for (int i = 0; i < 120; ++i) {
+            (void)ExecutePendingMoveTasks(source_client);
+            auto q = service_->QueryDrainJob(job_id);
+            if (q.has_value() && q->status == JobStatus::SUCCEEDED) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return WaitForStatus(job_id, JobStatus::SUCCEEDED);
+    }
+
+    void PreparePrimaryOnAAndBackupOnB(const std::string& key) {
+        FillC();
+        PutOn(a_, key);
+        DrainOffloadMailbox(a_, "seg_a");
+        auto b_resp = Heartbeat(b_);
+        ASSERT_EQ(b_resp.batches.size(), 1u);
+        AckBackup(b_, "seg_b", b_resp.batches[0]);
+        Heartbeat(c_);
+        const std::string desc = Describe(key);
+        ASSERT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+            << desc;
+        ASSERT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+            << desc;
+    }
+
+    void FetchAndStartOneMove(const UUID& client_id, StartedMove* out) {
+        bool started = false;
+        for (int i = 0; i < 120 && !started; ++i) {
+            auto fetched = service_->FetchTasks(client_id, /*batch_size=*/1);
+            ASSERT_TRUE(fetched.has_value());
+            for (const auto& assignment : *fetched) {
+                if (assignment.type != TaskType::REPLICA_MOVE) continue;
+                ReplicaMovePayload payload;
+                struct_json::from_json(payload, assignment.payload);
+                const TenantId tenant_id(payload.tenant_id);
+                ASSERT_TRUE(service_
+                                ->MoveStart(client_id, payload.key, tenant_id,
+                                            payload.source, payload.target)
+                                .has_value());
+                out->task_id = assignment.id;
+                out->payload = std::move(payload);
+                out->tenant_id = tenant_id;
+                started = true;
+                break;
+            }
+            if (!started) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        ASSERT_TRUE(started);
+    }
+
+    void AssertReplacementTaskActive(const std::string& key,
+                                     const UUID& expected_client) {
+        auto obj = MasterServiceTestPeer::WriteObject(
+            *service_, {TenantId::Default(), key});
+        ASSERT_TRUE(obj.has_value());
+        ASSERT_TRUE(obj->state().offloading_task.has_value());
+        EXPECT_TRUE(obj->state().offloading_task->replace_primary);
+        EXPECT_TRUE(
+            obj->state().offloading_task->HasMirrorClient(expected_client));
+        const auto* src = obj->metadata().GetReplicaByID(
+            obj->state().offloading_task->source_id);
+        ASSERT_NE(src, nullptr);
+        EXPECT_GT(src->get_refcnt(), 0);
+    }
+};
+
+// A DrainJob that exhausts its retry budget transitions to FAILED and
+// restores backup eligibility for its source client.
+TEST_F(SsdBackupDrainMoveTest, FailedDrainJobRestoresBackupEligibility) {
+    PutOn(b_, "fail_k");
+    auto job = Drain("seg_b");
+    ASSERT_TRUE(job.has_value());
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        bool failed_one = false;
+        for (int i = 0; i < 100 && !failed_one; ++i) {
+            failed_one = FailPendingMoveTasks(b_);
+            if (!failed_one) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        ASSERT_TRUE(failed_one) << "attempt=" << attempt;
+    }
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::FAILED));
+    EXPECT_EQ(service_->QuerySegmentStatus("seg_b").value(), SegmentStatus::OK);
+
+    FillC();
+    PutOn(a_, "after_fail");
+    EXPECT_EQ(TakeKeys(b_), (std::set<std::string>{"after_fail"}));
+}
+
+// Target selection avoids the backup host when another healthy target exists;
+// after the move, a primary SSD on the draining source is replaced by a fresh
+// primary offload on the new DRAM owner, and the valid off-host backup is kept
+// without queueing a duplicate backup.
+TEST_F(SsdBackupDrainMoveTest,
+       MoveAvoidsBackupHostAndReplacesDrainingPrimarySsd) {
+    // a has the object's DRAM + primary SSD; b holds its backup; c is a clean
+    // third host that also has slightly higher DRAM usage than b so naive
+    // lowest-utilization selection would have picked b (the backup host).
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_move"));
+    // Raise c's DRAM usage slightly above b's so only backup-avoidance picks c.
+    PutOn(c_, "pad_c");
+    DrainOffloadMailbox(c_, "seg_c");
+    (void)TakeKeys(a_);
+    (void)TakeKeys(b_);
+
+    const uint64_t dispatched_before =
+        service_->GetSsdBackupStatsForTest().batches_dispatched;
+
+    auto job = Drain("seg_a");
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // DRAM landed on c (avoiding backup holder b).
+    auto list = service_->GetReplicaList("k_move", TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    bool mem_on_c = false;
+    for (const auto& r : list->replicas) {
+        if (r.is_memory_replica() &&
+            r.get_memory_descriptor().buffer_descriptor.transport_endpoint_ ==
+                "seg_c") {
+            mem_on_c = true;
+        }
+    }
+    EXPECT_TRUE(mem_on_c) << Describe("k_move");
+
+    // ReprotectAfterDrainMove queued a replacement primary offload on c and
+    // kept b's valid off-host backup without dispatching another backup.
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_move");
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_move");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_dispatched,
+              dispatched_before);
+}
+
+// When the only allowed target is the backup host, drain falls back to it and
+// ReconcileBackup queues a new off-host backup onto another healthy host
+// (avoiding both the new DRAM/primary host and the drained source host).
+TEST_F(SsdBackupDrainMoveTest,
+       MoveOntoBackupHostFallbackRequeuesOffHostBackup) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_fb"));
+
+    // Restrict target_segments to seg_b (the backup host) to force fallback.
+    auto job = Drain({"seg_a"}, {"seg_b"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // Replacement primary offload lands on b and clears b's stale backup copy.
+    auto b_offloads = PollOffload(b_);
+    ASSERT_EQ(b_offloads.size(), 1u);
+    EXPECT_EQ(b_offloads[0].key, "k_fb");
+    CompleteOffload(b_, "seg_b", b_offloads);
+
+    const std::string after_primary = Describe("k_fb");
+    EXPECT_NE(after_primary.find("primary=" + UuidToString(b_)),
+              std::string::npos)
+        << after_primary;
+    EXPECT_NE(after_primary.find("backup=-\t"), std::string::npos)
+        << after_primary;
+
+    // A new backup was queued off b and off draining a -> lands on c.
+    EXPECT_TRUE(TakeKeys(a_).empty());
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    auto c_resp = Heartbeat(c_);
+    ASSERT_EQ(c_resp.batches.size(), 1u);
+    ASSERT_EQ(c_resp.batches[0].tasks.size(), 1u);
+    EXPECT_EQ(c_resp.batches[0].tasks[0].key, "k_fb");
+    AckBackup(c_, "seg_c", c_resp.batches[0]);
+
+    const std::string desc = Describe("k_fb");
+    EXPECT_NE(desc.find("primary=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// Reverse completion order of fallback onto backup host B: C registers the
+// repaired off-host backup before B's replacement primary ACK arrives; B's
+// primary replacement must keep C's new backup intact.
+TEST_F(SsdBackupDrainMoveTest,
+       ReplacementPrimaryKeepsNewOffHostBackupOnOtherClient) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_fb_rev"));
+
+    auto job = Drain({"seg_a"}, {"seg_b"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // C completes the repaired off-host backup first.
+    auto c_resp = Heartbeat(c_);
+    ASSERT_EQ(c_resp.batches.size(), 1u);
+    ASSERT_EQ(c_resp.batches[0].tasks.size(), 1u);
+    EXPECT_EQ(c_resp.batches[0].tasks[0].key, "k_fb_rev");
+    AckBackup(c_, "seg_c", c_resp.batches[0]);
+
+    // B then completes its replacement primary offload: A's old primary is
+    // replaced by B, while C's backup stays registered.
+    auto b_offloads = PollOffload(b_);
+    ASSERT_EQ(b_offloads.size(), 1u);
+    EXPECT_EQ(b_offloads[0].key, "k_fb_rev");
+    CompleteOffload(b_, "seg_b", b_offloads);
+
+    const std::string desc = Describe("k_fb_rev");
+    EXPECT_NE(desc.find("primary=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// When the non-backup candidate has insufficient free DRAM for the object (even
+// with lower utilization ratio than the backup host), the first drain attempt
+// falls back directly to the backup host that has room without wasting a failed
+// allocation on the full candidate.
+TEST_F(SsdBackupDrainMoveTest,
+       MoveFallsBackToBackupHostWhenPreferredTargetIsFull) {
+    constexpr uint64_t kMiB = 1024 * 1024;
+    // Mount d with a 2 MiB segment and occupy 1 MiB (50% util, 1 MiB free).
+    const UUID d = generate_uuid();
+    Segment seg_d;
+    seg_d.id = generate_uuid();
+    seg_d.name = "seg_d";
+    seg_d.base = 0x400000000;
+    seg_d.size = 2 * kMiB;
+    seg_d.te_endpoint = "seg_d";
+    seg_d.host_id = "host_d";
+    ASSERT_TRUE(service_->MountSegment(seg_d, d).has_value());
+
+    // Put a 2 MiB object on A (primary on A, backup on B).
+    FillC();
+    PutOn(a_, "k_big", "seg_a", 2 * kMiB);
+    DrainOffloadMailbox(a_, "seg_a");
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    // Give B higher utilization (75%: 48/64 MiB, 16 MiB free >= 2 MiB) than D
+    // (50%: 1/2 MiB, 1 MiB free < 2 MiB) so only the room check prefers B.
+    PutOn(b_, "pad_b1", "seg_b", 32 * kMiB);
+    PutOn(b_, "pad_b2", "seg_b", 16 * kMiB);
+    PutOn(d, "pad_d", "seg_d", 1 * kMiB);
+    DrainOffloadMailbox(b_, "seg_b");
+    (void)TakeKeys(a_);
+    (void)TakeKeys(b_);
+    (void)TakeKeys(c_);
+
+    // Verify the actual allocator capacities/usages match the test premise.
+    const auto b_stat = service_->QuerySegments("seg_b");
+    const auto d_stat = service_->QuerySegments("seg_d");
+    ASSERT_TRUE(b_stat.has_value());
+    ASSERT_TRUE(d_stat.has_value());
+    ASSERT_GT(b_stat->second, b_stat->first);
+    ASSERT_GE(b_stat->second - b_stat->first, 2 * kMiB);
+    ASSERT_GT(d_stat->second, d_stat->first);
+    ASSERT_LT(d_stat->second - d_stat->first, 2 * kMiB);
+    ASSERT_LT(static_cast<double>(d_stat->first) /
+                  static_cast<double>(d_stat->second),
+              static_cast<double>(b_stat->first) /
+                  static_cast<double>(b_stat->second));
+
+    auto job = Drain({"seg_a"}, {"seg_b", "seg_d"});
+    ASSERT_TRUE(job.has_value());
+
+    StartedMove move;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move));
+    EXPECT_EQ(move.payload.key, "k_big");
+    EXPECT_EQ(move.payload.target, "seg_b");
+    ASSERT_TRUE(
+        service_->MoveEnd(a_, move.payload.key, move.tenant_id).has_value());
+    TaskCompleteRequest done;
+    done.id = move.task_id;
+    done.status = TaskStatus::SUCCESS;
+    done.message = "move_done";
+    ASSERT_TRUE(service_->MarkTaskToComplete(a_, done).has_value());
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::SUCCEEDED));
+
+    auto q = service_->QueryDrainJob(*job);
+    ASSERT_TRUE(q.has_value());
+    EXPECT_EQ(q->failed_units, 0u);
+    EXPECT_EQ(q->succeeded_units, 1u);
+
+    auto b_offloads = PollOffload(b_);
+    ASSERT_EQ(b_offloads.size(), 1u);
+    EXPECT_EQ(b_offloads[0].key, "k_big");
+    CompleteOffload(b_, "seg_b", b_offloads);
+    EXPECT_NE(Describe("k_big").find("backup=-\t"), std::string::npos)
+        << Describe("k_big");
+
+    auto c_resp = Heartbeat(c_);
+    ASSERT_EQ(c_resp.batches.size(), 1u);
+    ASSERT_EQ(c_resp.batches[0].tasks.size(), 1u);
+    EXPECT_EQ(c_resp.batches[0].tasks[0].key, "k_big");
+    AckBackup(c_, "seg_c", c_resp.batches[0]);
+
+    const std::string desc = Describe("k_big");
+    EXPECT_NE(desc.find("primary=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// Once a scheduling round fills its concurrency slots, skipping backup
+// avoidance for excess keys keeps blocked_units accurate (including targetless
+// keys visited after plans.size() == slots) and preserves first-attempt backup
+// avoidance when excess movable keys are scheduled in later rounds.
+TEST_F(SsdBackupDrainMoveTest,
+       DrainSlotLimitPreservesBlockedUnitsAndLaterBackupAvoidance) {
+    FillC();
+    PutOn(a_, "k_slot_1");
+    PutOn(a_, "k_slot_2");
+    DrainOffloadMailbox(a_, "seg_a");
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 2u);
+    for (const auto& batch : b_resp.batches) {
+        AckBackup(b_, "seg_b", batch);
+    }
+    Heartbeat(c_);
+    // Raise C's DRAM usage slightly above B's so only backup avoidance picks C.
+    PutOn(c_, "pad_c");
+    DrainOffloadMailbox(c_, "seg_c");
+
+    // Place a lease-free key whose DRAM replicas already occupy seg_a, seg_b,
+    // and seg_c (leaving no valid drain target), and pick a key name that
+    // ReadCursor visits after at least one movable key so it is
+    // deterministically evaluated after plans.size() == slots in Round 1.
+    std::string notarget_key;
+    const auto* ns = MasterServiceTestPeer::Namespaces(*service_).Lookup(
+        TenantId::Default());
+    ASSERT_NE(ns, nullptr);
+    for (int attempt = 0; attempt < 64 && notarget_key.empty(); ++attempt) {
+        const std::string candidate =
+            "k_slot_notarget_" + std::to_string(attempt);
+        ReplicateConfig rc;
+        rc.replica_num = 3;
+        ASSERT_TRUE(
+            service_->PutStart(a_, candidate, TenantId::Default(), 1024, rc)
+                .has_value());
+        ASSERT_TRUE(service_
+                        ->PutEnd(a_, candidate, TenantId::Default(),
+                                 ReplicaType::MEMORY)
+                        .has_value());
+        bool saw_movable = false;
+        bool candidate_after_movable = false;
+        for (auto obj : ns->objects.ReadCursor()) {
+            const std::string& k = obj.key();
+            if (k == "k_slot_1" || k == "k_slot_2") {
+                saw_movable = true;
+            } else if (k == candidate) {
+                candidate_after_movable = saw_movable;
+                break;
+            }
+        }
+        if (candidate_after_movable) {
+            notarget_key = candidate;
+        } else {
+            ASSERT_TRUE(
+                service_->Remove(candidate, TenantId::Default(), /*force=*/true)
+                    .has_value());
+        }
+    }
+    ASSERT_FALSE(notarget_key.empty());
+    DrainOffloadMailbox(a_, "seg_a");
+    DrainOffloadMailbox(b_, "seg_b");
+    DrainOffloadMailbox(c_, "seg_c");
+    (void)TakeKeys(a_);
+    (void)TakeKeys(b_);
+    (void)TakeKeys(c_);
+    {
+        auto list = service_->GetReplicaList(notarget_key, TenantId::Default());
+        ASSERT_TRUE(list.has_value());
+        std::set<std::string> mem_segs;
+        for (const auto& r : list->replicas) {
+            if (r.is_memory_replica()) {
+                mem_segs.insert(r.get_memory_descriptor()
+                                    .buffer_descriptor.transport_endpoint_);
+            }
+        }
+        ASSERT_EQ(mem_segs, (std::set<std::string>{"seg_a", "seg_b", "seg_c"}));
+    }
+
+    auto job = Drain({"seg_a"}, {"seg_b", "seg_c"}, /*max_concurrency=*/1);
+    ASSERT_TRUE(job.has_value());
+
+    // Round 1: exactly one movable key is dispatched to C (avoiding B), while
+    // blocked_units counts only the targetless key visited after slots filled
+    // (not the unscheduled movable key).
+    StartedMove move1;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move1));
+    EXPECT_EQ(move1.payload.target, "seg_c");
+    auto extra = service_->FetchTasks(a_, /*batch_size=*/16);
+    ASSERT_TRUE(extra.has_value());
+    EXPECT_TRUE(extra->empty());
+    auto q1 = service_->QueryDrainJob(*job);
+    ASSERT_TRUE(q1.has_value());
+    EXPECT_EQ(q1->active_units, 1u);
+    EXPECT_EQ(q1->blocked_units, 1u);
+
+    ASSERT_TRUE(
+        service_->MoveEnd(a_, move1.payload.key, move1.tenant_id).has_value());
+    TaskCompleteRequest done1;
+    done1.id = move1.task_id;
+    done1.status = TaskStatus::SUCCESS;
+    done1.message = "move1_done";
+    ASSERT_TRUE(service_->MarkTaskToComplete(a_, done1).has_value());
+
+    // Round 2: the second movable key now gets its slot and still avoids B.
+    StartedMove move2;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move2));
+    EXPECT_NE(move2.payload.key, move1.payload.key);
+    EXPECT_EQ(move2.payload.target, "seg_c");
+    ASSERT_TRUE(
+        service_->MoveEnd(a_, move2.payload.key, move2.tenant_id).has_value());
+    TaskCompleteRequest done2;
+    done2.id = move2.task_id;
+    done2.status = TaskStatus::SUCCESS;
+    done2.message = "move2_done";
+    ASSERT_TRUE(service_->MarkTaskToComplete(a_, done2).has_value());
+
+    bool both_done = false;
+    for (int i = 0; i < 120; ++i) {
+        auto q = service_->QueryDrainJob(*job);
+        if (q.has_value() && q->succeeded_units == 2u &&
+            q->active_units == 0u && q->blocked_units == 1u) {
+            both_done = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(both_done);
+    ASSERT_TRUE(service_->CancelDrainJob(*job).has_value());
+}
+
+// B and C have equal DRAM usage. Normal placement picks B first in the
+// requested order, but the initial move should avoid B's backup.
+TEST_F(SsdBackupDrainMoveTest, RetryDropsBackupPreferenceAndRepairsBackup) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("retry"));
+
+    const auto job = Drain({"seg_a"}, {"seg_b", "seg_c"});
+    ASSERT_TRUE(job.has_value());
+    // Report a generic failure. Both retries must use normal placement.
+    for (const auto* target : {"seg_c", "seg_b"}) {
+        bool failed = false;
+        for (int i = 0; i < 120 && !failed; ++i) {
+            failed = FailPendingMoveTasks(a_, target);
+            if (!failed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        ASSERT_TRUE(failed);
+    }
+    bool moved = false;
+    for (int i = 0; i < 120 && !moved; ++i) {
+        moved = ExecutePendingMoveTasks(a_);
+        if (!moved) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(moved);
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::SUCCEEDED));
+
+    const auto offloads = PollOffload(b_);
+    ASSERT_EQ(offloads.size(), 1u);
+    EXPECT_EQ(offloads.front().key, "retry");
+    CompleteOffload(b_, "seg_b", offloads);
+    const auto repair = Heartbeat(c_);
+    ASSERT_EQ(repair.batches.size(), 1u);
+    ASSERT_EQ(repair.batches.front().tasks.size(), 1u);
+    EXPECT_EQ(repair.batches.front().tasks.front().key, "retry");
+    AckBackup(c_, "seg_c", repair.batches.front());
+    EXPECT_NE(Describe("retry").find("backup=" + UuidToString(c_)),
+              std::string::npos);
+}
+
+// When the existing primary SSD already lives on a healthy (non-draining)
+// node, moving DRAM off a draining node keeps that healthy primary SSD and
+// does not trigger a redundant primary offload on the new DRAM owner.
+TEST_F(SsdBackupDrainMoveTest, MoveKeepsHealthyPrimarySsdWithoutOffload) {
+    // Put directly on a, but register primary SSD on healthy client b
+    // (simulating an object promoted from b's SSD onto a's DRAM), and backup on
+    // c.
+    PutOn(a_, "k_keep");
+    // Cancel/drain a's queued offload without registering on a, then register
+    // primary on b.
+    (void)PollOffload(a_);
+    StorageObjectMetadata nack_meta;
+    nack_meta.data_size = -1;
+    ASSERT_TRUE(
+        service_
+            ->NotifyOffloadSuccess(
+                a_,
+                {OffloadTaskItem{.tenant_id = TenantId::Default().value(),
+                                 .key = "k_keep",
+                                 .size = 1024}},
+                {nack_meta})
+            .has_value());
+    PrimaryOffload(b_, "k_keep");
+    // Drain whatever initial backup batch was dispatched for k_keep and ACK on
+    // c.
+    (void)TakeKeys(b_);
+    auto c_resp = Heartbeat(c_);
+    if (!c_resp.batches.empty()) {
+        AckBackup(c_, "seg_c", c_resp.batches[0]);
+    }
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+
+    // Move DRAM from a to d; b holds the healthy primary SSD.
+    auto job = Drain({"seg_a"}, {"seg_d"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // d must NOT be asked to write a redundant primary SSD; b remains primary.
+    EXPECT_TRUE(PollOffload(d).empty());
+    const std::string desc = Describe("k_keep");
+    EXPECT_NE(desc.find("primary=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+// P1-2: when the departing source already polled its initial primary offload
+// before the drain move completed, the master keeps that in-flight marker
+// (preserving UpsertStart's OBJECT_HAS_REPLICATION_TASK guard and ignoring
+// unrelated clients) and hands off a replacement primary offload to the new
+// DRAM owner once the source settles with ACK.
+TEST_F(SsdBackupDrainMoveTest,
+       InFlightSourceOffloadRelaysOnAckAndRejectsUpsert) {
+    FillC();
+    PutOn(a_, "k_race");
+    // Source a polls its offload before drain moves the DRAM copy, so the
+    // initial offload is in flight and cannot be canceled from the mailbox.
+    auto a_inflight_offload = PollOffload(a_);
+    ASSERT_EQ(a_inflight_offload.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // While a's offload is still in flight, c is not queued yet and Upsert is
+    // rejected so a late V1 ACK cannot pollute a V2 object.
+    EXPECT_TRUE(PollOffload(c_).empty());
+    ReplicateConfig upsert_cfg;
+    upsert_cfg.replica_num = 1;
+    auto upsert_res = service_->UpsertStart(c_, "k_race", TenantId::Default(),
+                                            1024, upsert_cfg);
+    ASSERT_FALSE(upsert_res.has_value());
+    EXPECT_EQ(upsert_res.error(), ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+
+    // An unrelated client's NACK must not settle a's task.
+    StorageObjectMetadata nack_meta;
+    nack_meta.data_size = -1;
+    ASSERT_TRUE(
+        service_->NotifyOffloadSuccess(b_, a_inflight_offload, {nack_meta})
+            .has_value());
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    // A size-mismatched report from a must neither settle the in-flight task
+    // nor register a wrong-sized primary SSD nor relay early to c.
+    StorageObjectMetadata bad_meta;
+    bad_meta.data_size = 512;
+    bad_meta.transport_endpoint = "seg_a";
+    ASSERT_TRUE(
+        service_->NotifyOffloadSuccess(a_, a_inflight_offload, {bad_meta})
+            .has_value());
+    EXPECT_TRUE(PollOffload(c_).empty());
+    EXPECT_NE(Describe("k_race").find("primary=-\t"), std::string::npos)
+        << Describe("k_race");
+    auto upsert_after_bad = service_->UpsertStart(
+        c_, "k_race", TenantId::Default(), 1024, upsert_cfg);
+    ASSERT_FALSE(upsert_after_bad.has_value());
+    EXPECT_EQ(upsert_after_bad.error(), ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+
+    // Once departing source a settles with ACK, replacement primary offload is
+    // immediately queued on c; c's completion replaces a cleanly.
+    CompleteOffload(a_, "seg_a", a_inflight_offload);
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_race");
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_race");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+// P1-2: if the departing source's in-flight offload settles with NACK, the
+// master still hands off a replacement primary offload to the new DRAM owner.
+TEST_F(SsdBackupDrainMoveTest, InFlightSourceOffloadRelaysOnNack) {
+    FillC();
+    PutOn(a_, "k_nack_relay");
+    auto a_inflight_offload = PollOffload(a_);
+    ASSERT_EQ(a_inflight_offload.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    StorageObjectMetadata nack_meta;
+    nack_meta.data_size = -1;
+    ASSERT_TRUE(
+        service_->NotifyOffloadSuccess(a_, a_inflight_offload, {nack_meta})
+            .has_value());
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_nack_relay");
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_nack_relay");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+// P1-2: if the departing source never sends ACK or NACK and its in-flight
+// offload expires at TTL, expiry cleanup hands off the replacement primary
+// offload to the new DRAM owner.
+TEST_F(SsdBackupDrainMoveTest, InFlightSourceOffloadRelaysOnTtlExpiry) {
+    FillC();
+    PutOn(a_, "k_ttl_relay");
+    auto a_inflight_offload = PollOffload(a_);
+    ASSERT_EQ(a_inflight_offload.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    MasterServiceTestPeer(*service_).DiscardExpiredProcessingReplicas(
+        TenantId::Default(),
+        std::chrono::system_clock::now() + std::chrono::seconds(700));
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_ttl_relay");
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_ttl_relay");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+// P1-2 negative guards on relay: do not enqueue onto a target that also
+// entered drain, and do not resurrect an object removed before settle.
+TEST_F(SsdBackupDrainMoveTest,
+       InFlightSourceOffloadRelaySkipsBlockedTargetAndDeletedObject) {
+    FillC();
+    PutOn(a_, "k_blocked_tgt");
+    PutOn(a_, "k_deleted_obj");
+    auto a_inflight = PollOffload(a_);
+    ASSERT_EQ(a_inflight.size(), 2u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 2u);
+    for (const auto& batch : b_resp.batches) {
+        AckBackup(b_, "seg_b", batch);
+    }
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // Delete k_deleted_obj before a settles with NACK.
+    ASSERT_TRUE(
+        service_->Remove("k_deleted_obj", TenantId::Default(), /*force=*/true)
+            .has_value());
+    // Put c into drain before a settles k_blocked_tgt.
+    ASSERT_TRUE(Drain({"seg_c"}, {"seg_b"}).has_value());
+
+    for (const auto& task : a_inflight) {
+        if (task.key == "k_deleted_obj") {
+            StorageObjectMetadata nack_meta;
+            nack_meta.data_size = -1;
+            ASSERT_TRUE(service_->NotifyOffloadSuccess(a_, {task}, {nack_meta})
+                            .has_value());
+        } else {
+            CompleteOffload(a_, "seg_a", {task});
+        }
+    }
+
+    EXPECT_TRUE(PollOffload(c_).empty());
+    auto deleted_list =
+        service_->GetReplicaList("k_deleted_obj", TenantId::Default());
+    ASSERT_FALSE(deleted_list.has_value());
+    EXPECT_EQ(deleted_list.error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+
+// P1-3: MoveEnd committed DRAM onto the backup host, then MarkTaskToComplete
+// reported FAILED (e.g. lost ACK / client error). Drain re-verifies the actual
+// replica layout, keeps failed_units accounting, and still triggers primary SSD
+// replacement and off-host backup repair.
+TEST_F(SsdBackupDrainMoveTest,
+       MoveCommittedButTaskFailedReprotectsPrimaryAndBackup) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_lost_ack"));
+
+    auto job = Drain({"seg_a"}, {"seg_b"});
+    ASSERT_TRUE(job.has_value());
+
+    StartedMove move;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move));
+    ASSERT_TRUE(
+        service_->MoveEnd(a_, move.payload.key, move.tenant_id).has_value());
+    TaskCompleteRequest failed;
+    failed.id = move.task_id;
+    failed.status = TaskStatus::FAILED;
+    failed.message = "simulated_ack_failure";
+    ASSERT_TRUE(service_->MarkTaskToComplete(a_, failed).has_value());
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::SUCCEEDED));
+
+    auto query = service_->QueryDrainJob(*job);
+    ASSERT_TRUE(query.has_value());
+    EXPECT_GE(query->failed_units, 1u);
+    EXPECT_EQ(query->succeeded_units, 0u);
+
+    auto b_offloads = PollOffload(b_);
+    ASSERT_EQ(b_offloads.size(), 1u);
+    EXPECT_EQ(b_offloads[0].key, "k_lost_ack");
+    CompleteOffload(b_, "seg_b", b_offloads);
+
+    auto c_resp = Heartbeat(c_);
+    ASSERT_EQ(c_resp.batches.size(), 1u);
+    ASSERT_EQ(c_resp.batches[0].tasks.size(), 1u);
+    EXPECT_EQ(c_resp.batches[0].tasks[0].key, "k_lost_ack");
+    AckBackup(c_, "seg_c", c_resp.batches[0]);
+
+    const std::string desc = Describe("k_lost_ack");
+    EXPECT_NE(desc.find("primary=" + UuidToString(b_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// P1-3: MoveEnd committed, then the task record was pruned from task_manager_
+// before RefreshDrainJobTasks inspected it. The missing-task branch must still
+// re-verify the committed move and trigger SSD re-protection.
+TEST_F(SsdBackupDrainMoveTest, MoveCommittedButTaskMissingReprotects) {
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    config.task_manager_config.max_total_finished_tasks = 0;
+    service_.reset();
+    service_ = std::make_unique<MasterService>(config);
+    Mount(a_, "seg_a", 0x100000000);
+    Mount(b_, "seg_b", 0x200000000);
+    Mount(c_, "seg_c", 0x300000000);
+    Heartbeat(a_);
+    Heartbeat(b_);
+    Heartbeat(c_);
+
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_pruned"));
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+
+    StartedMove move;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move));
+    ASSERT_TRUE(
+        service_->MoveEnd(a_, move.payload.key, move.tenant_id).has_value());
+    // Complete and prune under one task_manager_ write lock so the drain
+    // dispatch thread deterministically observes a missing task.
+    {
+        auto access =
+            MasterServiceTestPeer::TaskManager(*service_).get_write_access();
+        ASSERT_EQ(access.complete_task(a_, move.task_id, TaskStatus::SUCCESS,
+                                       "done_then_pruned"),
+                  ErrorCode::OK);
+        access.prune_finished_tasks();
+    }
+    ASSERT_FALSE(MasterServiceTestPeer::TaskManager(*service_)
+                     .get_read_access()
+                     .find_task_by_id(move.task_id)
+                     .has_value());
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::SUCCEEDED));
+
+    auto query = service_->QueryDrainJob(*job);
+    ASSERT_TRUE(query.has_value());
+    EXPECT_GE(query->failed_units, 1u);
+    EXPECT_EQ(query->succeeded_units, 0u);
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_pruned");
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_pruned");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+// P1-3 negative guards: a task that failed without MoveEnd (source still
+// present, either with no target or with a PROCESSING target) must not trigger
+// SSD re-protection.
+TEST_F(SsdBackupDrainMoveTest, FailedOrProcessingMoveDoesNotReprotect) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_no_commit"));
+
+    const uint64_t dispatched_before =
+        service_->GetSsdBackupStatsForTest().batches_dispatched;
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+
+    // Attempt 1: fail without starting the move (source still on a, no target).
+    bool failed1 = false;
+    for (int i = 0; i < 120 && !failed1; ++i) {
+        failed1 = FailPendingMoveTasks(a_);
+        if (!failed1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(failed1);
+
+    // Attempt 2: call MoveStart so target on c is PROCESSING, then report
+    // FAILED without MoveEnd.
+    StartedMove move;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move));
+    TaskCompleteRequest failed;
+    failed.id = move.task_id;
+    failed.status = TaskStatus::FAILED;
+    failed.message = "failed_while_processing";
+    ASSERT_TRUE(service_->MarkTaskToComplete(a_, failed).has_value());
+
+    // Wait for RefreshDrainJobTasks to process the second failure.
+    bool saw_two_failures = false;
+    for (int i = 0; i < 120; ++i) {
+        auto q = service_->QueryDrainJob(*job);
+        if (q.has_value() && q->failed_units >= 2u && q->active_units == 0u) {
+            saw_two_failures = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(saw_two_failures);
+
+    EXPECT_TRUE(PollOffload(c_).empty());
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().batches_dispatched,
+              dispatched_before);
+
+    // Clean up the in-flight MoveStart so the object returns to clean state.
+    ASSERT_TRUE(service_->MoveRevoke(a_, "k_no_commit", TenantId::Default())
+                    .has_value());
+}
+
+// P1-3 negative guard: if a key is removed and re-put with a new version
+// before a failed drain task is refreshed, the stale task must not trigger
+// re-protection for the replacement object.
+TEST_F(SsdBackupDrainMoveTest, ReplacedObjectDoesNotReprotect) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_repl"));
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+
+    StartedMove move;
+    ASSERT_NO_FATAL_FAILURE(FetchAndStartOneMove(a_, &move));
+    ASSERT_TRUE(
+        service_->MoveEnd(a_, move.payload.key, move.tenant_id).has_value());
+
+    // Replace the object with a brand-new version on c, and NACK its own
+    // initial offload so c has no primary SSD and no offloading task; only the
+    // version guard prevents the stale failed move from re-enqueueing an
+    // offload on c.
+    ASSERT_TRUE(
+        service_->Remove("k_repl", move.tenant_id, /*force=*/true).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    PutOn(c_, "k_repl");
+    auto new_offload = PollOffload(c_);
+    ASSERT_EQ(new_offload.size(), 1u);
+    StorageObjectMetadata nack_meta;
+    nack_meta.data_size = -1;
+    ASSERT_TRUE(service_->NotifyOffloadSuccess(c_, new_offload, {nack_meta})
+                    .has_value());
+    (void)TakeKeys(b_);
+
+    TaskCompleteRequest failed;
+    failed.id = move.task_id;
+    failed.status = TaskStatus::FAILED;
+    failed.message = "stale_failed_after_replace";
+    ASSERT_TRUE(service_->MarkTaskToComplete(a_, failed).has_value());
+    ASSERT_TRUE(WaitForStatus(*job, JobStatus::SUCCEEDED));
+
+    EXPECT_TRUE(PollOffload(c_).empty());
+}
+
+// Replacement primary SSD must not erase the readable primary SSD on A when
+// the target client C has become SUSPECTED (retaining but not serving).
+TEST_F(SsdBackupDrainMoveTest, ReplacementPrimaryRefusedWhenTargetSuspected) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_suspect"));
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_suspect");
+
+    // C transitions to SUSPECTED before reporting offload completion.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, c_, ClientLivenessState::SUSPECTED);
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_suspect");
+    EXPECT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// Replacement primary SSD must not replace A's primary SSD if target C has
+// also entered drain before C's completion arrives.
+TEST_F(SsdBackupDrainMoveTest, ReplacementPrimaryRefusedWhenTargetDraining) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_tgt_drain"));
+
+    auto job_a = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job_a.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job_a, a_));
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    ASSERT_TRUE(Drain({"seg_c"}, {"seg_b"}).has_value());
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_tgt_drain");
+    EXPECT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// If A's drain job was canceled before C's replacement offload completes, A's
+// primary SSD is healthy again and must not be replaced by C.
+TEST_F(SsdBackupDrainMoveTest,
+       ReplacementPrimaryRefusedWhenSourceDrainCanceled) {
+    FillC();
+    PutOn(a_, "k_cancel_src");
+    PutOn(a_, "k_anchor");
+    DrainOffloadMailbox(a_, "seg_a");
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 2u);
+    for (const auto& batch : b_resp.batches) {
+        AckBackup(b_, "seg_b", batch);
+    }
+    Heartbeat(c_);
+
+    // Hold a long read lease on k_anchor so job_a stays RUNNING (cancelable
+    // once k_cancel_src finishes moving).
+    {
+        auto obj = MasterServiceTestPeer::WriteObject(
+            *service_, {TenantId::Default(), "k_anchor"});
+        ASSERT_TRUE(obj.has_value());
+        obj->metadata().GrantReadLease(std::chrono::milliseconds(60000));
+    }
+
+    auto job_a = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job_a.has_value());
+    for (int i = 0; i < 120; ++i) {
+        (void)ExecutePendingMoveTasks(a_);
+        auto q = service_->QueryDrainJob(*job_a);
+        if (q.has_value() && q->succeeded_units >= 1u && q->active_units == 0u)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_cancel_src");
+
+    ASSERT_TRUE(service_->CancelDrainJob(*job_a).has_value());
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    const std::string desc = Describe("k_cancel_src");
+    EXPECT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// A ScanMeta report from C while C's replacement offload is still pending in
+// C's mailbox must not consume the replacement task or replace A's primary SSD;
+// once C actually polls and completes the replacement task, C replaces A.
+TEST_F(SsdBackupDrainMoveTest,
+       PendingScanMetaDoesNotConsumeReplacementOffload) {
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_scanmeta"));
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    // Do NOT poll C's offload mailbox yet: simulate a ScanMeta report from C.
+    OffloadTaskItem scan_item{.tenant_id = TenantId::Default().value(),
+                              .key = "k_scanmeta",
+                              .size = 1024};
+    CompleteOffload(c_, "seg_c", {scan_item});
+
+    // A must remain primary, and C's real replacement offload must still be
+    // pending in C's mailbox.
+    std::string desc = Describe("k_scanmeta");
+    EXPECT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_scanmeta");
+    CompleteOffload(c_, "seg_c", c_offloads);
+
+    desc = Describe("k_scanmeta");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+}
+
+// A replacement offload completion whose data_size mismatches the object's
+// TotalLength must be rejected without falling through to ordinary registration
+// even when no primary SSD exists yet.
+TEST_F(SsdBackupDrainMoveTest,
+       ReplacementPrimarySizeMismatchDoesNotFallThroughToRegister) {
+    FillC();
+    PutOn(a_, "k_badsize");
+    // Drop A's initial offload with NACK so the object has no primary SSD.
+    auto a_offload = PollOffload(a_);
+    ASSERT_EQ(a_offload.size(), 1u);
+    StorageObjectMetadata nack_meta;
+    nack_meta.data_size = -1;
+    ASSERT_TRUE(
+        service_->NotifyOffloadSuccess(a_, a_offload, {nack_meta}).has_value());
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    StorageObjectMetadata bad_meta;
+    bad_meta.data_size = 512;  // object is 1024 bytes
+    bad_meta.transport_endpoint = "seg_c";
+    // Send the mismatched-size report twice: neither may consume the active
+    // replacement task or fall through to ordinary registration.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(service_->NotifyOffloadSuccess(c_, c_offloads, {bad_meta})
+                        .has_value());
+        const std::string desc = Describe("k_badsize");
+        EXPECT_NE(desc.find("primary=-\t"), std::string::npos) << desc;
+        ASSERT_NO_FATAL_FAILURE(AssertReplacementTaskActive("k_badsize", c_));
+    }
+
+    // Now the real 1024-byte completion arrives and registers C as primary.
+    CompleteOffload(c_, "seg_c", c_offloads);
+    const std::string desc = Describe("k_badsize");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// OffloadObjectHeartbeat(false) must (1) trigger relay when clearing a task
+// marked reprotect_on_settle belonging to that client, and (2) not clear
+// another client's active offloading_task.
+TEST_F(SsdBackupDrainMoveTest,
+       OffloadDisableRelaysReprotectAndIgnoresOtherClientTask) {
+    FillC();
+    PutOn(a_, "k_disable_relay");
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    // Simulate the race where A's task is still queued when A disables
+    // offloading (or re-enqueued after reprotect_on_settle): set
+    // reprotect_on_settle directly after moving DRAM to C while A still holds
+    // a queued entry, and also verify B disabling offloading cannot clear C's
+    // replacement task.
+    auto a_inflight = PollOffload(a_);
+    ASSERT_EQ(a_inflight.size(), 1u);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+    // Re-insert the pending entry on A to reproduce the race where
+    // OffloadObjectHeartbeat(a, false) drains A's mailbox right as
+    // reprotect_on_settle is set on A's task.
+    ASSERT_EQ(MasterServiceTestPeer::LocalSsdManager(*service_).EnqueueOffload(
+                  a_, a_inflight[0], 1000),
+              ErrorCode::OK);
+    auto disabled_a = service_->OffloadObjectHeartbeat(a_, false);
+    ASSERT_TRUE(disabled_a.has_value());
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_disable_relay");
+
+    // Re-insert a stale entry on B for the same key and have B disable
+    // offloading: it must NOT clear C's active offloading_task or release its
+    // source DRAM refcnt.
+    ASSERT_EQ(MasterServiceTestPeer::LocalSsdManager(*service_).EnqueueOffload(
+                  b_, c_offloads[0], 1000),
+              ErrorCode::OK);
+    auto disabled_b = service_->OffloadObjectHeartbeat(b_, false);
+    ASSERT_TRUE(disabled_b.has_value());
+    ASSERT_NO_FATAL_FAILURE(AssertReplacementTaskActive("k_disable_relay", c_));
+
+    // C's replacement task must still complete and register C as primary.
+    CompleteOffload(c_, "seg_c", c_offloads);
+    const std::string desc = Describe("k_disable_relay");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+}
+
+// Consecutive drains A -> C -> D while C's replacement primary offload is in
+// flight: C's replacement ACK is refused because C is draining, and its
+// reprotect_on_settle flag must relay a replacement offload to D.
+TEST_F(SsdBackupDrainMoveTest,
+       ConsecutiveDrainRelaysReplacementAckToNextTarget) {
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    ASSERT_TRUE(service_->BackupObjectHeartbeat(d, "seg_d", 1 << 30, 1 << 30)
+                    .has_value());
+
+    ASSERT_NO_FATAL_FAILURE(PreparePrimaryOnAAndBackupOnB("k_chain"));
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+
+    // First drain: A -> C.
+    auto job1 = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job1.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job1, a_));
+
+    // C polls its replacement primary offload (in flight,
+    // replace_primary=true).
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_chain");
+
+    // Second drain: C -> D while C's replacement offload is still in flight.
+    auto job2 = Drain({"seg_c"}, {"seg_d"});
+    ASSERT_TRUE(job2.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job2, c_));
+    EXPECT_TRUE(PollOffload(d).empty());
+
+    // C reports its replacement ACK: blocked so C does not replace A, and the
+    // task settles and relays a fresh replacement offload to D.
+    CompleteOffload(c_, "seg_c", c_offloads);
+    std::string desc = Describe("k_chain");
+    EXPECT_NE(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+
+    auto d_offloads = PollOffload(d);
+    ASSERT_EQ(d_offloads.size(), 1u);
+    EXPECT_EQ(d_offloads[0].key, "k_chain");
+    CompleteOffload(d, "seg_d", d_offloads);
+
+    desc = Describe("k_chain");
+    EXPECT_NE(desc.find("primary=" + UuidToString(d)), std::string::npos)
+        << desc;
+    EXPECT_EQ(desc.find("primary=" + UuidToString(a_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+class SsdBackupDrainSecondaryRefreshTest
+    : public SsdBackupDrainMoveTest,
+      public ::testing::WithParamInterface<size_t> {};
+
+// Verifies same-round secondary refresh in ScheduleDrainJobTasks: with
+// max_concurrency=4 and 8 movable objects, 1 task completes at round start
+// (initial_slots=1, 3 active) while the scan is paused by a write lock on an
+// independent gate object. Completing 0/1/2/3 more tasks during the scan must
+// dispatch 1/2/3/4 new tasks in the same round without exceeding concurrency,
+// and must trigger replacement primary SSD offloads for all secondary-refreshed
+// tasks while keeping healthy off-host backups intact.
+TEST_P(SsdBackupDrainSecondaryRefreshTest,
+       DispatchesAndReprotectsTasksCompletedDuringScanInSameRound) {
+    const size_t completed_during_scan = GetParam();
+    ASSERT_LE(completed_during_scan, 3u);
+
+    // Prepare 8 movable objects on A (primary on A, backup on B) plus an
+    // independent gate object on C in the same namespace.
+    FillC();
+    std::set<std::string> all_movable_keys;
+    for (int i = 0; i < 8; ++i) {
+        const std::string key = "k_sec_refresh_" + std::to_string(i);
+        all_movable_keys.insert(key);
+        PutOn(a_, key);
+    }
+    DrainOffloadMailbox(a_, "seg_a");
+    size_t acked_backups = 0;
+    for (int round = 0; round < 8 && acked_backups < 8u; ++round) {
+        auto b_resp = Heartbeat(b_);
+        for (const auto& batch : b_resp.batches) {
+            AckBackup(b_, "seg_b", batch);
+            acked_backups += batch.tasks.size();
+        }
+    }
+    ASSERT_EQ(acked_backups, 8u);
+    Heartbeat(c_);
+
+    // Independent gate object on C (not on draining seg_a).
+    PutOn(c_, "k_refresh_gate", "seg_c");
+    DrainOffloadMailbox(c_, "seg_c");
+    (void)TakeKeys(a_);
+    (void)TakeKeys(b_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"}, /*max_concurrency=*/4);
+    ASSERT_TRUE(job.has_value());
+
+    // Collect the initial batch of 4 move tasks and complete MoveStart+MoveEnd
+    // for all 4 without marking them complete yet.
+    std::vector<StartedMove> batch1;
+    std::set<std::string> batch1_keys;
+    for (int i = 0; i < 120 && batch1.size() < 4u; ++i) {
+        auto fetched = service_->FetchTasks(a_, /*batch_size=*/16);
+        ASSERT_TRUE(fetched.has_value());
+        for (const auto& assignment : *fetched) {
+            if (assignment.type != TaskType::REPLICA_MOVE) continue;
+            ReplicaMovePayload payload;
+            struct_json::from_json(payload, assignment.payload);
+            const TenantId tenant_id(payload.tenant_id);
+            ASSERT_TRUE(service_
+                            ->MoveStart(a_, payload.key, tenant_id,
+                                        payload.source, payload.target)
+                            .has_value());
+            ASSERT_TRUE(
+                service_->MoveEnd(a_, payload.key, tenant_id).has_value());
+            batch1_keys.insert(payload.key);
+            batch1.push_back({assignment.id, std::move(payload), tenant_id});
+        }
+        if (batch1.size() < 4u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_EQ(batch1.size(), 4u);
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    const auto orig_lifecycle =
+        MasterServiceTestPeer::GetRestoreLifecycleState(*service_);
+    struct LifecycleGuard {
+        MasterService* svc;
+        MasterService::RestoreLifecycleState state;
+        ~LifecycleGuard() {
+            MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(*svc,
+                                                                      state);
+        }
+    } lifecycle_guard{service_.get(), orig_lifecycle};
+
+    // 1. Lock the gate object BEFORE reporting the first task complete, so the
+    //    next scheduling round blocks in ReadCursor() after computing
+    //    initial_slots = 1.
+    auto gate = MasterServiceTestPeer::WriteObject(
+        *service_, {TenantId::Default(), "k_refresh_gate"});
+    ASSERT_TRUE(gate.has_value());
+
+    // 2. Report batch1[0] complete and wait for its replacement primary offload
+    //    on C: this proves the round-start refresh + reprotect finished and
+    //    ProcessDrainJobs() is now inside ScheduleDrainJobTasks() holding
+    //    job->mutex and blocked on `gate`.
+    {
+        TaskCompleteRequest done0;
+        done0.id = batch1[0].task_id;
+        done0.status = TaskStatus::SUCCESS;
+        done0.message = "round_start_done";
+        ASSERT_TRUE(service_->MarkTaskToComplete(a_, done0).has_value());
+    }
+    bool saw_first_reprotect = false;
+    for (int i = 0; i < 120 && !saw_first_reprotect; ++i) {
+        auto offloads = PollOffload(c_);
+        for (const auto& item : offloads) {
+            EXPECT_EQ(item.key, batch1[0].payload.key);
+            saw_first_reprotect = true;
+        }
+        if (!saw_first_reprotect) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_TRUE(saw_first_reprotect);
+
+    // 3. Pause subsequent dispatch rounds via kRecovering so only the current
+    //    in-progress round finishes after we release `gate`.
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        *service_, MasterService::RestoreLifecycleState::kRecovering);
+
+    // 4. Complete `completed_during_scan` additional tasks while the scan is
+    //    blocked on `gate`.
+    std::set<std::string> scan_completed_keys;
+    for (size_t i = 0; i < completed_during_scan; ++i) {
+        TaskCompleteRequest done;
+        done.id = batch1[1 + i].task_id;
+        done.status = TaskStatus::SUCCESS;
+        done.message = "during_scan_done";
+        ASSERT_TRUE(service_->MarkTaskToComplete(a_, done).has_value());
+        scan_completed_keys.insert(batch1[1 + i].payload.key);
+    }
+
+    // 5. Release `gate` FIRST, then use QueryDrainJob() (which acquires
+    //    job->mutex) as a barrier waiting for the current round to finish.
+    gate.reset();
+    auto q = service_->QueryDrainJob(*job);
+    ASSERT_TRUE(q.has_value());
+
+    const size_t expected_dispatched = 1u + completed_during_scan;
+    EXPECT_EQ(q->active_units, 4u);
+    EXPECT_EQ(q->succeeded_units, expected_dispatched);
+    EXPECT_EQ(q->failed_units, 0u);
+
+    // 6. Verify the exact number of tasks dispatched in this same round and
+    //    that none of them duplicate already-submitted units.
+    auto round_tasks = service_->FetchTasks(a_, /*batch_size=*/16);
+    ASSERT_TRUE(round_tasks.has_value());
+    ASSERT_EQ(round_tasks->size(), expected_dispatched);
+    std::set<std::string> newly_dispatched_keys;
+    for (const auto& assignment : *round_tasks) {
+        ASSERT_EQ(assignment.type, TaskType::REPLICA_MOVE);
+        ReplicaMovePayload payload;
+        struct_json::from_json(payload, assignment.payload);
+        EXPECT_FALSE(batch1_keys.contains(payload.key)) << payload.key;
+        EXPECT_TRUE(all_movable_keys.contains(payload.key)) << payload.key;
+        EXPECT_TRUE(newly_dispatched_keys.insert(payload.key).second)
+            << payload.key;
+    }
+
+    // 7. Verify secondary refresh triggered replacement primary SSD offloads
+    //    for every task completed during the scan, with no duplicates, and
+    //    kept healthy off-host backups on B intact.
+    auto sec_offloads = PollOffload(c_);
+    ASSERT_EQ(sec_offloads.size(), completed_during_scan);
+    std::set<std::string> sec_offload_keys;
+    for (const auto& item : sec_offloads) {
+        EXPECT_TRUE(sec_offload_keys.insert(item.key).second) << item.key;
+    }
+    EXPECT_EQ(sec_offload_keys, scan_completed_keys);
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    for (const auto& key : scan_completed_keys) {
+        const std::string desc = Describe(key);
+        EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+            << desc;
+    }
+    EXPECT_NE(
+        Describe(batch1[0].payload.key).find("backup=" + UuidToString(b_)),
+        std::string::npos);
+}
+
+INSTANTIATE_TEST_SUITE_P(CompletedDuringScan,
+                         SsdBackupDrainSecondaryRefreshTest,
+                         ::testing::Values(0u, 1u, 2u, 3u));
+
+class SsdBackupDrainOfflineRelayTest
+    : public SsdBackupDrainMoveTest,
+      public ::testing::WithParamInterface<bool> {};
+
+// P1: When the sole mirror client of a reprotect_on_settle offload enters
+// terminal OFFLINE and runs offboarding cleanup (either directly or after a
+// prior UnmountLocalDiskSegment), the orphaned task settles and relays a
+// replacement primary SSD offload to the new DRAM owner without waiting for
+// TTL.
+TEST_P(SsdBackupDrainOfflineRelayTest,
+       OfflineOffboardingRelaysReprotectWithoutWaitingForTtl) {
+    const bool unmount_ssd_first = GetParam();
+
+    FillC();
+    PutOn(a_, "k_off_relay");
+    auto a_inflight = PollOffload(a_);
+    ASSERT_EQ(a_inflight.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    if (unmount_ssd_first) {
+        // Unmounting A's local SSD alone while A is still online must NOT
+        // settle or relay early.
+        ASSERT_TRUE(service_->UnmountLocalDiskSegment(a_).has_value());
+        EXPECT_TRUE(PollOffload(c_).empty());
+    }
+
+    // SUSPECTED must keep the old task and preserve Upsert protection.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::SUSPECTED);
+    EXPECT_TRUE(PollOffload(c_).empty());
+    ReplicateConfig upsert_cfg;
+    upsert_cfg.replica_num = 1;
+    auto upsert_res = service_->UpsertStart(
+        c_, "k_off_relay", TenantId::Default(), 1024, upsert_cfg);
+    ASSERT_FALSE(upsert_res.has_value());
+    EXPECT_EQ(upsert_res.error(), ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+
+    // Once A transitions to terminal OFFLINE and runs offboarding, C receives
+    // exactly one replacement primary offload immediately without TTL expiry.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::OFFLINE);
+    ClientOffboardingJob off_job;
+    off_job.client_id = a_;
+    off_job.liveness = MasterServiceTestPeer(*service_).FindClientRecord(a_);
+    ASSERT_NE(off_job.liveness, nullptr);
+    ASSERT_EQ(off_job.liveness->state(), ClientLivenessState::OFFLINE);
+    ASSERT_TRUE(
+        MasterServiceTestPeer(*service_).ProcessClientOffboardingJob(off_job));
+
+    auto c_offloads = PollOffload(c_);
+    ASSERT_EQ(c_offloads.size(), 1u);
+    EXPECT_EQ(c_offloads[0].key, "k_off_relay");
+    ASSERT_NO_FATAL_FAILURE(AssertReplacementTaskActive("k_off_relay", c_));
+
+    // Late ACK/NACK from offline A are rejected and must not clear C's task or
+    // its DRAM refcnt.
+    StorageObjectMetadata late_meta;
+    late_meta.data_size = 1024;
+    late_meta.transport_endpoint = "seg_a";
+    EXPECT_FALSE(service_->NotifyOffloadSuccess(a_, a_inflight, {late_meta})
+                     .has_value());
+    late_meta.data_size = -1;
+    EXPECT_FALSE(service_->NotifyOffloadSuccess(a_, a_inflight, {late_meta})
+                     .has_value());
+    ASSERT_NO_FATAL_FAILURE(AssertReplacementTaskActive("k_off_relay", c_));
+
+    CompleteOffload(c_, "seg_c", c_offloads);
+    const std::string desc = Describe("k_off_relay");
+    EXPECT_NE(desc.find("primary=" + UuidToString(c_)), std::string::npos)
+        << desc;
+    EXPECT_NE(desc.find("backup=" + UuidToString(b_)), std::string::npos)
+        << desc;
+}
+
+INSTANTIATE_TEST_SUITE_P(UnmountSsdBeforeOffline,
+                         SsdBackupDrainOfflineRelayTest, ::testing::Bool());
+
+// P1 negative guard: when an in-flight reprotect_on_settle offload still lists
+// another distinct mirror client besides the offline client, offboarding must
+// leave the task intact so the other writer stays protected.
+TEST_F(SsdBackupDrainMoveTest,
+       OfflineOffboardingSkipsRelayWhenAnotherMirrorClientRemains) {
+    FillC();
+    PutOn(a_, "k_multi_mirror");
+    auto a_inflight = PollOffload(a_);
+    ASSERT_EQ(a_inflight.size(), 1u);
+    auto b_resp = Heartbeat(b_);
+    ASSERT_EQ(b_resp.batches.size(), 1u);
+    AckBackup(b_, "seg_b", b_resp.batches[0]);
+    Heartbeat(c_);
+
+    auto job = Drain({"seg_a"}, {"seg_c"});
+    ASSERT_TRUE(job.has_value());
+    ASSERT_TRUE(RunDrainToCompletion(*job, a_));
+    EXPECT_TRUE(PollOffload(c_).empty());
+
+    // Simulate a multi-mirror offload task that includes healthy client b_.
+    {
+        auto obj = MasterServiceTestPeer::WriteObject(
+            *service_, {TenantId::Default(), "k_multi_mirror"});
+        ASSERT_TRUE(obj.has_value());
+        ASSERT_TRUE(obj->state().offloading_task.has_value());
+        EXPECT_TRUE(obj->state().offloading_task->reprotect_on_settle);
+        obj->state().offloading_task->mirror_clients.push_back(b_);
+    }
+
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::OFFLINE);
+    ClientOffboardingJob off_job;
+    off_job.client_id = a_;
+    off_job.liveness = MasterServiceTestPeer(*service_).FindClientRecord(a_);
+    ASSERT_TRUE(
+        MasterServiceTestPeer(*service_).ProcessClientOffboardingJob(off_job));
+
+    EXPECT_TRUE(PollOffload(c_).empty());
+    {
+        auto obj = MasterServiceTestPeer::WriteObject(
+            *service_, {TenantId::Default(), "k_multi_mirror"});
+        ASSERT_TRUE(obj.has_value());
+        ASSERT_TRUE(obj->state().offloading_task.has_value());
+        EXPECT_TRUE(obj->state().offloading_task->reprotect_on_settle);
+        EXPECT_TRUE(obj->state().offloading_task->HasMirrorClient(b_));
+    }
+}
+
+// P2-1: CreateDrainJob post-check drops a stale block entry when the owner has
+// already finished OFFLINE cleanup (coordinator forgot its host), while keeping
+// blocks for SUSPECTED owners and OFFLINE owners whose host is still tracked.
+TEST_F(SsdBackupDrainTest, CreateDrainJobReconcilesStaleOfflineBlocks) {
+    // 1. Offline owner whose coordinator host was already cleared by
+    //    RemoveClient: CreateDrainJob must not leave a stale block entry.
+    const UUID d = generate_uuid();
+    Mount(d, "seg_d", 0x400000000, "host_d");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, d, ClientLivenessState::OFFLINE);
+    MasterServiceTestPeer::ForgetBackupClientHostForTesting(*service_, d);
+
+    auto job_stale = Drain("seg_d");
+    ASSERT_TRUE(job_stale.has_value());
+    const auto snap_after_stale =
+        MasterServiceTestPeer::SnapshotBackupBlocksForTesting(*service_);
+    EXPECT_FALSE(snap_after_stale.blocked_clients.contains(d));
+    EXPECT_TRUE(snap_after_stale.blocked_clients.empty());
+
+    // 2. SUSPECTED owner: block must remain active.
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::SUSPECTED);
+    auto job_suspect = Drain("seg_a");
+    ASSERT_TRUE(job_suspect.has_value());
+    EXPECT_TRUE(MasterServiceTestPeer::SnapshotBackupBlocksForTesting(*service_)
+                    .IsBlocked(a_));
+
+    // 3. OFFLINE owner whose host is still present in coordinator (RemoveClient
+    //    has not run yet): block must stay active so same-host clients stay
+    //    blocked until normal RemoveClient cleanup.
+    const UUID b_peer = generate_uuid();
+    Mount(b_peer, "seg_b_peer", 0x500000000, "host_seg_b");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(b_peer, "seg_b_peer", 0, 1 << 30)
+            .has_value());
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, b_, ClientLivenessState::OFFLINE);
+    auto job_offline_with_host = Drain("seg_b");
+    ASSERT_TRUE(job_offline_with_host.has_value());
+    const auto snap_with_host =
+        MasterServiceTestPeer::SnapshotBackupBlocksForTesting(*service_);
+    EXPECT_TRUE(snap_with_host.blocked_clients.contains(b_));
+    EXPECT_TRUE(snap_with_host.IsBlocked(b_peer));
 }
 
 }  // namespace mooncake::test
