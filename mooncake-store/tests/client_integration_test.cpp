@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -28,6 +29,7 @@
 #include "test_server_helpers.h"
 #include "default_config.h"
 #include "crc_checksum.h"
+#include "tenant/quota_policy_store.h"
 #include "../src/config/client_object_checksum_config.h"
 
 DEFINE_string(protocol, "tcp", "Transfer protocol: rdma|tcp");
@@ -477,6 +479,17 @@ class ClientIdCaptureSink : public google::LogSink {
 
 class ClientIntegrationTest : public ::testing::Test {
    protected:
+    // Starts the failover existence hold on `client` for `d` from now, as
+    // SwitchLeader does on a switch to a new master (0 ends it).
+    static void SetExistHold(Client& client, std::chrono::milliseconds d) {
+        client.exist_hold_until_ns_.store(
+            d.count() == 0 ? 0
+                           : (std::chrono::steady_clock::now() + d)
+                                 .time_since_epoch()
+                                 .count(),
+            std::memory_order_relaxed);
+    }
+
     static std::shared_ptr<Client> CreateClient(const std::string& host_name) {
         auto client_opt =
             Client::Create(host_name,       // Local hostname
@@ -1514,6 +1527,144 @@ TEST_F(ClientIntegrationTest, BatchPutMixedGroupIdsThroughClient) {
 }
 
 // Test batch IsExist operations through the client
+// After a failover, an existence query that misses keys waits for the end
+// of the hold and asks the whole batch again, so keys the SSD holders report
+// meanwhile are found (read path: a miss means recomputing a prefill). A
+// query that finds everything, and BatchProbeKey (the write-path probe),
+// never wait.
+TEST_F(ClientIntegrationTest, FailoverHoldAsksMissingKeysAgainAtItsEnd) {
+    using Clock = std::chrono::steady_clock;
+    struct HoldReset {
+        Client& c;
+        ~HoldReset() { SetExistHold(c, std::chrono::milliseconds(0)); }
+    } reset{*test_client_};
+    ReplicateConfig config;
+    config.replica_num = 1;
+    const std::string data = "failover_hold_value";
+    auto put = [&](const std::string& key) {
+        void* buffer = client_buffer_allocator_->allocate(data.size());
+        memcpy(buffer, data.data(), data.size());
+        std::vector<Slice> slices{Slice{buffer, data.size()}};
+        auto r = test_client_->Put(key, slices, config);
+        client_buffer_allocator_->deallocate(buffer, data.size());
+        return r.has_value();
+    };
+    const std::string present = "failover_hold_present";
+    const std::string late = "failover_hold_late";
+    const std::string absent = "failover_hold_absent";
+    ASSERT_TRUE(put(present));
+    const auto kHold = std::chrono::milliseconds(600);
+    const auto kFast = std::chrono::milliseconds(300);  // half the hold
+
+    // All found: no wait.
+    SetExistHold(*test_client_, kHold);
+    auto t0 = Clock::now();
+    auto all = test_client_->BatchIsExist({present});
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_EQ(all.size(), 1u);
+    EXPECT_TRUE(all[0].has_value() && all[0].value());
+
+    // The write-path probe never waits, even with keys missing.
+    t0 = Clock::now();
+    auto probe = test_client_->BatchProbeKey({present, absent});
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_EQ(probe.size(), 2u);
+    EXPECT_TRUE(probe[1].has_value() && !probe[1].value());
+
+    // A key missing at first and stored during the hold (as an SSD holder's
+    // re-registration would) is found: the batch waited and asked again.
+    SetExistHold(*test_client_, kHold);
+    t0 = Clock::now();
+    std::thread writer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        EXPECT_TRUE(put(late));
+    });
+    auto again = test_client_->BatchIsExist({present, late});
+    const auto waited = Clock::now() - t0;
+    writer.join();
+    EXPECT_GE(waited, kHold - std::chrono::milliseconds(50));
+    ASSERT_EQ(again.size(), 2u);
+    EXPECT_TRUE(again[0].has_value() && again[0].value());
+    EXPECT_TRUE(again[1].has_value() && again[1].value())
+        << "a key stored during the hold was not asked for again";
+
+    // The hold is shared and over now: a miss returns at once, once.
+    t0 = Clock::now();
+    auto after = test_client_->BatchIsExist({absent});
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_EQ(after.size(), 1u);
+    EXPECT_TRUE(after[0].has_value() && !after[0].value());
+
+    // Single-key IsExist waits the same way.
+    SetExistHold(*test_client_, std::chrono::milliseconds(300));
+    t0 = Clock::now();
+    auto one = test_client_->IsExist(absent);
+    EXPECT_GE(Clock::now() - t0, std::chrono::milliseconds(250));
+    EXPECT_TRUE(one.has_value() && !one.value());
+
+    // The existence queries granted read leases; removal waits them out, as
+    // in the other tests here.
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(default_kv_lease_ttl_));
+    auto removed = test_client_->Remove(present);
+    EXPECT_TRUE(removed.has_value()) << toString(removed.error());
+    removed = test_client_->Remove(late);
+    EXPECT_TRUE(removed.has_value()) << toString(removed.error());
+}
+
+// A deterministic existence error (INVALID_PARAMS from a malformed tenant ID)
+// is not a failover miss: it must return at once without consuming the hold
+// window, for both IsExist and BatchIsExist.
+TEST_F(ClientIntegrationTest, FailoverHoldSkipsDeterministicExistError) {
+    using Clock = std::chrono::steady_clock;
+    const auto policy_path =
+        std::filesystem::temp_directory_path() /
+        ("mc_failover_hold_tenant_" + std::to_string(::getpid()) + ".yaml");
+    {
+        TenantQuotaPolicySnapshot policy;
+        policy.tenant_quotas = {
+            {std::string(TenantId::kDefaultValue), 256 * 1024 * 1024}};
+        std::ofstream out(policy_path);
+        ASSERT_TRUE(out.is_open());
+        out << FormatTenantQuotaPolicyYaml(policy);
+    }
+    InProcMaster tenant_master;
+    ASSERT_TRUE(tenant_master.Start(
+        InProcMasterConfigBuilder()
+            .set_enable_multi_tenants(true)
+            .set_tenant_quota_connector_uri(policy_path.string())
+            .build()));
+    auto client_opt = Client::Create(
+        "localhost:17814", "P2PHANDSHAKE", FLAGS_protocol, std::nullopt,
+        tenant_master.master_address(), nullptr, {}, "_bad");
+    ASSERT_TRUE(client_opt.has_value());
+    auto client = client_opt.value();
+    const auto kHold = std::chrono::milliseconds(600);
+    const auto kFast = std::chrono::milliseconds(300);
+
+    // Single-key IsExist returns INVALID_PARAMS at once, not at the hold end.
+    SetExistHold(*client, kHold);
+    auto t0 = Clock::now();
+    auto one = client->IsExist("any_key");
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_FALSE(one.has_value());
+    EXPECT_EQ(one.error(), ErrorCode::INVALID_PARAMS);
+
+    // BatchIsExist likewise; reset the hold first so the window has not
+    // expired from the previous call.
+    SetExistHold(*client, kHold);
+    t0 = Clock::now();
+    auto batch = client->BatchIsExist({"k1", "k2"});
+    EXPECT_LT(Clock::now() - t0, kFast);
+    ASSERT_EQ(batch.size(), 2u);
+    for (const auto& r : batch) {
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), ErrorCode::INVALID_PARAMS);
+    }
+    std::error_code ec;
+    std::filesystem::remove(policy_path, ec);
+}
+
 TEST_F(ClientIntegrationTest, BatchIsExistOperations) {
     int batch_size = 50;
     std::vector<std::string> keys;

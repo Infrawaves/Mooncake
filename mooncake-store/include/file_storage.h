@@ -312,7 +312,8 @@ class FileStorage {
      * Called after master restart recovery to sync SSD object metadata.
      * This is the same logic as the ScanMeta step in Init().
      */
-    tl::expected<void, ErrorCode> ReRegisterOffloadedObjects();
+    tl::expected<void, ErrorCode> ReRegisterOffloadedObjects(
+        uint64_t started_epoch);
 
     // Backend disk-error observer. Runs inline on the failing I/O thread, so
     // it makes no RPC and takes no lock that I/O or the heartbeat holds.
@@ -335,6 +336,9 @@ class FileStorage {
     // (the master treats an already-unmounted segment as success).
     void UnmountLocalDiskIfPending();
     void WakeHeartbeat();
+    // The heartbeat thread's wait between ticks: one interval, or less on a
+    // WakeHeartbeat(), an unapplied fence, or shutdown.
+    void WaitForNextHeartbeat();
 
     std::shared_ptr<Client> client_;
     SsdMetric* ssd_metric_{nullptr};
@@ -458,7 +462,75 @@ class FileStorage {
     std::atomic<bool> client_buffer_gc_running_;
     std::thread client_buffer_gc_thread_;
     std::future<void> rescan_future_;
-    std::atomic<bool> metadata_resync_pending_{false};
+    // Leaf lock synchronizing rescan worker exit with heartbeat launch / epoch
+    // advance so a re-mount that arrives while the worker is exiting (or after
+    // an older master's RPC failed) never misses an immediate rescan.
+    std::mutex rescan_state_mutex_;
+    bool rescan_active_{false};
+    // Metadata resync bookkeeping, two monotonic counters instead of a flag
+    // so a rescan finishing for an older master can never cancel the one the
+    // newest master needs. rescan_epoch_: bumped by the heartbeat each time
+    // the disk tier is re-mounted on a master (failover). rescan_done_epoch_:
+    // the rescan_epoch_ value a successful rescan started from, written only
+    // by the one rescan running at a time. A resync is pending while they
+    // differ (see MetadataResyncPending).
+    std::atomic<uint64_t> rescan_epoch_{0};
+    std::atomic<uint64_t> rescan_done_epoch_{0};
+    // Bumped immediately upon SEGMENT_NOT_FOUND (before MountLocalDiskSegment)
+    // so an older failover's worker aborts remaining cold batches at the next
+    // batch boundary even while the new master's mount reply is still in
+    // flight.
+    std::atomic<uint64_t> rescan_cancel_epoch_{0};
+    // Set by ~FileStorage() before waiting on rescan_future_, so a rescan
+    // waiting on a displaced backup write returns at once on shutdown.
+    std::atomic<bool> stopping_{false};
+    bool MetadataResyncPending() const {
+        return rescan_done_epoch_.load(std::memory_order_acquire) !=
+               rescan_epoch_.load(std::memory_order_acquire);
+    }
+    // Start ReRegisterOffloadedObjects in the background (rescan_future_) if no
+    // worker is active, synchronizing handoff with an exiting worker.
+    void EnsureMetadataRescan(const char* why);
+    void StartMetadataRescan(const char* why);
+    // Heartbeat thread only: reset rescan_future_ if its task has finished.
+    void JoinFinishedRescan();
+    // Test-only: runs on the rescan thread after each
+    // ReRegisterOffloadedObjects round returned, before the pending state is
+    // resolved.
+    std::function<void()> test_rescan_done_hook_;
+    // Test-only: runs on the rescan thread right after it cleared
+    // rescan_active_ and before the async lambda returns (the exit-handoff
+    // window).
+    std::function<void()> test_rescan_exit_hook_;
+    // Test-only: runs inside EnforceBackupPinCap right after collecting the
+    // pinned bucket list and before calling DemoteBackupBucket.
+    std::function<void()> test_pin_cap_after_list_hook_;
+    // Test-only: runs inside Heartbeat() right between
+    // backend->BeginReregEpoch(new_epoch) and rescan_epoch_.store(new_epoch).
+    std::function<void()> test_after_begin_rereg_epoch_hook_;
+    // Test-only: runs inside Heartbeat() right before EnsureMetadataRescan()
+    // after a LOCAL_DISK segment re-mount (simulating ReportSsdCapacity delay).
+    std::function<void()> test_before_ensure_rescan_hook_;
+    // Test-only: runs inside ReRegisterOffloadedObjects() on each report_batch
+    // call after NotifyOffloadSuccess succeeds.
+    std::function<void(int batch_index)> test_after_report_batch_hook_;
+    // Test-only: overrides client_->MountLocalDiskSegment(enable_offloading_)
+    // inside Heartbeat() (e.g. to simulate a server-side mount whose reply is
+    // lost in transit).
+    std::function<tl::expected<void, ErrorCode>(bool)>
+        test_mount_local_disk_override_;
+    // Test-only: called right before std::async inside StartMetadataRescan()
+    // (e.g. to inject a std::system_error thread-launch failure).
+    std::function<void()> test_before_async_launch_hook_;
+    // ReRegisterOffloadedObjects is running (holds off the backup scan).
+    std::atomic<bool> rereg_running_{false};
+    // Heartbeat-thread-only (under offloading_mutex_): set when
+    // OffloadObjectHeartbeat returns SEGMENT_NOT_FOUND before calling
+    // MountLocalDiskSegment, cleared once recovery starts. Covers the case
+    // where MountLocalDiskSegment succeeds on the new master but the reply is
+    // lost so the next heartbeat returns OK without SEGMENT_NOT_FOUND.
+    bool GUARDED_BY(offloading_mutex_) remount_rescan_needed_{false};
+    uint64_t GUARDED_BY(offloading_mutex_) pending_remount_epoch_{0};
     // Set by DrainLocalDiskSegment under offloading_mutex_. Stops the
     // heartbeat -- which would otherwise re-mount the segment the drain just
     // deregistered -- and aborts an in-flight metadata rescan. Checked at
@@ -710,6 +782,14 @@ class FileStorage {
     // scans; no RPC.
     void EnforceBackupPinCap();
     void ScanPinnedBackups();
+    // Consecutive scans whose residency answers were all-missing (see
+    // ScanPinnedBackups); held without demotion up to kBackupAllMissingHold.
+    static constexpr int kBackupAllMissingHold = 3;
+    int backup_scan_all_missing_streak_ = 0;
+    // Epoch the streak above belongs to. The scan thread starts a fresh streak
+    // when it observes a new epoch (failover), so the next scans get the full
+    // hold again. Owned by the backup maintenance thread, like the streak.
+    uint64_t backup_scan_all_missing_epoch_ = 0;
 
     struct BackupScanState {
         std::chrono::steady_clock::time_point next_check{};
@@ -738,8 +818,9 @@ class FileStorage {
                 s.demoted_cap.load(r),  s.demoted_unmapped.load(r),
                 s.refreshed.load(r)};
     }
-    // Test hook: run one scanner round now.
+    // Test hooks: run one scanner or pin-cap round now.
     void RunBackupScanForTest() { ScanPinnedBackups(); }
+    void RunEnforceBackupPinCapForTest() { EnforceBackupPinCap(); }
 
    private:
     std::unordered_map<int64_t, BackupScanState> backup_scan_state_;
@@ -817,6 +898,10 @@ class FileStorage {
     std::function<int()> test_disk_probe_;
     std::mutex heartbeat_wake_mutex_;
     std::condition_variable heartbeat_wake_cv_;
+    // Set by WakeHeartbeat() so the heartbeat wait returns at once, e.g.
+    // after the client re-mounted on a new master (re-register the disk tier
+    // now). Guarded by heartbeat_wake_mutex_.
+    bool heartbeat_wake_ = false;
 };
 
 }  // namespace mooncake

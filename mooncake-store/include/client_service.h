@@ -72,10 +72,18 @@ class QueryResult {
     }
 };
 
+namespace testing {
+class ClientIntegrationTest;
+}  // namespace testing
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
 class Client {
+    // Sets exist_hold_until_ns_ directly: the hold length is read from the
+    // environment once per process (MC_FAILOVER_EXIST_HOLD_MS).
+    friend class testing::ClientIntegrationTest;
+
    public:
     virtual ~Client();
 
@@ -702,6 +710,14 @@ class Client {
     virtual tl::expected<std::vector<uint8_t>, ErrorCode> QueryBackupResidency(
         const std::vector<BackupRefreshItem>& keys);
 
+    // Called after the storage heartbeat re-mounted this client's memory
+    // segments on a master that had lost them (a new leader after a
+    // failover). FileStorage uses it to re-register its disk tier right away
+    // instead of on its next offload heartbeat. An empty function clears it;
+    // once this returns, the previous listener is not running and will not
+    // be called again.
+    void SetSegmentsRemountedListener(std::function<void()> listener);
+
     /**
      * @brief Register a master-side promotion task for SSD prefetch, without
      * the promotion-on-hit admission gate or heartbeat mailbox. This client
@@ -1236,6 +1252,21 @@ class Client {
     std::atomic<bool> last_ping_success_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
+    std::mutex segments_remounted_listener_mutex_;
+    std::function<void()> segments_remounted_listener_;
+    // After a switch to a new master (failover), the store clients spend a
+    // few seconds re-registering their SSD objects there (pinned backups,
+    // i.e. what was in DRAM, first): a "not found" then is often "not
+    // registered yet". Until this steady-clock time, an IsExist/BatchIsExist
+    // that misses keys sleeps until it and asks once more for those
+    // (MC_FAILOVER_EXIST_HOLD_MS, default 4500: about the pinned-region
+    // report of a 36-client cluster with 1 TB pinned per client; 0 disables).
+    // Shared by all queries, so a backlog behind the outage waits once in
+    // total, not once per query.
+    std::atomic<int64_t> exist_hold_until_ns_{0};
+    // View version of the last master switched to; unlike
+    // current_master_view_ never cleared. Guarded by leader_switch_mutex_.
+    std::optional<ViewVersionId> last_served_view_version_;
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     void LeaderMonitorThreadMain();

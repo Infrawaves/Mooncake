@@ -1296,11 +1296,16 @@ class MasterService {
     std::shared_ptr<ClientLivenessRecord> FindClientRecord(
         const UUID& client_id) const;
     // Caller holds the Replica owner's retaining guard.
-    auto AddReplicaForRetainedClient(const UUID& client_id,
-                                     const std::string& key,
-                                     const TenantId& tenant_id,
-                                     Replica& replica)
-        -> tl::expected<bool, ErrorCode>;
+    // `membership` (optional) is the caller's per-batch lookup of client_id,
+    // see HasMountedLocalDiskSegment.
+    // master_state_held: the caller already holds master_state_mutex_
+    // shared (NotifyOffloadSuccess's chunked hold). Only allowed without a
+    // namespace policy, whose admission must come before that lock.
+    auto AddReplicaForRetainedClient(
+        const UUID& client_id, const std::string& key,
+        const TenantId& tenant_id, Replica& replica,
+        const LocalSsdManager::Membership* membership = nullptr,
+        bool master_state_held = false) -> tl::expected<bool, ErrorCode>;
     // Caller must hold client_mutex_.
     std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
         const;
@@ -1577,6 +1582,10 @@ class MasterService {
     // deregisters the client under the exclusive lock, so the check and the
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
+    // Same answer, but first asks a Membership taken earlier in the batch
+    // (no manager-wide lock); only a stale one falls back to the lookup.
+    bool HasMountedLocalDiskSegment(
+        const UUID& client_id, const LocalSsdManager::Membership* membership);
 
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available

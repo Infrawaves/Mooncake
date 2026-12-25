@@ -2,6 +2,7 @@
 // from the re-registration scan, deleted at restart.
 
 #include <glog/logging.h>
+#include <functional>
 #include <future>
 #include <gtest/gtest.h>
 
@@ -1043,6 +1044,966 @@ TEST_F(StorageBackendBackupTest, PrimaryOfStoredKeyIsNotBusy) {
     EXPECT_TRUE(busy.empty());
     EXPECT_FALSE(called);
     EXPECT_EQ(ReadKey(backend, "s_0"), std::string(4096, 'a'));
+}
+
+// Master failover: pinned backups are reported first, most recent first, and
+// become local primaries once the master accepted them.
+TEST_F(StorageBackendBackupTest, PinnedBackupsReportedAsPrimaryHotFirst) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    int64_t old_bk = -1, new_bk = -1, demoted = -1;
+    {
+        BucketStorageBackend backend(config_, bucket_config_);
+        ASSERT_TRUE(backend.Init().has_value());
+        const int64_t primary = Write(backend, "p_", 2, false);
+        old_bk = Write(backend, "old_", 2, true);
+        demoted = Write(backend, "dm_", 2, true);
+        new_bk = Write(backend, "new_", 2, true);
+        ASSERT_TRUE(backend.DemoteBackupBucket(demoted));
+
+        std::vector<std::vector<std::string>> batches;
+        auto handler = [&](const std::vector<std::string>& keys,
+                           std::vector<StorageObjectMetadata>& metas) {
+            EXPECT_EQ(keys.size(), metas.size());
+            batches.push_back(keys);
+            return ErrorCode::OK;
+        };
+        std::vector<int64_t> converted;
+        ASSERT_TRUE(backend.ReportPinnedBackupsAsPrimary(handler, 1, &converted)
+                        .has_value());
+        // One bucket per batch (batch_keys=1), newest first, demoted skipped.
+        ASSERT_EQ(batches.size(), 2u);
+        EXPECT_EQ(batches[0][0].substr(0, 4), "new_");
+        EXPECT_EQ(batches[1][0].substr(0, 4), "old_");
+        EXPECT_EQ(converted, (std::vector<int64_t>{new_bk, old_bk}));
+        // Now primaries: no backup accounting (the marker stays, see
+        // below); the demoted backup stays a backup.
+        EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 0u);
+        EXPECT_TRUE(backend.ListPinnedBackupBuckets(0).empty());
+        EXPECT_GT(backend.GetBackupUsage().total_bytes, 0);  // the demoted
+        // Converted buckets keep their marker (a restart drops them).
+        EXPECT_TRUE(fs::exists(dir_ / (std::to_string(new_bk) + ".backup")));
+        EXPECT_TRUE(fs::exists(dir_ / (std::to_string(old_bk) + ".backup")));
+        EXPECT_TRUE(fs::exists(dir_ / (std::to_string(demoted) + ".backup")));
+        EXPECT_EQ(ScanKeys(backend), 6u);  // p_, old_, new_
+
+        // The primary pass skips converted buckets and backups.
+        std::vector<std::string> rest;
+        std::sort(converted.begin(), converted.end());
+        ASSERT_TRUE(backend
+                        .ScanMetaHotFirst(
+                            [&](const std::vector<std::string>& keys,
+                                std::vector<StorageObjectMetadata>&) {
+                                rest.insert(rest.end(), keys.begin(),
+                                            keys.end());
+                                return ErrorCode::OK;
+                            },
+                            100, converted)
+                        .has_value());
+        std::sort(rest.begin(), rest.end());
+        EXPECT_EQ(rest, (std::vector<std::string>{"p_0", "p_1"}));
+        (void)primary;
+    }
+    // A restart drops converted buckets like backups: their .meta may list
+    // keys this client had dropped or replaced, which must not come back.
+    {
+        BucketStorageBackend backend(config_, bucket_config_);
+        ASSERT_TRUE(backend.Init().has_value());
+        EXPECT_FALSE(backend.IsExist("new_0").value());
+        EXPECT_FALSE(backend.IsExist("old_1").value());
+        EXPECT_FALSE(backend.IsExist("dm_0").value());
+        EXPECT_TRUE(backend.IsExist("p_0").value());
+        EXPECT_EQ(ScanKeys(backend), 2u);
+        EXPECT_FALSE(fs::exists(dir_ / (std::to_string(new_bk) + ".backup")));
+    }
+}
+
+// The failover re-registration reports primary buckets most recently used
+// first, by the access time reads (BatchLoad) and RefreshDisk probes
+// (RefreshKeys) keep, not by bucket id (write order).
+TEST_F(StorageBackendBackupTest, ScanMetaHotFirstOrdersPrimariesByAccessTime) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    const int64_t a = Write(backend, "a_", 1, false);  // oldest write
+    const int64_t b = Write(backend, "b_", 1, false);
+    const int64_t c = Write(backend, "c_", 1, false);  // newest write
+    ASSERT_LT(a, b);
+    ASSERT_LT(b, c);
+    auto order = [&] {
+        std::vector<std::string> out;
+        EXPECT_TRUE(backend
+                        .ScanMetaHotFirst(
+                            [&](const std::vector<std::string>& keys,
+                                std::vector<StorageObjectMetadata>&) {
+                                out.insert(out.end(), keys.begin(), keys.end());
+                                return ErrorCode::OK;
+                            },
+                            1, {})
+                        .has_value());
+        return out;
+    };
+    EXPECT_EQ(order(), (std::vector<std::string>{"c_0", "b_0", "a_0"}));
+
+    // A RefreshDisk probe makes the oldest write the hottest...
+    ASSERT_EQ(backend.RefreshKeys({"a_0"}), 1u);
+    EXPECT_EQ(order(), (std::vector<std::string>{"a_0", "c_0", "b_0"}));
+    // ...and a read then makes b hotter still.
+    std::unordered_map<std::string, Slice> read{
+        {"b_0", Slice{std::malloc(4096), 4096}}};
+    ASSERT_TRUE(backend.BatchLoad(read).has_value());
+    std::free(read["b_0"].ptr);
+    EXPECT_EQ(order(), (std::vector<std::string>{"b_0", "a_0", "c_0"}));
+
+    // hot_first=false orders by ascending bucket_id regardless of access time.
+    std::vector<std::string> by_id;
+    ASSERT_TRUE(backend
+                    .ScanMetaHotFirst(
+                        [&](const std::vector<std::string>& keys,
+                            std::vector<StorageObjectMetadata>&) {
+                            by_id.insert(by_id.end(), keys.begin(), keys.end());
+                            return ErrorCode::OK;
+                        },
+                        1, {}, /*hot_first=*/false)
+                    .has_value());
+    EXPECT_EQ(by_id, (std::vector<std::string>{"a_0", "b_0", "c_0"}));
+}
+
+// Primary buckets being reported by ScanMetaHotFirst must stay protected from
+// concurrent watermark eviction until the batch RPC finishes (otherwise
+// eviction removes the files on disk while the delayed re-registration puts a
+// ghost replica back on the master), and primary buckets whose initial write
+// ACK is still in flight must be skipped (otherwise a rollback deletes files
+// that ScanMetaHotFirst just reported).
+TEST_F(StorageBackendBackupTest,
+       ScanMetaHotFirstProtectsReportedBucketsAndSkipsUnackedPrimary) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 3 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+
+    // Committed primary bucket P that will be scanned.
+    ASSERT_GT(Write(backend, "p_", 2, false), 0);
+
+    // Unacked primary write U whose complete_handler blocks while the scan runs
+    // and then fails, rolling U back.
+    std::vector<std::string> u_storage;
+    u_storage.push_back(std::string(4096, 'u'));
+    std::unordered_map<std::string, std::vector<Slice>> u_batch;
+    u_batch["u_0"] = {Slice{u_storage[0].data(), u_storage[0].size()}};
+    std::promise<void> u_acking, u_go;
+    auto u_go_f = u_go.get_future().share();
+    std::thread u_writer([&] {
+        auto r = backend.BatchOffload(u_batch,
+                                      [&](const std::vector<std::string>&,
+                                          std::vector<StorageObjectMetadata>&) {
+                                          u_acking.set_value();
+                                          u_go_f.wait();
+                                          return ErrorCode::RPC_FAIL;
+                                      });
+        EXPECT_FALSE(r.has_value());
+    });
+    u_acking.get_future().wait();
+
+    std::vector<std::string> reported;
+    auto scan_res = backend.ScanMetaHotFirst(
+        [&](const std::vector<std::string>& keys,
+            std::vector<StorageObjectMetadata>&) {
+            reported.insert(reported.end(), keys.begin(), keys.end());
+            // Trigger evictions while P's report RPC is in flight: P must
+            // survive until flush() finishes.
+            for (int r = 0; r < 4; ++r) {
+                Write(backend, "ev" + std::to_string(r) + "_", 2, false);
+            }
+            EXPECT_TRUE(backend.IsExist("p_0").value())
+                << "primary bucket evicted while its re-registration RPC was "
+                   "in flight";
+            return ErrorCode::OK;
+        },
+        100, {});
+    ASSERT_TRUE(scan_res.has_value());
+    u_go.set_value();
+    u_writer.join();
+
+    EXPECT_EQ(std::count(reported.begin(), reported.end(), "p_0"), 1);
+    EXPECT_EQ(std::count(reported.begin(), reported.end(), "u_0"), 0)
+        << "unacked primary write reported before its ACK resolved";
+    EXPECT_FALSE(backend.IsExist("u_0").value());
+
+    // After ScanMetaHotFirst finishes, P is back in lru_index_ and evictable.
+    for (int r = 0; r < 4; ++r) {
+        Write(backend, "post" + std::to_string(r) + "_", 2, false);
+    }
+    EXPECT_FALSE(backend.IsExist("p_0").value());
+}
+
+TEST_F(StorageBackendBackupTest, RefusedPinnedReportKeepsBackup) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    const int64_t bk = Write(backend, "bk_", 2, true);
+    std::vector<int64_t> converted;
+    auto res = backend.ReportPinnedBackupsAsPrimary(
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) {
+            return ErrorCode::SEGMENT_NOT_FOUND;
+        },
+        100, &converted);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), ErrorCode::SEGMENT_NOT_FOUND);
+    EXPECT_TRUE(converted.empty());
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+    EXPECT_TRUE(fs::exists(dir_ / (std::to_string(bk) + ".backup")));
+    EXPECT_EQ(ScanKeys(backend), 0u);
+}
+
+TEST_F(StorageBackendBackupTest, ConvertedBackupIsEvictable) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 3 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    Write(backend, "bk_", 2, true);
+    std::vector<int64_t> converted;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [](const std::vector<std::string>&,
+                           std::vector<StorageObjectMetadata>&) {
+                            return ErrorCode::OK;
+                        },
+                        100, &converted)
+                    .has_value());
+    ASSERT_EQ(converted.size(), 1u);
+    for (int r = 0; r < 6; ++r) {
+        Write(backend, "p" + std::to_string(r) + "_", 2, false);
+    }
+    // No longer pinned: LRU evicted it like any primary.
+    EXPECT_FALSE(backend.IsExist("bk_0").value());
+    EXPECT_TRUE(backend.IsExist("p5_0").value());
+}
+
+// A pinned bucket demoted while its pinned-first report is in flight (pin
+// cap, scanner) must not be evicted before the report finishes: the master
+// is being told its keys are here. It is protected during the report, then
+// converted and evictable.
+TEST_F(StorageBackendBackupTest, PinnedReportProtectsBucketDemotedMidReport) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 3 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    const int64_t bk = Write(backend, "bk_", 2, true);
+    ASSERT_GT(bk, 0);
+    std::vector<int64_t> converted;
+    auto res = backend.ReportPinnedBackupsAsPrimary(
+        [&](const std::vector<std::string>&,
+            std::vector<StorageObjectMetadata>&) {
+            EXPECT_TRUE(backend.DemoteBackupBucket(bk, int64_t{0}));
+            for (int r = 0; r < 4; ++r) {
+                Write(backend, "m" + std::to_string(r) + "_", 2, false);
+            }
+            EXPECT_TRUE(backend.IsExist("bk_0").value())
+                << "evicted while its report was in flight";
+            return ErrorCode::OK;
+        },
+        100, &converted);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(converted, (std::vector<int64_t>{bk}));
+    EXPECT_EQ(backend.GetBackupUsage().total_bytes, 0);
+    // Its LRU time is the report start, older than the writes above: the
+    // next writes evict it like any primary.
+    for (int r = 0; r < 4; ++r) {
+        Write(backend, "n" + std::to_string(r) + "_", 2, false);
+    }
+    EXPECT_FALSE(backend.IsExist("bk_0").value());
+    // Evicting a converted bucket removes its kept marker too.
+    EXPECT_FALSE(fs::exists(dir_ / (std::to_string(bk) + ".backup")));
+}
+
+// Converted pinned buckets become the most recently used buckets, above
+// every primary that existed at failover (their own time is the backup write
+// time), and keep their own relative order.
+TEST_F(StorageBackendBackupTest, ConvertedPinnedBucketsBecomeHottest) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 4 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    Write(backend, "b1_", 2, true);  // pinned backups, written first
+    Write(backend, "b2_", 2, true);
+    Write(backend, "p1_", 2, false);  // primaries, newer than the backups
+    Write(backend, "p2_", 2, false);
+    for (const char* k : {"b1_0", "b2_0", "p1_0", "p2_0"}) {
+        ASSERT_TRUE(backend.IsExist(k).value()) << k << " (room for four)";
+    }
+    std::vector<int64_t> converted;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [](const std::vector<std::string>&,
+                           std::vector<StorageObjectMetadata>&) {
+                            return ErrorCode::OK;
+                        },
+                        100, &converted)
+                    .has_value());
+    ASSERT_EQ(converted.size(), 2u);
+    const auto exists = [&](const char* k) {
+        return backend.IsExist(k).value();
+    };
+    Write(backend, "q_", 2, false);  // evicts the oldest: p1, not b1
+    EXPECT_FALSE(exists("p1_0"));
+    EXPECT_TRUE(exists("b1_0"));
+    Write(backend, "r_", 2, false);  // then p2
+    EXPECT_FALSE(exists("p2_0"));
+    EXPECT_TRUE(exists("b1_0"));
+    EXPECT_TRUE(exists("b2_0"));
+    Write(backend, "s_", 2, false);  // then the older converted one
+    EXPECT_FALSE(exists("b1_0"));
+    EXPECT_TRUE(exists("b2_0"));
+}
+
+// A backup write still waiting for its NotifyBackupDone ACK owns its bucket
+// (a refused ACK rolls it back): the failover report must not claim it.
+TEST_F(StorageBackendBackupTest, PinnedReportSkipsBackupAwaitingAck) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    Write(backend, "done_", 2, true);
+    data_.clear();
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    std::vector<std::string> payload = {std::string(4096, 'x'),
+                                        std::string(4096, 'y')};
+    batch["acking_0"] = {Slice{payload[0].data(), payload[0].size()}};
+    batch["acking_1"] = {Slice{payload[1].data(), payload[1].size()}};
+    std::vector<std::string> reported;
+    std::vector<int64_t> converted;
+    auto res = backend.BatchOffloadBackup(
+        batch, [&](const std::vector<std::string>&,
+                   std::vector<StorageObjectMetadata>&) {
+            // The ACK is in flight: a failover report runs now.
+            EXPECT_TRUE(backend
+                            .ReportPinnedBackupsAsPrimary(
+                                [&](const std::vector<std::string>& keys,
+                                    std::vector<StorageObjectMetadata>&) {
+                                    reported.insert(reported.end(),
+                                                    keys.begin(), keys.end());
+                                    return ErrorCode::OK;
+                                },
+                                100, &converted)
+                            .has_value());
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(res.has_value());
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported, (std::vector<std::string>{"done_0", "done_1"}));
+    EXPECT_EQ(converted.size(), 1u);
+    // The acked bucket is still a pinned backup.
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+}
+
+// Helpers for the displaced-backup interleavings below: one backup write of
+// `keys` whose master ACK runs `on_ack` and returns its result.
+namespace {
+tl::expected<int64_t, ErrorCode> BackupWrite(
+    BucketStorageBackend& backend, const std::vector<std::string>& keys,
+    std::vector<std::string>& storage, char fill,
+    const std::function<ErrorCode()>& on_ack) {
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    storage.reserve(storage.size() + keys.size());
+    for (const auto& k : keys) {
+        storage.push_back(std::string(4096, fill));
+        batch[k] = {Slice{storage.back().data(), storage.back().size()}};
+    }
+    return backend.BatchOffloadBackup(
+        batch, [&](const std::vector<std::string>&,
+                   std::vector<StorageObjectMetadata>&) { return on_ack(); });
+}
+}  // namespace
+
+// Backup bucket A holds K and J. A new backup write B of K takes K over;
+// while B's ACK is in flight a failover report runs. A must be left alone:
+// B's registration fails, the rollback puts K back into A, which must still
+// be a backup for that. A later report then takes A whole.
+TEST_F(StorageBackendBackupTest, PinnedReportSkipsBucketWithDisplacedKeys) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    std::vector<std::string> storage;
+    storage.reserve(16);
+    ASSERT_TRUE(BackupWrite(backend, {"K", "J"}, storage, 'a', [] {
+                    return ErrorCode::OK;
+                }).has_value());
+    std::vector<std::string> reported;
+    auto report = [&](std::vector<int64_t>* converted) {
+        return backend.ReportPinnedBackupsAsPrimary(
+            [&](const std::vector<std::string>& keys,
+                std::vector<StorageObjectMetadata>&) {
+                reported.insert(reported.end(), keys.begin(), keys.end());
+                return ErrorCode::OK;
+            },
+            100, converted);
+    };
+    std::vector<int64_t> converted;
+    auto b = BackupWrite(backend, {"K"}, storage, 'b', [&] {
+        EXPECT_TRUE(report(&converted).has_value());
+        return ErrorCode::RPC_FAIL;  // B's registration fails
+    });
+    EXPECT_FALSE(b.has_value());
+    EXPECT_TRUE(reported.empty()) << "A was reported while K was displaced";
+    EXPECT_TRUE(converted.empty());
+    EXPECT_TRUE(backend.IsExist("K").value()) << "rollback lost K";
+    EXPECT_TRUE(backend.IsExist("J").value());
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+
+    ASSERT_TRUE(report(&converted).has_value());
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported, (std::vector<std::string>{"J", "K"}));
+    EXPECT_EQ(converted.size(), 1u);
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 0u);
+}
+
+// Same, but B takes K over after the report read A and before it converts
+// A: the conversion waits until B is resolved, so B's rollback still finds
+// A a backup; then A is converted.
+TEST_F(StorageBackendBackupTest, PinnedReportDefersConversionUntilWriteEnds) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    std::vector<std::string> storage_a, storage_b;
+    storage_a.reserve(4);
+    storage_b.reserve(4);
+    auto a = BackupWrite(backend, {"K", "J"}, storage_a, 'a',
+                         [] { return ErrorCode::OK; });
+    ASSERT_TRUE(a.has_value());
+    const int64_t a_id = a.value();
+    const auto a_pinned = [&] {
+        for (const auto& bk : backend.ListPinnedBackupBuckets(0)) {
+            if (bk.bucket_id == a_id) return true;
+        }
+        return false;
+    };
+
+    std::promise<void> b_acking, b_go;
+    auto b_go_f = b_go.get_future().share();
+    std::thread writer;
+    std::vector<int64_t> converted;
+    auto res = backend.ReportPinnedBackupsAsPrimary(
+        [&](const std::vector<std::string>&,
+            std::vector<StorageObjectMetadata>&) {
+            // A is read; now B takes K over and waits in its ACK.
+            writer = std::thread([&] {
+                auto r = BackupWrite(backend, {"K"}, storage_b, 'b', [&] {
+                    b_acking.set_value();
+                    b_go_f.wait();
+                    return ErrorCode::RPC_FAIL;
+                });
+                EXPECT_FALSE(r.has_value());
+            });
+            b_acking.get_future().wait();
+            return ErrorCode::OK;
+        },
+        100, &converted);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(converted.size(), 1u);
+    // A waits (B, in its ACK, is a pinned backup too).
+    EXPECT_TRUE(a_pinned())
+        << "converted while B could still roll K back into it";
+    b_go.set_value();
+    writer.join();
+    EXPECT_TRUE(backend.IsExist("K").value()) << "rollback lost K";
+    EXPECT_TRUE(backend.IsExist("J").value());
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 0u);
+    EXPECT_EQ(backend.GetBackupUsage().total_bytes, 0);
+}
+
+// Same interleaving as above, plus A is demoted while the failover report RPC
+// is in flight: once the report finishes and marks A convert_pending, A is no
+// longer in registering_buckets_ and has pinned == false, yet it must still be
+// kept out of eviction (both LRU and FIFO) until B resolves and converts A.
+TEST_F(StorageBackendBackupTest,
+       PinnedReportProtectsDemotedConvertPendingBucketFromEviction) {
+    for (BucketEvictionPolicy policy :
+         {BucketEvictionPolicy::LRU, BucketEvictionPolicy::FIFO}) {
+        SCOPED_TRACE(policy == BucketEvictionPolicy::LRU ? "LRU" : "FIFO");
+        fs::path subdir =
+            dir_ / (policy == BucketEvictionPolicy::LRU ? "cp_lru" : "cp_fifo");
+        fs::create_directories(subdir);
+        FileStorageConfig cfg = config_;
+        cfg.storage_filepath = subdir.string();
+        BucketBackendConfig bcfg = bucket_config_;
+        bcfg.eviction_policy = policy;
+        bcfg.max_total_size = 3 * (2 * 4096 + 1024);
+        BucketStorageBackend backend(cfg, bcfg);
+        ASSERT_TRUE(backend.Init().has_value());
+
+        std::vector<std::string> storage_a, storage_b;
+        storage_a.reserve(4);
+        storage_b.reserve(4);
+        auto a = BackupWrite(backend, {"K", "J"}, storage_a, 'a',
+                             [] { return ErrorCode::OK; });
+        ASSERT_TRUE(a.has_value());
+        const int64_t a_id = a.value();
+
+        std::promise<void> b_acking, b_go;
+        auto b_go_f = b_go.get_future().share();
+        std::thread writer;
+        std::vector<int64_t> converted;
+        auto res = backend.ReportPinnedBackupsAsPrimary(
+            [&](const std::vector<std::string>&,
+                std::vector<StorageObjectMetadata>&) {
+                EXPECT_TRUE(backend.DemoteBackupBucket(a_id, int64_t{0}));
+                writer = std::thread([&] {
+                    auto r = BackupWrite(backend, {"K"}, storage_b, 'b', [&] {
+                        b_acking.set_value();
+                        b_go_f.wait();
+                        return ErrorCode::RPC_FAIL;
+                    });
+                    EXPECT_FALSE(r.has_value());
+                });
+                b_acking.get_future().wait();
+                return ErrorCode::OK;
+            },
+            100, &converted);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(converted, (std::vector<int64_t>{a_id}));
+
+        // A is now unpinned and convert_pending, outside registering_buckets_.
+        // Trigger evictions before B rolls back; A must survive.
+        for (int r = 0; r < 4; ++r) {
+            Write(backend, "e" + std::to_string(r) + "_", 2, false);
+        }
+        EXPECT_TRUE(backend.IsExist("J").value())
+            << "convert_pending bucket evicted before displacing write "
+               "resolved";
+
+        b_go.set_value();
+        writer.join();
+        EXPECT_TRUE(backend.IsExist("K").value())
+            << "rollback lost K because convert_pending bucket was evicted";
+        EXPECT_TRUE(backend.IsExist("J").value());
+        EXPECT_EQ(backend.GetBackupUsage().total_bytes, 0);
+
+        // After conversion completes, A is a normal evictable primary again.
+        for (int r = 0; r < 6; ++r) {
+            Write(backend, "f" + std::to_string(r) + "_", 2, false);
+        }
+        EXPECT_FALSE(backend.IsExist("J").value());
+        EXPECT_FALSE(fs::exists(subdir / (std::to_string(a_id) + ".backup")));
+    }
+}
+
+// Two consecutive failovers while a displacing write W on bucket A (holding K
+// and J) is still stuck in its ACK: failover 1 leaves A convert_pending (both
+// when A stayed pinned and when A was demoted mid-report); failover 2 starts
+// before W times out, skips A into skipped_displaced and skips A in
+// ScanMetaHotFirst (still a backup), then W rolls K back into A and converts A
+// to converted_backup while failover 2 is waiting. Failover 2's follow-up
+// ReportPinnedBackupsAsPrimary(..., only_buckets={A}) must still report both J
+// and K to the second master.
+TEST_F(StorageBackendBackupTest,
+       ConvertPendingBucketAcrossSecondFailoverStillReported) {
+    for (bool demoted_in_first : {false, true}) {
+        SCOPED_TRACE(demoted_in_first ? "demoted_in_first" : "pinned_in_first");
+        fs::path subdir = dir_ / (demoted_in_first ? "cp2_demoted" : "cp2_pin");
+        fs::create_directories(subdir);
+        FileStorageConfig cfg = config_;
+        cfg.storage_filepath = subdir.string();
+        BucketStorageBackend backend(cfg, bucket_config_);
+        ASSERT_TRUE(backend.Init().has_value());
+
+        std::vector<std::string> storage_a, storage_b;
+        storage_a.reserve(4);
+        storage_b.reserve(4);
+        auto a = BackupWrite(backend, {"K", "J"}, storage_a, 'a',
+                             [] { return ErrorCode::OK; });
+        ASSERT_TRUE(a.has_value());
+        const int64_t a_id = a.value();
+
+        // Failover 1: A is reported to master B; mid-RPC, W displaces K (and
+        // optionally A is demoted), so flush() marks A convert_pending.
+        std::promise<void> w_acking, w_go;
+        auto w_go_f = w_go.get_future().share();
+        std::thread writer;
+        std::vector<int64_t> conv1;
+        ASSERT_TRUE(backend
+                        .ReportPinnedBackupsAsPrimary(
+                            [&](const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&) {
+                                if (demoted_in_first) {
+                                    EXPECT_TRUE(backend.DemoteBackupBucket(
+                                        a_id, int64_t{0}));
+                                }
+                                writer = std::thread([&] {
+                                    auto r = BackupWrite(
+                                        backend, {"K"}, storage_b, 'b', [&] {
+                                            w_acking.set_value();
+                                            w_go_f.wait();
+                                            return ErrorCode::RPC_FAIL;
+                                        });
+                                    EXPECT_FALSE(r.has_value());
+                                });
+                                w_acking.get_future().wait();
+                                return ErrorCode::OK;
+                            },
+                            100, &conv1)
+                        .has_value());
+        EXPECT_EQ(conv1, (std::vector<int64_t>{a_id}));
+
+        // Failover 2 to master C while W is still pending:
+        std::vector<std::string> reported_to_c;
+        auto collect = [&](const std::vector<std::string>& keys,
+                           std::vector<StorageObjectMetadata>&) {
+            reported_to_c.insert(reported_to_c.end(), keys.begin(), keys.end());
+            return ErrorCode::OK;
+        };
+        std::vector<int64_t> conv2, skipped2;
+        ASSERT_TRUE(
+            backend
+                .ReportPinnedBackupsAsPrimary(collect, 100, &conv2, &skipped2)
+                .has_value());
+        EXPECT_EQ(skipped2, (std::vector<int64_t>{a_id}))
+            << "convert_pending bucket missed skipped_displaced in failover 2";
+        std::sort(conv2.begin(), conv2.end());
+        ASSERT_TRUE(backend.ScanMetaHotFirst(collect, 100, conv2).has_value());
+        EXPECT_TRUE(reported_to_c.empty());
+
+        // W times out against dead master B, rolls K back into A, and
+        // release_displaced_locked() finishes converting A to converted_backup.
+        w_go.set_value();
+        writer.join();
+        ASSERT_TRUE(backend.WaitDisplacedBucketsResolved(skipped2,
+                                                         [] { return false; }));
+
+        // Failover 2's follow-up pass for skipped_displaced must still report A
+        // (both J and rolled-back K) to master C even though A already finished
+        // converting, and deduplicate repeated bucket IDs in only_buckets.
+        std::vector<int64_t> dup_only = {a_id, a_id, 999999};
+        std::vector<int64_t> skipped_again;
+        ASSERT_TRUE(backend
+                        .ReportPinnedBackupsAsPrimary(collect, 100, &conv2,
+                                                      &skipped_again, &dup_only)
+                        .has_value());
+        EXPECT_TRUE(skipped_again.empty());
+        std::sort(reported_to_c.begin(), reported_to_c.end());
+        EXPECT_EQ(reported_to_c, (std::vector<std::string>{"J", "K"}))
+            << "convert_pending bucket silently dropped across second failover";
+        EXPECT_EQ(backend.GetBackupUsage().total_bytes, 0);
+    }
+}
+
+// P2-1: If the report handler throws during ReportPinnedBackupsAsPrimary or
+// ScanMetaHotFirst, the RAII ReleaseGuard must remove the batch's buckets from
+// registering_buckets_ (and restore dropped LRU entries) so they remain
+// evictable afterwards.
+TEST_F(StorageBackendBackupTest,
+       ScanAndPinnedReportReleaseBucketsOnHandlerException) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 3 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+
+    const int64_t pr = Write(backend, "ex_pr_", 2, false);
+    ASSERT_GT(pr, 0);
+    const int64_t bk = Write(backend, "ex_bk_", 2, true);
+    ASSERT_GT(bk, 0);
+
+    // 1. Exception in ScanMetaHotFirst handler (after triggering eviction that
+    // drops `pr` from lru_index_ while protected).
+    EXPECT_THROW(
+        {
+            (void)backend.ScanMetaHotFirst(
+                [&](const std::vector<std::string>&,
+                    std::vector<StorageObjectMetadata>&) -> ErrorCode {
+                    for (int r = 0; r < 3; ++r) {
+                        Write(backend, "e1_" + std::to_string(r) + "_", 2,
+                              false);
+                    }
+                    throw std::runtime_error("injected scan throw");
+                },
+                100, {});
+        },
+        std::runtime_error);
+    // `pr` must have left registering_buckets_ and returned to lru_index_.
+    for (int r = 0; r < 4; ++r) {
+        Write(backend, "e2_" + std::to_string(r) + "_", 2, false);
+    }
+    EXPECT_FALSE(backend.IsExist("ex_pr_0").value())
+        << "primary bucket stuck in registering_buckets_ after handler throw";
+
+    // 2. Exception in ReportPinnedBackupsAsPrimary handler: `bk` stays a pinned
+    // backup and can still be demoted and evicted afterwards.
+    std::vector<int64_t> converted;
+    EXPECT_THROW(
+        {
+            (void)backend.ReportPinnedBackupsAsPrimary(
+                [&](const std::vector<std::string>&,
+                    std::vector<StorageObjectMetadata>&) -> ErrorCode {
+                    throw std::runtime_error("injected pinned throw");
+                },
+                100, &converted);
+        },
+        std::runtime_error);
+    EXPECT_TRUE(converted.empty());
+    EXPECT_TRUE(backend.DemoteBackupBucket(bk, int64_t{0}));
+    for (int r = 0; r < 4; ++r) {
+        Write(backend, "e3_" + std::to_string(r) + "_", 2, false);
+    }
+    EXPECT_FALSE(backend.IsExist("ex_bk_0").value())
+        << "backup bucket stuck in registering_buckets_ after handler throw";
+}
+
+// First-time conversion of a pinned backup (parked_lru_node empty) must
+// allocate its lru_index_ node BEFORE clearing backup/pinned or backup
+// accounting: if that first allocation throws std::bad_alloc, the bucket stays
+// an intact pinned backup so the next rescan retries and converts it, and the
+// resulting primary remains evictable by LRU rather than orphaned out of
+// lru_index_.
+TEST_F(StorageBackendBackupTest,
+       ConvertFirstLruAllocFailureKeepsBackupAndRemainsEvictableAfterRetry) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 3 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+
+    const int64_t bk = Write(backend, "first_lru_", 2, true);
+    ASSERT_GT(bk, 0);
+    ASSERT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+    const int64_t pinned_bytes_before = backend.GetBackupUsage().pinned_bytes;
+    ASSERT_GT(pinned_bytes_before, 0);
+
+    // Fail the very first fresh LRU node allocation inside
+    // ConvertBackupToPrimaryLocked with std::bad_alloc.
+    std::atomic<int> alloc_calls{0};
+    backend.SetBeforeConvertLruAllocHookForTest([&] {
+        if (alloc_calls.fetch_add(1) == 0) {
+            throw std::bad_alloc();
+        }
+    });
+
+    std::vector<int64_t> converted1;
+    EXPECT_THROW(
+        {
+            (void)backend.ReportPinnedBackupsAsPrimary(
+                [](const std::vector<std::string>&,
+                   std::vector<StorageObjectMetadata>&) {
+                    return ErrorCode::OK;
+                },
+                100, &converted1);
+        },
+        std::bad_alloc);
+    EXPECT_EQ(alloc_calls.load(), 1);
+    EXPECT_TRUE(converted1.empty());
+    // Strong exception guarantee: role and accounting remain untouched so the
+    // retry sees the bucket as a pinned backup and converts it properly.
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+    EXPECT_EQ(backend.GetBackupUsage().pinned_bytes, pinned_bytes_before);
+
+    // Retry succeeds on the second attempt and inserts the bucket into
+    // lru_index_.
+    std::vector<int64_t> converted2;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [](const std::vector<std::string>&,
+                           std::vector<StorageObjectMetadata>&) {
+                            return ErrorCode::OK;
+                        },
+                        100, &converted2)
+                    .has_value());
+    EXPECT_EQ(alloc_calls.load(), 2);
+    EXPECT_EQ(converted2, (std::vector<int64_t>{bk}));
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 0u);
+    EXPECT_EQ(backend.GetBackupUsage().total_bytes, 0);
+
+    // Evictable by LRU: pushing more primary buckets must evict the converted
+    // bucket instead of leaving it permanently detached from lru_index_.
+    for (int r = 0; r < 6; ++r) {
+        Write(backend, "ev_after_retry_" + std::to_string(r) + "_", 2, false);
+    }
+    EXPECT_FALSE(backend.IsExist("first_lru_0").value())
+        << "converted bucket detached from lru_index_ after retry";
+}
+
+// When ReportPinnedBackupsAsPrimary marks a never-in-LRU pinned backup A as
+// convert_pending (because a concurrent write B displaced one of A's keys
+// mid-RPC), it must pre-allocate and park A's LRU node BEFORE setting
+// convert_pending so B's ACK cleanup converts A allocation-free (never
+// throwing std::bad_alloc out of BatchOffloadImpl / BackupTick or skipping B's
+// registering_buckets_ cleanup).
+TEST_F(StorageBackendBackupTest,
+       DeferredConvertPreallocatesLruNodeSoAckCleanupIsAllocationFree) {
+    bucket_config_.eviction_policy = BucketEvictionPolicy::LRU;
+    bucket_config_.max_total_size = 4 * (2 * 4096 + 1024);
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+
+    // Pinned backup A (never entered lru_index_, parked_lru_node empty).
+    std::vector<std::string> storage_a, storage_b;
+    storage_a.reserve(4);
+    storage_b.reserve(4);
+    auto a = BackupWrite(backend, {"K", "J"}, storage_a, 'a',
+                         [] { return ErrorCode::OK; });
+    ASSERT_TRUE(a.has_value());
+    const int64_t a_id = a.value();
+
+    // During A's report RPC, concurrent write B displaces K and pauses in its
+    // ACK handler so flush() marks A convert_pending (and pre-allocates A's
+    // parked_lru_node).
+    std::atomic<int> alloc_calls{0};
+    std::atomic<bool> fail_alloc{false};
+    backend.SetBeforeConvertLruAllocHookForTest([&] {
+        alloc_calls.fetch_add(1);
+        if (fail_alloc.load()) {
+            throw std::bad_alloc();
+        }
+    });
+
+    std::promise<void> b_acking, b_go;
+    auto b_go_f = b_go.get_future().share();
+    std::thread writer;
+    std::vector<int64_t> converted;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [&](const std::vector<std::string>&,
+                            std::vector<StorageObjectMetadata>&) {
+                            writer = std::thread([&] {
+                                auto r = BackupWrite(backend, {"K"}, storage_b,
+                                                     'b', [&] {
+                                                         b_acking.set_value();
+                                                         b_go_f.wait();
+                                                         return ErrorCode::OK;
+                                                     });
+                                ASSERT_TRUE(r.has_value());
+                            });
+                            b_acking.get_future().wait();
+                            return ErrorCode::OK;
+                        },
+                        100, &converted)
+                    .has_value());
+    EXPECT_EQ(converted, (std::vector<int64_t>{a_id}));
+    // Pre-allocation happened during flush() before setting convert_pending.
+    EXPECT_EQ(alloc_calls.load(), 1);
+
+    // Now fail ANY further LRU node allocation: B's ACK cleanup must convert A
+    // using A's pre-allocated parked_lru_node without allocating or throwing.
+    fail_alloc.store(true);
+    b_go.set_value();
+    writer.join();
+    EXPECT_EQ(alloc_calls.load(), 1)
+        << "B's ACK cleanup attempted a fresh LRU node allocation during "
+           "deferred conversion";
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);  // only B remains
+    // Turn off fault injection and verify A is in lru_index_ and evictable.
+    fail_alloc.store(false);
+    for (int r = 0; r < 6; ++r) {
+        Write(backend, "ev_def_" + std::to_string(r) + "_", 2, false);
+    }
+    EXPECT_FALSE(backend.IsExist("J").value())
+        << "deferred-converted bucket A was not inserted into lru_index_";
+}
+
+// P2-2: Backups committed during an active failover epoch (backup_rereg_epoch
+// == started_epoch) belong to the NEW master and must NOT be misreported as
+// primaries or unpinned during retries of that same epoch, while pre-failover
+// backups (backup_rereg_epoch < started_epoch) are recovered normally. On a
+// subsequent failover (started_epoch + 1), the newer backup becomes eligible.
+TEST_F(StorageBackendBackupTest,
+       PinnedReportSkipsFreshBackupsCommittedInCurrentReregEpoch) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+
+    // Pre-failover backup committed at rereg_epoch == 0.
+    const int64_t old_bk = Write(backend, "old_bk_", 2, true);
+    ASSERT_GT(old_bk, 0);
+
+    // Failover 1 begins (epoch = 1): a fresh backup acknowledged by the new
+    // master is committed locally while rereg_epoch_ == 1.
+    backend.BeginReregEpoch(1);
+    const int64_t new_bk = Write(backend, "new_bk_", 2, true);
+    ASSERT_GT(new_bk, 0);
+
+    // Same-epoch report (before_rereg_epoch = 1): only old_bk is reported and
+    // converted; new_bk stays a pinned backup untouched.
+    std::vector<std::string> reported1;
+    std::vector<int64_t> converted1;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [&](const std::vector<std::string>& keys,
+                            std::vector<StorageObjectMetadata>&) {
+                            reported1.insert(reported1.end(), keys.begin(),
+                                             keys.end());
+                            return ErrorCode::OK;
+                        },
+                        100, &converted1, nullptr, nullptr, uint64_t{1})
+                    .has_value());
+    EXPECT_EQ(converted1, (std::vector<int64_t>{old_bk}));
+    EXPECT_EQ(std::count(reported1.begin(), reported1.end(), "old_bk_0"), 1);
+    EXPECT_EQ(std::count(reported1.begin(), reported1.end(), "new_bk_0"), 0)
+        << "fresh backup from current epoch misreported as primary";
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+    backend.CompleteReregEpoch(1);
+
+    // Failover 2 begins (epoch = 2): now new_bk (backup_rereg_epoch == 1 < 2)
+    // is a pre-failover backup and is recovered as primary.
+    backend.BeginReregEpoch(2);
+    std::vector<std::string> reported2;
+    std::vector<int64_t> converted2;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [&](const std::vector<std::string>& keys,
+                            std::vector<StorageObjectMetadata>&) {
+                            reported2.insert(reported2.end(), keys.begin(),
+                                             keys.end());
+                            return ErrorCode::OK;
+                        },
+                        100, &converted2, nullptr, nullptr, uint64_t{2})
+                    .has_value());
+    EXPECT_EQ(converted2, (std::vector<int64_t>{new_bk}));
+    EXPECT_EQ(std::count(reported2.begin(), reported2.end(), "new_bk_0"), 1);
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 0u);
+    backend.CompleteReregEpoch(2);
+}
+
+// A pinned backup bucket whose keys all moved to a newer backup (here K was
+// re-backed up into B and that registration committed) protects nothing.
+// The failover report must not register it or convert it to the hottest
+// primary; it stays a pinned backup for the scanner to demote.
+TEST_F(StorageBackendBackupTest, PinnedReportSkipsBucketWithoutLiveKeys) {
+    BucketStorageBackend backend(config_, bucket_config_);
+    ASSERT_TRUE(backend.Init().has_value());
+    std::vector<std::string> storage;
+    storage.reserve(4);
+    const auto ok = [] { return ErrorCode::OK; };
+    auto a = BackupWrite(backend, {"K"}, storage, 'a', ok);
+    ASSERT_TRUE(a.has_value());
+    auto b = BackupWrite(backend, {"K"}, storage, 'b', ok);
+    ASSERT_TRUE(b.has_value());
+    ASSERT_NE(*a, *b);
+    ASSERT_EQ(backend.GetBackupUsage().pinned_buckets, 2u);
+
+    std::vector<std::string> reported;
+    std::vector<int64_t> converted;
+    ASSERT_TRUE(backend
+                    .ReportPinnedBackupsAsPrimary(
+                        [&](const std::vector<std::string>& keys,
+                            std::vector<StorageObjectMetadata>& metas) {
+                            for (size_t i = 0; i < keys.size(); ++i) {
+                                EXPECT_EQ(metas[i].bucket_id, *b) << keys[i];
+                            }
+                            reported.insert(reported.end(), keys.begin(),
+                                            keys.end());
+                            return ErrorCode::OK;
+                        },
+                        100, &converted)
+                    .has_value());
+    EXPECT_EQ(reported, std::vector<std::string>{"K"});  // once, from B
+    EXPECT_EQ(converted, std::vector<int64_t>{*b});
+
+    // A is still a pinned backup, not a primary.
+    const auto pinned = backend.ListPinnedBackupBuckets(0);
+    ASSERT_EQ(pinned.size(), 1u);
+    EXPECT_EQ(pinned[0].bucket_id, *a);
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 1u);
+    EXPECT_TRUE(fs::exists(dir_ / (std::to_string(*a) + ".backup")));
+    // ...and was not left claimed: the scanner can demote it.
+    EXPECT_TRUE(backend.DemoteBackupBucket(*a));
+    EXPECT_EQ(backend.GetBackupUsage().pinned_buckets, 0u);
+    // K reads B's bytes.
+    std::unordered_map<std::string, Slice> read{
+        {"K", Slice{std::malloc(4096), 4096}}};
+    ASSERT_TRUE(backend.BatchLoad(read).has_value());
+    EXPECT_EQ(static_cast<char*>(read["K"].ptr)[0], 'b');
+    std::free(read["K"].ptr);
 }
 
 }  // namespace mooncake::test

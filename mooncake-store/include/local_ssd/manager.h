@@ -83,6 +83,17 @@ class LocalSsdManager {
     std::optional<Usage> GetUsage(const UUID& client_id) const;
     bool AdjustUsedBytes(const UUID& client_id, int64_t delta);
 
+    class Membership;
+    // One lookup of `client_id` for a batch: Membership::Registered() then
+    // answers "is it still registered?" per item without the manager-wide
+    // lock (a shared lock on it from many RPC threads per object dominated
+    // the master's re-registration storm after a failover). Holds no lock,
+    // so it cannot block UnregisterClient. Registered() is linearizable with
+    // UnregisterClient/Clear: it turns false before the record leaves
+    // clients_. A client unregistered and registered again gets a new record,
+    // so an old Membership stays false; callers fall back to a fresh lookup.
+    Membership GetMembership(const UUID& client_id) const;
+
     ErrorCode EnqueueOffload(const UUID& client_id, OffloadTaskItem task,
                              size_t limit);
     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
@@ -123,9 +134,29 @@ class LocalSsdManager {
         mutable Mutex stats_mutex;
         int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
         std::atomic<int64_t> used_bytes{0};
+        // Set (under the manager's unique lock) before the record is removed
+        // from clients_; see Membership.
+        std::atomic<bool> unregistered{false};
         LocalSsdTaskMailbox mailbox;
     };
 
+   public:
+    class Membership {
+       public:
+        Membership() = default;
+        [[nodiscard]] bool Registered() const {
+            return record_ != nullptr &&
+                   !record_->unregistered.load(std::memory_order_acquire);
+        }
+
+       private:
+        friend class LocalSsdManager;
+        explicit Membership(std::shared_ptr<const ClientRecord> record)
+            : record_(std::move(record)) {}
+        std::shared_ptr<const ClientRecord> record_;
+    };
+
+   private:
     struct ClientAccess {
         ClientAccess(UUID id, std::shared_ptr<ClientRecord> client)
             : client_id(id),
