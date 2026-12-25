@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 
 #include "common/heap_optional.h"
 #include "object_runtime_state.h"
@@ -18,6 +19,11 @@ namespace route {
 struct ObjectState {
     // A primary write or a background task is in flight for this key.
     bool is_processing{false};
+    // Accepted eviction pushes since publication or last primary SSD
+    // registration (tracked when force eviction is enabled).
+    static constexpr uint8_t kMaxEvictionOffloads = 3;
+    uint8_t eviction_offloads{0};
+
     HeapOptional<ReplicationTask> replication_task;
     HeapOptional<OffloadingTask> offloading_task;
     HeapOptional<PromotionTask> promotion_task;

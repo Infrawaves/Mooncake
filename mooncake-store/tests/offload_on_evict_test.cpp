@@ -168,12 +168,15 @@ class EvictDiskFollowUpTest : public OffloadOnEvictTest {
     static constexpr uint64_t kLeaseTtlMs = 200;
     static constexpr size_t kObjectSize = 1024 * 1024;
 
-    std::unique_ptr<MasterService> MakeService(bool if_missing, bool refresh) {
+    std::unique_ptr<MasterService> MakeService(
+        bool if_missing, bool refresh, bool force = false,
+        uint64_t lease_ms = kLeaseTtlMs) {
         MasterServiceConfig config;
         config.enable_offload = true;
         config.offload_on_evict_if_missing = if_missing;
         config.refresh_disk_on_evict = refresh;
-        config.default_kv_lease_ttl = kLeaseTtlMs;
+        config.offload_force_evict = force;
+        config.default_kv_lease_ttl = lease_ms;
         auto service = std::make_unique<MasterService>(config);
         ctx_ = PrepareSegment(*service, "seg", kDefaultSegmentBase,
                               16 * kObjectSize);
@@ -229,6 +232,266 @@ TEST_F(EvictDiskFollowUpTest, IfMissingReoffloadsObjectWithoutDiskReplica) {
         }
         service->RemoveAll();
     }
+}
+
+// Exercise real mailboxes and refcounts, without relying on the periodic
+// eviction worker. PutEnd's initial attempt is separate from eviction retries.
+TEST_F(EvictDiskFollowUpTest, RetryLimitEvictsWhenForcedAndPreservesNonForced) {
+    for (bool force : {false, true}) {
+        SCOPED_TRACE(force);
+        auto service = MakeService(true, false, force, /*lease_ms=*/0);
+        const auto& tenant = TenantId::Default();
+        MasterServiceTestPeer peer(*service);
+        PutObject(*service, ctx_.client_id, "retry", kObjectSize);
+        for (int attempt = 0; attempt <= 3; ++attempt) {
+            if (attempt) peer.RunBatchEvictForTesting(1.0, 1.0);
+            auto tasks = service->OffloadObjectHeartbeat(ctx_.client_id, true);
+            ASSERT_TRUE(tasks);
+            ASSERT_EQ(tasks->size(), 1u);
+            // A second sweep while the worker holds the source cannot drop it.
+            peer.RunBatchEvictForTesting(1.0, 1.0);
+            EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+            StorageObjectMetadata nack{-1, 0, 0, -1, ""};
+            ASSERT_TRUE(
+                service->NotifyOffloadSuccess(ctx_.client_id, *tasks, {nack}));
+            auto held = peer.ReadObject(*service, {tenant, "retry"});
+            ASSERT_TRUE(held);
+            EXPECT_FALSE(held->state().offloading_task);
+            EXPECT_EQ(held->state().eviction_offloads, force ? attempt : 0);
+        }
+        EXPECT_TRUE(service->GetReplicaListForAdmin("retry", tenant));
+        ::testing::internal::CaptureStderr();
+        peer.RunBatchEvictForTesting(1.0, 1.0);
+        const auto log = ::testing::internal::GetCapturedStderr();
+        if (force) {
+            EXPECT_NE(log.find("offload_retry_exhausted_drops=1"),
+                      std::string::npos);
+            EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+            EXPECT_FALSE(Readable(*service, "retry"));
+        } else {
+            EXPECT_EQ(log.find("offload_retry_exhausted_drops="),
+                      std::string::npos);
+            // Non-forced mode does not cap retries, so transient SSD faults
+            // still recover on a later sweep.
+            auto tasks = service->OffloadObjectHeartbeat(ctx_.client_id, true);
+            ASSERT_TRUE(tasks);
+            ASSERT_EQ(tasks->size(), 1u);
+            StorageObjectMetadata ack{
+                1, 0, 0, static_cast<int64_t>(kObjectSize), "disk"};
+            ASSERT_TRUE(
+                service->NotifyOffloadSuccess(ctx_.client_id, *tasks, {ack}));
+            peer.RunBatchEvictForTesting(1.0, 1.0);
+            EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+            auto admin = service->GetReplicaListForAdmin("retry", tenant);
+            ASSERT_TRUE(admin);
+            ASSERT_EQ(admin->replicas.size(), 1u);
+            EXPECT_TRUE(admin->replicas[0].is_local_disk_replica());
+        }
+        service->RemoveAll();
+    }
+}
+
+TEST_F(EvictDiskFollowUpTest, RetryLimitBoundsExpiredTasksAndRespectsLease) {
+    auto service = MakeService(true, false, true, /*lease_ms=*/0);
+    const auto& tenant = TenantId::Default();
+    MasterServiceTestPeer peer(*service);
+    PutObject(*service, ctx_.client_id, "expired", kObjectSize);
+    FinishOffloads(*service, false);
+    for (int i = 1; i <= 3; ++i) {
+        peer.RunBatchEvictForTesting(1.0, 1.0);
+        ASSERT_EQ(DrainOffloadQueue(*service, ctx_.client_id).size(), 1u);
+        peer.DiscardExpiredProcessingReplicas(
+            tenant, std::chrono::system_clock::now() + std::chrono::hours(1));
+        auto held = peer.ReadObject(*service, {tenant, "expired"});
+        ASSERT_TRUE(held);
+        EXPECT_FALSE(held->state().offloading_task);
+        EXPECT_EQ(held->state().eviction_offloads, i);
+    }
+    {
+        auto held = peer.ReadObject(*service, {tenant, "expired"});
+        ASSERT_TRUE(held);
+        held->metadata().GrantReadLease(std::chrono::seconds(30));
+    }
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_TRUE(service->GetReplicaListForAdmin("expired", tenant));
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+
+    // Once the lease expires, the already-exhausted object is evicted without
+    // queuing a fourth offload.
+    {
+        auto held = peer.WriteObject(*service, {tenant, "expired"});
+        ASSERT_TRUE(held);
+        SpinLocker locker(&held->metadata().lock);
+        held->metadata().lease_->SetDeadline(std::chrono::system_clock::now() -
+                                             std::chrono::seconds(1));
+    }
+    ::testing::internal::CaptureStderr();
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    const auto log = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("offload_retry_exhausted_drops=1"), std::string::npos);
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+    EXPECT_FALSE(Readable(*service, "expired"));
+    service->RemoveAll();
+}
+
+TEST_F(EvictDiskFollowUpTest,
+       RetryLimitResetsOnPrimaryRegistrationAndInPlaceUpsert) {
+    auto service = MakeService(true, false, true, /*lease_ms=*/0);
+    const auto& tenant = TenantId::Default();
+    MasterServiceTestPeer peer(*service);
+    PutObject(*service, ctx_.client_id, "k", kObjectSize);
+    FinishOffloads(*service, false);
+
+    // Cycle 0: primary ACK hits NotifyOffloadSuccess's active-task path.
+    // Cycle 1: task expires first, so late ACK lands via
+    // AddReplicaForRetainedClient.
+    // Cycle 2: three NACKs exhaust the budget before an in-place Upsert.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        for (int i = 1; i <= 3; ++i) {
+            peer.RunBatchEvictForTesting(1.0, 1.0);
+            auto held = peer.ReadObject(*service, {tenant, "k"});
+            ASSERT_TRUE(held);
+            ASSERT_TRUE(held->state().offloading_task);
+            EXPECT_EQ(held->state().eviction_offloads, i);
+            held.reset();
+            if (cycle == 1 && i == 3) {
+                auto tasks =
+                    service->OffloadObjectHeartbeat(ctx_.client_id, true);
+                ASSERT_TRUE(tasks);
+                ASSERT_EQ(tasks->size(), 1u);
+                peer.DiscardExpiredProcessingReplicas(
+                    tenant,
+                    std::chrono::system_clock::now() + std::chrono::hours(1));
+                StorageObjectMetadata ack{
+                    1, 0, 0, static_cast<int64_t>(kObjectSize), "disk"};
+                ASSERT_TRUE(service->NotifyOffloadSuccess(ctx_.client_id,
+                                                          *tasks, {ack}));
+            } else {
+                FinishOffloads(*service, /*ack=*/cycle == 0 && i == 3);
+            }
+        }
+        if (cycle < 2) {
+            {
+                auto held = peer.ReadObject(*service, {tenant, "k"});
+                ASSERT_TRUE(held);
+                EXPECT_EQ(held->state().eviction_offloads, 0);
+            }
+            ASSERT_TRUE(service->EvictDiskReplica(ctx_.client_id, "k", tenant,
+                                                  ReplicaType::LOCAL_DISK));
+        }
+    }
+
+    auto before = peer.ReadObject(*service, {tenant, "k"});
+    ASSERT_TRUE(before);
+    const auto generation = before->generation();
+    EXPECT_EQ(before->state().eviction_offloads, 3);
+    before.reset();
+
+    ASSERT_TRUE(service->UpsertStart(ctx_.client_id, "k", tenant, kObjectSize,
+                                     ReplicateConfig{}));
+    ASSERT_TRUE(
+        service->UpsertEnd(ctx_.client_id, "k", tenant, ReplicaType::MEMORY));
+    {
+        auto after = peer.ReadObject(*service, {tenant, "k"});
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->generation(), generation);
+        EXPECT_EQ(after->state().eviction_offloads, 0);
+    }
+    FinishOffloads(*service, false);
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_EQ(DrainOffloadQueue(*service, ctx_.client_id).size(), 1u);
+    service->RemoveAll();
+}
+
+TEST_F(EvictDiskFollowUpTest,
+       RetryLimitDoesNotTreatBackupAsPrimaryAndDemotesDram) {
+    auto service = MakeService(true, false, true, /*lease_ms=*/0);
+    const auto& tenant = TenantId::Default();
+    MasterServiceTestPeer peer(*service);
+    PutObject(*service, ctx_.client_id, "backed_up", kObjectSize);
+    FinishOffloads(*service, false);
+
+    for (int i = 1; i <= 3; ++i) {
+        peer.RunBatchEvictForTesting(1.0, 1.0);
+        FinishOffloads(*service, false);
+        if (i == 1) {
+            // Adding an SSD backup via AddReplica must neither reset the
+            // counter nor satisfy the primary local-disk check.
+            Replica backup(ctx_.client_id, kObjectSize, "",
+                           ReplicaStatus::COMPLETE);
+            backup.set_local_disk_backup(true);
+            ASSERT_TRUE(
+                service->AddReplica(ctx_.client_id, "backed_up", tenant, backup)
+                    .has_value());
+        }
+        auto held = peer.ReadObject(*service, {tenant, "backed_up"});
+        ASSERT_TRUE(held);
+        EXPECT_EQ(held->state().eviction_offloads, i);
+    }
+
+    ::testing::internal::CaptureStderr();
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    const auto log = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("offload_retry_exhausted_drops=1"), std::string::npos);
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+
+    auto held = peer.ReadObject(*service, {tenant, "backed_up"});
+    ASSERT_TRUE(held);
+    EXPECT_FALSE(held->metadata().HasReplica(&Replica::fn_is_memory_replica));
+    EXPECT_TRUE(
+        held->metadata().HasReplica(&Replica::fn_is_local_disk_backup_replica));
+    held.reset();
+
+    // A non-COMPLETE primary local-disk replica added via AddReplica must not
+    // reset eviction_offloads either.
+    PutObject(*service, ctx_.client_id, "processing_disk", kObjectSize);
+    FinishOffloads(*service, false);
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    FinishOffloads(*service, false);
+    Replica processing(ctx_.client_id, kObjectSize, "disk",
+                       ReplicaStatus::PROCESSING);
+    ASSERT_TRUE(
+        service
+            ->AddReplica(ctx_.client_id, "processing_disk", tenant, processing)
+            .has_value());
+    auto proc_held = peer.ReadObject(*service, {tenant, "processing_disk"});
+    ASSERT_TRUE(proc_held);
+    EXPECT_EQ(proc_held->state().eviction_offloads, 1);
+    proc_held.reset();
+    service->RemoveAll();
+}
+
+TEST_F(EvictDiskFollowUpTest, RetryLimitAppliesToOffloadOnEvictMode) {
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.offload_on_evict = true;
+    config.offload_force_evict = true;
+    config.default_kv_lease_ttl = 0;
+    auto service = std::make_unique<MasterService>(config);
+    ctx_ =
+        PrepareSegment(*service, "seg", kDefaultSegmentBase, 16 * kObjectSize);
+    ASSERT_TRUE(service->MountLocalDiskSegment(ctx_.client_id, true));
+
+    const auto& tenant = TenantId::Default();
+    MasterServiceTestPeer peer(*service);
+    PutObject(*service, ctx_.client_id, "evict_only", kObjectSize);
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+
+    for (int i = 1; i <= 3; ++i) {
+        peer.RunBatchEvictForTesting(1.0, 1.0);
+        FinishOffloads(*service, false);
+        auto held = peer.ReadObject(*service, {tenant, "evict_only"});
+        ASSERT_TRUE(held);
+        EXPECT_EQ(held->state().eviction_offloads, i);
+    }
+
+    ::testing::internal::CaptureStderr();
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    const auto log = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("offload_retry_exhausted_drops=1"), std::string::npos);
+    EXPECT_TRUE(DrainOffloadQueue(*service, ctx_.client_id).empty());
+    EXPECT_FALSE(Readable(*service, "evict_only"));
+    service->RemoveAll();
 }
 
 TEST_F(EvictDiskFollowUpTest, IfMissingLeavesObjectWithDiskReplicaAlone) {

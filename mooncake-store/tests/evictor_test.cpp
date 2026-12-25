@@ -700,6 +700,54 @@ TEST_F(OffloadingReclaimerTest, PastTheCapAForcedRunDropsWithoutOffload) {
     EXPECT_TRUE(queue_.pushed.empty());
 }
 
+TEST_F(OffloadingReclaimerTest,
+       RetryLimitDropsForcedRunAndLeavesNonForcedUnlimited) {
+    auto release_offload = [&](const std::string& key) {
+        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write(key);
+        ASSERT_TRUE(hold.has_value());
+        ASSERT_TRUE(hold->state().offloading_task.has_value());
+        auto* source = hold->metadata().GetReplicaByID(
+            hold->state().offloading_task->source_id);
+        ASSERT_NE(source, nullptr);
+        source->dec_refcnt();
+        hold->state().offloading_task.reset();
+    };
+
+    Publish("a", "non_forced", seconds(10));
+    for (int i = 0; i < 4; ++i) {
+        auto effect = Apply("non_forced", {.cap = 100, .force_evict = false});
+        ASSERT_TRUE(effect.has_value());
+        EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
+        release_offload("non_forced");
+        auto hold =
+            namespaces_.GetOrCreate(TenantId("a")).objects.Read("non_forced");
+        ASSERT_TRUE(hold.has_value());
+        EXPECT_EQ(hold->state().eviction_offloads, 0);
+    }
+
+    Publish("a", "forced", seconds(10));
+    for (int i = 1; i <= 3; ++i) {
+        auto effect = Apply("forced", {.cap = 100, .force_evict = true});
+        ASSERT_TRUE(effect.has_value());
+        EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
+        release_offload("forced");
+        auto hold =
+            namespaces_.GetOrCreate(TenantId("a")).objects.Read("forced");
+        ASSERT_TRUE(hold.has_value());
+        EXPECT_EQ(hold->state().eviction_offloads, i);
+    }
+
+    // Precedes kOffloadCap when both conditions hold.
+    eviction::Report at_cap;
+    at_cap.outcomes[static_cast<size_t>(Outcome::kOffloadQueued)] = 2;
+    const size_t pushed_before = queue_.pushed.size();
+    auto effect = Apply("forced", {.cap = 2, .force_evict = true}, at_cap);
+    ASSERT_TRUE(effect.has_value());
+    EXPECT_EQ(effect->outcome, Outcome::kDropped);
+    EXPECT_EQ(effect->reason, eviction::DropReason::kOffloadRetryExhausted);
+    EXPECT_EQ(queue_.pushed.size(), pushed_before);
+}
+
 // --- Report observers --------------------------------------------------------
 
 TEST_F(EvictorTest, MetricsLeaveAPoolRunToItsCaller) {

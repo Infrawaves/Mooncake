@@ -31,6 +31,11 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     if (!options_.offload_missing) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
+    if (options_.force_evict && hold.state().eviction_offloads >=
+                                    route::ObjectState::kMaxEvictionOffloads) {
+        return WithoutOffload(ns, hold, plan, so_far,
+                              DropReason::kOffloadRetryExhausted);
+    }
     if (options_.force_evict && static_cast<long>(so_far.Count(
                                     Outcome::kOffloadQueued)) >= options_.cap) {
         return WithoutOffload(ns, hold, plan, so_far, DropReason::kOffloadCap);
@@ -42,6 +47,9 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         if (source == nullptr ||
             !queue_.Push(ns.id(), hold.key(), *source, &mirror_clients)) {
             continue;
+        }
+        if (options_.force_evict) {
+            ++hold.state().eviction_offloads;
         }
         source->inc_refcnt();
         hold.state().offloading_task =

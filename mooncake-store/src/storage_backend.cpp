@@ -3075,6 +3075,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
             }
 
             if (it->second > bucket_backend_config_.bucket_size_limit) {
+                LOG_EVERY_N(WARNING, 1024)
+                    << "[OFFLOAD] oversize, bytes=" << it->second
+                    << ", limit=" << bucket_backend_config_.bucket_size_limit;
                 VLOG(1) << "Object size exceeds bucket size limit: "
                         << "key=" << it->first << ", object_size=" << it->second
                         << ", limit="
