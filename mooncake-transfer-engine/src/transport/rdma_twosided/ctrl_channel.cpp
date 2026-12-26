@@ -291,10 +291,7 @@ int CtrlChannel::connectQp(const std::string &peer_gid, uint32_t peer_lid,
     attr.ah_attr.grh.dgid = peer_gid_raw;
     attr.ah_attr.grh.sgid_index = context_.gidIndex();
     attr.ah_attr.grh.hop_limit = kCtrlHopLimit;
-    if (globalConfig().ib_traffic_class >= 0) {
-        attr.ah_attr.grh.traffic_class =
-            static_cast<uint8_t>(globalConfig().ib_traffic_class);
-    }
+    attr.ah_attr.grh.traffic_class = transport_.trafficClass();
 #ifdef USE_SHCA
     attr.ah_attr.dlid = u32_to_17(peer_lid);
 #else

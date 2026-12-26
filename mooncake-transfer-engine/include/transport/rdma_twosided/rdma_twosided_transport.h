@@ -17,8 +17,10 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -41,6 +43,7 @@ class RdmaTwoSidedTransport : public RdmaTransport {
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
 
     RdmaTwoSidedTransport();
+    explicit RdmaTwoSidedTransport(std::optional<uint8_t> traffic_class);
     ~RdmaTwoSidedTransport() override;
 
     int install(std::string &local_server_name,

@@ -19,9 +19,11 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <string_view>
@@ -56,6 +58,9 @@ class RdmaTransport : public Transport {
 
    public:
     RdmaTransport();
+    explicit RdmaTransport(std::optional<uint8_t> traffic_class);
+
+    uint8_t trafficClass() const { return traffic_class_; }
 
     ~RdmaTransport();
 
@@ -175,6 +180,7 @@ class RdmaTransport : public Transport {
    private:
     std::vector<std::shared_ptr<RdmaContext>> context_list_;
     std::atomic<bool> notify_running_{false};
+    const uint8_t traffic_class_;
     std::thread notify_worker_;
     std::shared_ptr<Topology> local_topology_;
     // When MC_RDMA_BIND_ADDRESS is set in a dual-NIC environment,

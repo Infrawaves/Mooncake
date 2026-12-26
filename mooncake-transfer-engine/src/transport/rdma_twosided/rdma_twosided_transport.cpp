@@ -24,7 +24,12 @@
 
 namespace mooncake {
 
-RdmaTwoSidedTransport::RdmaTwoSidedTransport() {
+RdmaTwoSidedTransport::RdmaTwoSidedTransport()
+    : RdmaTwoSidedTransport(std::nullopt) {}
+
+RdmaTwoSidedTransport::RdmaTwoSidedTransport(
+    std::optional<uint8_t> traffic_class)
+    : RdmaTransport(traffic_class) {
     std::random_device rd;
     std::mt19937_64 gen(rd());
     local_ctrl_session_id_ = gen();

@@ -474,6 +474,14 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_NUM_COMP_CHANNELS_PER_CTX` The number of Completion Channel created per device instance, default value 1
 - `MC_IB_PORT` The IB port number used per device instance, default value 1
 - `MC_IB_TC` Adjust RDMA NIC Traffic Class when switch/NIC defaults differ or for traffic planning. Default value -1
+- `MC_STORE_IB_TC` overrides `MC_IB_TC` only for classic RDMA transfer engines
+  that Mooncake Store creates. Use a decimal integer from 0 to 255. Unset or
+  invalid values fall back to `MC_IB_TC`. The Store logs a warning for invalid
+  values or when an externally supplied engine prevents the override.
+  In SGLang, set `SGLANG_HICACHE_MOONCAKE_REUSE_TE=0` to use separate engines.
+  For example, set `MC_IB_TC=106` for prefill-to-decode transfers (DSCP 26) and
+  `MC_STORE_IB_TC=74` for L3 (DSCP 18), including on L3 storage nodes. Both
+  examples set the RoCEv2 ECN bits to 2. Choose DSCP values that match your network's QoS policy.
 - `MC_IB_SL` Set the InfiniBand Service Level (0-15) of RDMA QPs. The switch maps SL to a Virtual Lane for QoS isolation, e.g. to steer KV-cache traffic into a different VL than Expert-Parallel all-to-all traffic that shares the same NIC. -1 keeps the default (0). Default value -1
 - `MC_IB_PCI_RELAXED_ORDERING` Controls PCIe Relaxed Ordering (RO) for RDMA memory regions. `0`: disabled, `1`: enabled if supported by hardware (default), `2`: auto. Requires `ibv_reg_mr_iova2` (libibverbs ≥ 1.8); falls back to strict ordering if unavailable.
 - `MC_MLX5_QP_UDP_SPORTS` Comma-separated list of UDP source ports (0-65535) used to override the RoCEv2 UDP source port of each QP, for spreading traffic across different ECMP/LAG paths. QP at index *i* uses `list[i % size]`. Default empty (driver chooses). **Requires** an mlx5 NIC + RoCEv2, and the binary built with `-DUSE_MLX5DV=ON`. Recommend ports in the dynamic range 49152-65535. Example: `MC_MLX5_QP_UDP_SPORTS="49152,49153,49154,49155"`

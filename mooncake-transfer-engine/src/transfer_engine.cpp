@@ -1258,6 +1258,11 @@ std::string TransferEngine::showLinks(bool json) const {
 #endif
 
 namespace mooncake {
+
+bool TransferEngine::setRdmaTrafficClass(int tc) {
+    return !use_tent_ && impl_ && impl_->setRdmaTrafficClass(tc);
+}
+
 namespace {
 
 #ifdef USE_TENT
