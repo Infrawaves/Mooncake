@@ -326,6 +326,11 @@ class TransferEngine {
     void setAutoDiscover(bool auto_discover);
     void setAutoDiscover(const AutoDiscoverConfig& config);
 
+    // Override MC_IB_TC for this classic RDMA engine before init().
+    // Returns false outside 0-255, after initialization or on a non-classic
+    // engine.
+    bool setRdmaTrafficClass(int tc);
+
     void* getBaseAddr();
 
     void setWhitelistFilters(std::vector<std::string>&& filters);

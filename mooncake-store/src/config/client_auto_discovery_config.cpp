@@ -11,6 +11,19 @@
 
 namespace mooncake {
 
+std::optional<uint8_t> ClientAutoDiscoveryConfig::ReadRdmaTrafficClass() {
+    const auto raw =
+        Environ::Read(ClientAutoDiscoveryEnvironmentVariables::MC_STORE_IB_TC);
+    if (!raw) return std::nullopt;
+
+    const auto tc = TryParseEnvironmentValue<uint8_t>(*raw);
+    if (!tc) {
+        LOG(WARNING) << "Invalid MC_STORE_IB_TC=" << *raw
+                     << " (expected 0-255), falling back to MC_IB_TC";
+    }
+    return tc;
+}
+
 ClientAutoDiscoveryConfig ClientAutoDiscoveryConfig::FromEnvironment(
     std::string_view protocol, bool device_names_configured) {
     using Variables = ClientAutoDiscoveryEnvironmentVariables;
