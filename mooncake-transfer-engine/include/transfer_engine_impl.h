@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -387,6 +388,12 @@ class TransferEngineImpl {
         auto_discover_config_ = config;
     }
 
+    bool setRdmaTrafficClass(int tc) {
+        if (multi_transports_ || tc < 0 || tc > 255) return false;
+        rdma_traffic_class_ = static_cast<uint8_t>(tc);
+        return true;
+    }
+
     // Optional transport hint carried by the protocol argument of init(). An
     // empty value keeps the config written by setAutoDiscover(), which Store
     // uses to pass the protocol of the client before calling init(). A hint
@@ -490,6 +497,7 @@ class TransferEngineImpl {
     AutoDiscoverConfig auto_discover_config_;
     std::vector<std::string> filter_;
     bool use_barex_ = false;
+    std::optional<uint8_t> rdma_traffic_class_;
 
 #if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
     !defined(USE_CXI)

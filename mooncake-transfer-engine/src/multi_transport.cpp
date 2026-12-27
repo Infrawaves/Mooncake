@@ -720,9 +720,9 @@ Transport* MultiTransport::installTransport(const std::string& proto,
             return nullptr;
         }
         if (std::string(proto) == "rdma") {
-            transport = new RdmaTransport();
+            transport = new RdmaTransport(rdma_traffic_class_);
         } else {
-            transport = new RdmaTwoSidedTransport();
+            transport = new RdmaTwoSidedTransport(rdma_traffic_class_);
         }
     }
 #ifdef USE_UB

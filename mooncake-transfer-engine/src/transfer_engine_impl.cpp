@@ -231,6 +231,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     multi_transports_ =
         std::make_shared<MultiTransport>(metadata_, local_server_name_);
 #endif
+    multi_transports_->rdma_traffic_class_ = rdma_traffic_class_;
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 

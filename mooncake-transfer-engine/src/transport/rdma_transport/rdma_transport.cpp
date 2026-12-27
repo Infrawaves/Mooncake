@@ -252,7 +252,11 @@ static KfdPinAnchorState probeKfdPin(ibv_pd *pd, int device) {
 }
 #endif
 
-RdmaTransport::RdmaTransport() {
+RdmaTransport::RdmaTransport() : RdmaTransport(std::nullopt) {}
+
+RdmaTransport::RdmaTransport(std::optional<uint8_t> traffic_class)
+    : traffic_class_(traffic_class.value_or(
+          static_cast<uint8_t>(std::max(0, globalConfig().ib_traffic_class)))) {
     MCIbRelaxedOrderingMode = getIbRelaxedOrderingMode();
     if (MCIbRelaxedOrderingMode == 0) {
         LOG(INFO) << "[RDMA] Relaxed ordering disabled via "

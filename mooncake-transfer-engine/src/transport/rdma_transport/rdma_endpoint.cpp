@@ -516,8 +516,7 @@ int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
     attr.ah_attr.grh.dgid = gid;
     attr.ah_attr.grh.sgid_index = local_gid_index;
     attr.ah_attr.grh.hop_limit = 255;
-    attr.ah_attr.grh.traffic_class =
-        cfg.ib_traffic_class >= 0 ? cfg.ib_traffic_class : 0;
+    attr.ah_attr.grh.traffic_class = context_.engine().trafficClass();
 #ifdef USE_SHCA
     attr.ah_attr.dlid = u32_to_17(lid);
 #else
@@ -1777,11 +1776,7 @@ int RdmaEndPoint::doSetupConnection(int qp_index, const ibv_gid &peer_gid,
     // TODO gidIndex and portNum must fetch from REMOTE
     attr.ah_attr.grh.sgid_index = local_gid_index;
     attr.ah_attr.grh.hop_limit = kMaxHopLimit;
-    // Set traffic class if configured (-1 means use default)
-    if (globalConfig().ib_traffic_class >= 0) {
-        attr.ah_attr.grh.traffic_class =
-            static_cast<uint8_t>(globalConfig().ib_traffic_class);
-    }
+    attr.ah_attr.grh.traffic_class = context_.engine().trafficClass();
 #ifdef USE_SHCA
     attr.ah_attr.dlid = u32_to_17(peer_lid);
 #else

@@ -16,9 +16,11 @@
 #define MULTI_TRANSPORT_H_
 
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 
@@ -157,6 +159,8 @@ class MultiTransport {
     std::unordered_map<BatchID, std::function<void()>>
         deferred_cleanup_batches_;
     bool stop_deferred_cleanup_ = false;
+    // Set by TransferEngineImpl before either RDMA installation path runs.
+    std::optional<uint8_t> rdma_traffic_class_;
     std::thread deferred_cleanup_thread_;
 };
 }  // namespace mooncake

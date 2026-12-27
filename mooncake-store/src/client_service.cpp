@@ -962,6 +962,17 @@ ErrorCode Client::InitTransferEngine(
 
     bool auto_discover = false;
     if (!use_tent) {
+        // Automatic discovery can install the transport during init().
+        if (protocol == "rdma") {
+            if (auto tc = ClientAutoDiscoveryConfig::ReadRdmaTrafficClass()) {
+                if (!transfer_engine_->setRdmaTrafficClass(*tc)) {
+                    LOG(ERROR) << "Failed to set MC_STORE_IB_TC before init";
+                    return ErrorCode::INTERNAL_ERROR;
+                }
+                LOG(INFO) << "Store RDMA traffic class: "
+                          << static_cast<int>(*tc);
+            }
+        }
         auto config = ClientAutoDiscoveryConfig::FromEnvironment(
             protocol, device_names.has_value());
         auto_discover = config.enabled;
@@ -1301,6 +1312,13 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         }
     } else {
         client->transfer_engine_ = transfer_engine;
+        if (protocol == "rdma" && !transfer_engine->isUsingTent() &&
+            ClientAutoDiscoveryConfig::ReadRdmaTrafficClass()) {
+            LOG(WARNING)
+                << "Ignoring MC_STORE_IB_TC for an externally provided "
+                   "transfer engine. Use a separate Store engine for "
+                   "a different traffic class.";
+        }
         LOG(INFO) << "Use existing transfer engine instance. Skip its "
                      "initialization.";
     }

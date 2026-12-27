@@ -302,6 +302,7 @@ struct RedisConnectionEnvironmentVariables {
 };
 
 struct ClientAutoDiscoveryEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_IB_TC);
     // Keep the raw strings to preserve std::stoi prefix acceptance and the
     // distinction between unset and explicitly empty filter values.
     MC_DEFINE_ENV_VAR(std::string, MC_MS_AUTO_DISC);
