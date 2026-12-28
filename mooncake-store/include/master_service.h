@@ -1759,22 +1759,20 @@ class MasterService {
         return BackupPlacement(metadata, dram, holder) ==
                PlacementVerdict::kAllowed;
     }
-    // Queue a backup from the DRAM copy, apart from BackupConstraintFor.
-    // Nothing when the DRAM host is unknown: the placement could not be
-    // checked.
+    // The coordinator resolves the evicted holder's host at placement.
+    // Skip the request if the DRAM host is unknown.
     void QueueBackupFromDram(const ObjectIdentity& object_id,
                              const ObjectMetadata& metadata,
-                             const DramPlacement& dram);
-    // After the object's copies changed (a promotion committed): keep a
-    // readable backup the rule still allows for the copies present now, and
-    // refresh its LRU when `refresh_kept`; otherwise queue one from the DRAM
-    // copy. The old backup stays until the new one registers and replaces
-    // it. Requires the key's lock.
+                             const DramPlacement& dram,
+                             const UUID* evicted_holder = nullptr);
+    // Keep a suitable backup and optionally refresh its LRU, or request a
+    // replacement from DRAM. Requires the key's lock.
     enum class BackupReconcile { kNoDramCopy, kKept, kQueued };
     BackupReconcile ReconcileBackup(const ObjectIdentity& object_id,
                                     const ObjectMetadata& metadata,
                                     bool refresh_kept,
-                                    const DramPlacement* dram_hint = nullptr);
+                                    const DramPlacement* dram_hint = nullptr,
+                                    const UUID* evicted_holder = nullptr);
 
     // Queues a refresh of `object_id`'s LRU time on `disk_client`, which holds
     // its LOCAL_DISK replica (refresh_disk_on_evict). Best effort: dropped

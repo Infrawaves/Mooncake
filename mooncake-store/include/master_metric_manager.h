@@ -351,6 +351,7 @@ class MasterMetricManager {
     void inc_ssd_backup_reprotected(int64_t val = 1);
     void inc_ssd_backup_requeued(int64_t val = 1);
     void inc_ssd_backup_rearmed(int64_t val = 1);
+    void inc_ssd_backup_evict_requeued(int64_t val = 1);
     void set_ssd_backup_unplaced_objects(int64_t total);
     // Coordinator waiting-queue state and drop counts (monotonic since
     // master start, mirrored from SsdBackupCoordinator::Stats).
@@ -802,6 +803,7 @@ class MasterMetricManager {
     ylt::metric::counter_t ssd_backup_reprotected_;
     ylt::metric::counter_t ssd_backup_requeued_;
     ylt::metric::counter_t ssd_backup_rearmed_;
+    ylt::metric::counter_t ssd_backup_evict_requeued_;
     ylt::metric::gauge_t ssd_backup_unplaced_objects_;
     ylt::metric::gauge_t ssd_backup_deferred_batches_;
     ylt::metric::gauge_t ssd_backup_deferred_retry_passes_;

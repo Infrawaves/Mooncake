@@ -413,6 +413,11 @@ MasterMetricManager::MasterMetricManager()
           "master_ssd_backup_rearmed_total",
           "Objects promoted from their primary SSD copy without a backup and "
           "queued for a new backup"),
+      ssd_backup_evict_requeued_(
+          "master_ssd_backup_evict_requeued_total",
+          "Backup repair attempts submitted after an SSD backup replica was "
+          "evicted while a readable DRAM copy remained (counts entries into "
+          "re-queueing even if later deduplicated or unplaced)"),
       ssd_backup_unplaced_objects_(
           "master_ssd_backup_unplaced_objects_total",
           "Objects whose SSD backup (initial or repair) was dropped because "
@@ -700,6 +705,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     ssd_backup_reprotected_.inc(0);
     ssd_backup_rearmed_.inc(0);
     ssd_backup_requeued_.inc(0);
+    ssd_backup_evict_requeued_.inc(0);
     promotion_completed_bytes_.inc(0);
     promotion_expired_.inc(0);
     promotion_failed_.inc(0);
@@ -1462,6 +1468,10 @@ void MasterMetricManager::inc_ssd_backup_rearmed(int64_t val) {
 
 void MasterMetricManager::inc_ssd_backup_requeued(int64_t val) {
     ssd_backup_requeued_.inc(val);
+}
+
+void MasterMetricManager::inc_ssd_backup_evict_requeued(int64_t val) {
+    ssd_backup_evict_requeued_.inc(val);
 }
 
 void MasterMetricManager::set_ssd_backup_unplaced_objects(int64_t total) {
@@ -2429,6 +2439,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(ssd_backup_reprotected_);
     serialize_metric(ssd_backup_rearmed_);
     serialize_metric(ssd_backup_requeued_);
+    serialize_metric(ssd_backup_evict_requeued_);
     serialize_metric(ssd_backup_unplaced_objects_);
     serialize_metric(ssd_backup_deferred_batches_);
     serialize_metric(ssd_backup_deferred_retry_passes_);

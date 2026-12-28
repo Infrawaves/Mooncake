@@ -155,9 +155,11 @@ dropped when their holders restart.
     exists. A later holder restart does not rescan all unprotected keys;
     re-protection depends on a later put or qualifying promotion. The DRAM
     source must remain readable until the backup worker reads it.
-  - *Normal SSD eviction:* deleting a disk replica does not immediately
-    enqueue a replacement. These repair hooks do not guarantee a minimum
-    SSD replica count for every key.
+  - *Backup eviction:* when a backup is removed, the master requests a
+    replacement from readable DRAM if no suitable backup remains. This
+    attempt excludes the previous holder and its host. If the host is
+    unknown or no eligible target exists, the attempt is dropped. Demoting
+    a bucket or removing only a primary SSD copy does not trigger repair.
 - Reads fail over to the backup only after the transport reports the failure
   of the primary; the first reads after a host failure can take a few
   seconds.

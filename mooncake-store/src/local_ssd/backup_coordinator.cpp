@@ -491,16 +491,19 @@ void SsdBackupCoordinator::FlushSource(PendingSource& pending,
         return;
     }
     // Every copy the backup must stay apart from needs a known host too:
-    // same fail-closed rule as for the source host.
-    pending.resolved = ResolveLocked(source, pending.host, pending.apart_from);
-    if (std::any_of(pending.resolved.must_differ_from.begin(),
-                    pending.resolved.must_differ_from.end(),
+    // same fail-closed rule as for the source host. Validate into a local
+    // first so a failed flush does not clobber historical hosts kept in
+    // `pending.resolved` for earlier deferred batches.
+    auto resolved = ResolveLocked(source, pending.host, pending.apart_from);
+    if (std::any_of(resolved.must_differ_from.begin(),
+                    resolved.must_differ_from.end(),
                     [](const ReplicaLocation& l) { return l.host.empty(); })) {
         ReleaseActiveItemsLocked(items, group_id, 0);
         ++stats_.batches_unknown_host;
         stats_.objects_unplaced += items.size();
         return;
     }
+    pending.resolved = std::move(resolved);
     // A batch larger than the per-client inflight budget can never fit any
     // holder: drop it before checking waiting queues so it never clogs
     // deferred capacity ahead of valid batches.
@@ -749,8 +752,8 @@ bool SsdBackupCoordinator::Eligible(const UUID& id, const Candidate& c,
                                     const PendingSource& pending,
                                     uint64_t batch_bytes, Clock::time_point now,
                                     bool* busy) const {
-    // The same rule registration applies (NotifyBackupDone): off the
-    // client and host of the source and of every other copy, all known.
+    // Placement can also exclude an evicted holder. Registration checks
+    // the replicas present when the holder acknowledges the write.
     if (!PlacementAllowed({id, c.host}, pending.resolved)) return false;
     // Draining (BlockClients): not a candidate while blocked.
     if (!blocked_clients_.empty() && BlockedLocked(id, c.host)) return false;
