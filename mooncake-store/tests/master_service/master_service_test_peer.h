@@ -58,7 +58,9 @@ class MasterServiceTestPeer {
 
     // Transition `client`'s liveness record to SUSPECTED or terminally OFFLINE
     // without sweeping its replicas yet (simulating the window between
-    // RemoveClient and ClearStaleHandles during client offboarding).
+    // RemoveClient and ClearStaleHandles during client offboarding). Mirrors
+    // ClientMonitorFunc's metric updates so teardown does not skew global
+    // liveness gauges.
     static void SetClientLivenessForTesting(MasterService& service,
                                             const UUID& client,
                                             ClientLivenessState target) {
@@ -66,12 +68,23 @@ class MasterServiceTestPeer {
         if (!record) return;
         const auto now = ClientLivenessRecord::Clock::now();
         const auto zero = ClientLivenessRecord::Clock::duration::zero();
-        if (target == ClientLivenessState::SUSPECTED ||
-            target == ClientLivenessState::OFFLINE) {
-            (void)record->Evaluate(now, zero, zero);
+        auto apply_transition = [](ClientLivenessTransition transition) {
+            if (transition == ClientLivenessTransition::BECAME_SUSPECTED) {
+                MasterMetricManager::instance()
+                    .client_liveness_became_suspected();
+            } else if (transition == ClientLivenessTransition::BECAME_OFFLINE) {
+                MasterMetricManager::instance()
+                    .client_liveness_became_offline();
+            }
+        };
+        if ((target == ClientLivenessState::SUSPECTED ||
+             target == ClientLivenessState::OFFLINE) &&
+            record->state() == ClientLivenessState::ACTIVE) {
+            apply_transition(record->Evaluate(now, zero, zero));
         }
-        if (target == ClientLivenessState::OFFLINE) {
-            (void)record->Evaluate(now, zero, zero);
+        if (target == ClientLivenessState::OFFLINE &&
+            record->state() == ClientLivenessState::SUSPECTED) {
+            apply_transition(record->Evaluate(now, zero, zero));
         }
     }
 

@@ -942,6 +942,88 @@ TEST_F(FileStorageBackupMasterTest, CommittedRegistrationWithLostReplyIsKept) {
     }
 }
 
+// While holder H has an eviction in flight (after EvictDiskReplica succeeds on
+// the master and before CommitPreparedEviction clears pending_eviction_keys_),
+// the immediate repair avoids H and lands on another host (C) while H can
+// still receive and register an unrelated backup write.
+TEST_F(FileStorageBackupMasterTest,
+       EvictionInFlightAvoidsOldHolderAndUnrelatedBackupStillRegisters) {
+    const std::string key = "evict_pending";
+    const auto initial = Put(a_, "seg_a", key);
+    ASSERT_EQ(initial.tasks.size(), 1u);
+    std::string bytes(kSize, 'B');
+    ASSERT_EQ(WriteBackup(*storage_, initial, {{initial.tasks[0], &bytes}}),
+              1u);
+    ASSERT_EQ(MasterBackupsOnH(key), 1u);
+
+    auto heartbeat = [&](const UUID& holder, const char* endpoint,
+                         int64_t used = 0) {
+        return master_->BackupObjectHeartbeat(holder, endpoint, used, 1 << 30);
+    };
+    ASSERT_TRUE(heartbeat(c_, "seg_c").has_value());
+    auto backend = Backend(*storage_);
+    auto pinned = backend->ListPinnedBackupBuckets(0);
+    ASSERT_EQ(pinned.size(), 1u);
+    ASSERT_TRUE(backend->DemoteBackupBucket(pinned[0].bucket_id, 0));
+
+    auto expect_idle = [&](const UUID& holder, const char* endpoint) {
+        auto hb = heartbeat(holder, endpoint);
+        ASSERT_TRUE(hb.has_value());
+        EXPECT_TRUE(hb->batches.empty());
+    };
+    // Demotion alone must not start a repair.
+    expect_idle(c_, "seg_c");
+    expect_idle(h_, "seg_h");
+    EXPECT_EQ(MasterBackupsOnH(key), 1u);
+
+    // Master has removed H's copy but H still has the key pending eviction.
+    auto check_pending = [&] {
+        expect_idle(h_, "seg_h");
+        auto hb = heartbeat(c_, "seg_c");
+        ASSERT_TRUE(hb.has_value());
+        ASSERT_EQ(hb->batches.size(), 1u);
+        const auto& batch = hb->batches.front();
+        ASSERT_EQ(batch.tasks.size(), 1u);
+        EXPECT_EQ(batch.tasks[0].key, key);
+        StorageObjectMetadata meta{};
+        meta.data_size = kSize;
+        meta.transport_endpoint = "seg_c";
+        auto done =
+            master_->NotifyBackupDone(c_, batch.batch_id, batch.tasks, {meta});
+        ASSERT_TRUE(done.has_value());
+        EXPECT_TRUE(done->empty());
+
+        // H can still accept an unrelated backup while C is full.
+        ASSERT_TRUE(heartbeat(c_, "seg_c", 1 << 30).has_value());
+        const auto other = Put(a_, "seg_a", "unrelated_ok");
+        ASSERT_EQ(other.tasks.size(), 1u);
+        std::string data(kSize, 'U');
+        EXPECT_EQ(WriteBackup(*storage_, other, {{other.tasks[0], &data}}), 1u);
+    };
+    auto evicted = backend->EvictAboveDiskWatermark(
+        0.0, 0.0,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(keys, std::vector<std::string>{Sk(key)});
+            auto results = master_->BatchEvictDiskReplica(
+                h_, {key}, TenantId::Default(), ReplicaType::LOCAL_DISK);
+            for (const auto& r : results) {
+                if (!r) return tl::make_unexpected(r.error());
+            }
+            check_pending();
+            return {};
+        });
+    ASSERT_TRUE(evicted.has_value()) << evicted.error();
+    EXPECT_EQ(*evicted, std::vector<std::string>{Sk(key)});
+    EXPECT_EQ(MasterBackupsOnH("unrelated_ok"), 1u);
+    auto listed =
+        master_->BatchGetBackupReplicaList({key}, TenantId::Default());
+    ASSERT_EQ(listed.size(), 1u);
+    ASSERT_TRUE(listed[0].has_value());
+    ASSERT_EQ(listed[0]->replicas.size(), 1u);
+    EXPECT_EQ(listed[0]->replicas[0].get_local_disk_descriptor().client_id, c_);
+}
+
 // Writes one pinned backup bucket of `n` small keys "<prefix><i>".
 static void WritePinnedBackupBucket(BucketStorageBackend& backend,
                                     const std::string& prefix, int n,

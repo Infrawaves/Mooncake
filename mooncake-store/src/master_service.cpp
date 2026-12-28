@@ -6686,6 +6686,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                                          ReplicaType replica_type,
                                          const ReplicaID* expected_replica_id)
     -> tl::expected<bool, ErrorCode> {
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
@@ -6805,15 +6806,27 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         }
     }
 
-    if (replica_type == ReplicaType::DISK || replica_type == ReplicaType::DFS) {
-        EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
-    } else if (replica_type == ReplicaType::LOCAL_DISK) {
-        EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
-    }
+    // A LOCAL_DISK notification can name a primary, a backup, or an
+    // already removed copy. Only losing a matching backup triggers repair.
+    const bool evicting_backup =
+        replica_type == ReplicaType::LOCAL_DISK && SsdReprotectionEnabled() &&
+        metadata.HasReplica([&](const Replica& r) {
+            return r.is_local_disk_backup_replica() && target_pred(r);
+        });
+    EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
 
     SyncKvObjectState(key, metadata, object_id.tenant_id, previous_kv_media);
     if (!metadata.IsValid()) {
         accessor.Erase();
+    } else if (evicting_backup) {
+        // Check the remaining copies under the same key lock. Pass the
+        // reporting holder so the coordinator resolves its host and avoids
+        // placing this immediate repair back onto the holder's machine.
+        if (ReconcileBackup(object_id, metadata, /*refresh_kept=*/false,
+                            /*dram_hint=*/nullptr,
+                            &client_id) == BackupReconcile::kQueued) {
+            MasterMetricManager::instance().inc_ssd_backup_evict_requeued();
+        }
     }
     return true;
 }
@@ -9057,21 +9070,27 @@ PlacementVerdict MasterService::BackupPlacement(
 
 void MasterService::QueueBackupFromDram(const ObjectIdentity& object_id,
                                         const ObjectMetadata& metadata,
-                                        const DramPlacement& dram) {
+                                        const DramPlacement& dram,
+                                        const UUID* evicted_holder) {
     if (dram.host_id.empty()) return;
+    auto constraint = BackupConstraintFor(metadata, dram);
+    if (evicted_holder != nullptr) {
+        constraint.Add({*evicted_holder, {}});
+    }
     ssd_backup_.OnPut(
         dram.client_id, dram.host_id,
         BackupTaskItem{.tenant_id = object_id.tenant_id.value(),
                        .key = object_id.user_key,
                        .size = static_cast<int64_t>(metadata.TotalLength()),
                        .version = BackupVersionOf(metadata)},
-        std::chrono::steady_clock::now(), BackupConstraintFor(metadata, dram));
+        std::chrono::steady_clock::now(), std::move(constraint));
 }
 
 auto MasterService::ReconcileBackup(const ObjectIdentity& object_id,
                                     const ObjectMetadata& metadata,
                                     bool refresh_kept,
-                                    const DramPlacement* dram_hint)
+                                    const DramPlacement* dram_hint,
+                                    const UUID* evicted_holder)
     -> BackupReconcile {
     const auto resolved =
         dram_hint == nullptr ? CurrentDramPlacement(metadata) : std::nullopt;
@@ -9087,7 +9106,7 @@ auto MasterService::ReconcileBackup(const ObjectIdentity& object_id,
         }
         return BackupReconcile::kKept;
     }
-    QueueBackupFromDram(object_id, metadata, *dram);
+    QueueBackupFromDram(object_id, metadata, *dram, evicted_holder);
     return BackupReconcile::kQueued;
 }
 

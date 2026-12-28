@@ -3418,6 +3418,62 @@ TEST(SsdBackupCoordinatorTest,
     EXPECT_EQ(coord.GetStats().candidates_cooling_down, 1u);
 }
 
+// A trailing partial batch whose avoided holder lost its host before flush
+// fails closed without clobbering the historical host kept in pending.resolved
+// for earlier deferred batches in the same avoidance group.
+TEST(SsdBackupCoordinatorTest,
+     FailedTrailingFlushPreservesDeferredHistoricalHost) {
+    using Clock = SsdBackupCoordinator::Clock;
+    using std::chrono::seconds;
+    auto cfg = TestConfig();
+    cfg.batch_keys = 2;
+    cfg.batch_max_age = seconds(10);
+    cfg.candidate_stale_after = std::chrono::hours(1);
+    cfg.defer_max_age = std::chrono::hours(1);
+    SsdBackupCoordinator coord(cfg);
+    const UUID a{1, 1}, b{2, 2}, b2{22, 22}, c{3, 3};
+    const auto t0 = Clock::now();
+    coord.SetClientHost(a, "h1");
+    coord.SetClientHost(b, "h2");
+    // c is the only off-h1/off-h2 target and starts busy; b2 shares b's host.
+    coord.OnHeartbeat(c, "h3", "ep_c", 1 << 30, 1 << 30, t0);
+    coord.OnHeartbeat(b2, "h2", "ep_b2", 0, 1 << 30, t0);
+
+    PlacementConstraint avoid_b;
+    avoid_b.Add({b, {}});
+    // Batch 1 (2 keys) flushes at t0, resolves b -> h2, and enters deferred.
+    coord.OnPut(a, "h1", Item("k0", 1024), t0, avoid_b);
+    coord.OnPut(a, "h1", Item("k1", 1024), t0, avoid_b);
+    EXPECT_EQ(coord.GetStats().batches_deferred, 1u);
+    EXPECT_EQ(coord.GetStats().waiting_batches, 1u);
+
+    // Trailing 1-key batch stays forming while b loses its host.
+    coord.OnPut(a, "h1", Item("k2", 1024), t0 + seconds(1), avoid_b);
+    coord.RemoveClient(b, t0 + seconds(2));
+
+    // At t0 + 12s, the trailing 1-key batch ages out and fails closed because
+    // b's host is now unknown. It must not erase h2 from pending.resolved.
+    coord.Maintain(t0 + seconds(12));
+    EXPECT_EQ(coord.GetStats().batches_unknown_host, 1u);
+    EXPECT_EQ(coord.GetStats().objects_unplaced, 1u);
+    EXPECT_EQ(coord.GetStats().waiting_batches, 1u);
+
+    // Retry while C is still busy. The sibling on B's host stays ineligible.
+    coord.Maintain(t0 + seconds(14));
+    EXPECT_TRUE(
+        coord.OnHeartbeat(b2, "h2", "ep_b2", 0, 1 << 30, t0 + seconds(14))
+            .batches.empty());
+    EXPECT_EQ(coord.GetStats().waiting_batches, 1u);
+    auto resp =
+        coord.OnHeartbeat(c, "h3", "ep_c", 0, 1 << 30, t0 + seconds(15));
+    ASSERT_EQ(resp.batches.size(), 1u);
+    std::set<std::string> got;
+    for (const auto& t : resp.batches[0].tasks) got.insert(t.key);
+    EXPECT_EQ(got, (std::set<std::string>{"k0", "k1"}));
+    EXPECT_EQ(coord.GetStats().objects_unplaced, 1u);
+    EXPECT_EQ(coord.GetStats().waiting_batches, 0u);
+}
+
 // Drain: a blocked client takes no new batch, its batches not yet handed out
 // move to another client, and it is a candidate again once unblocked.
 TEST(SsdBackupCoordinatorTest, BlockedClientTakesNoNewBatches) {
@@ -3852,11 +3908,16 @@ TEST(SsdBackupReadFallback, DisabledWrapperPreservesPrimaryDiskRestoreErrors) {
 
 class SsdBackupMasterTest : public ::testing::Test {
    protected:
-    void SetUp() override {
+    void SetUp() override { StartMaster(); }
+
+    void StartMaster(const char* batch_keys = "1",
+                     bool offload_on_evict = false) {
+        service_.reset();
         setenv("MC_SSD_BACKUP_ENABLE", "1", 1);
-        setenv("MC_SSD_BACKUP_BATCH_KEYS", "1", 1);
+        setenv("MC_SSD_BACKUP_BATCH_KEYS", batch_keys, 1);
         MasterServiceConfig config;
         config.enable_offload = true;
+        config.offload_on_evict = offload_on_evict;
         config.default_kv_lease_ttl = lease_ttl_ms_;
         config.promotion_on_hit = promotion_on_hit_;
         config.promotion_admission_threshold = 1;
@@ -3927,6 +3988,37 @@ class SsdBackupMasterTest : public ::testing::Test {
         return r ? std::move(*r) : BackupHeartbeatResponse{};
     }
 
+    static std::string SegName(const UUID& c, const UUID& a, const UUID& b) {
+        return c == a ? "seg_a" : (c == b ? "seg_b" : "seg_c");
+    }
+    void PutOn(const UUID& owner, const std::string& key,
+               const std::string& seg = {}, uint64_t size = 1024) {
+        ReplicateConfig rc;
+        rc.replica_num = 1;
+        rc.preferred_segments = {seg.empty() ? SegName(owner, a_, b_) : seg};
+        ASSERT_TRUE(
+            service_->PutStart(owner, key, TenantId::Default(), size, rc)
+                .has_value());
+        ASSERT_TRUE(
+            service_
+                ->PutEnd(owner, key, TenantId::Default(), ReplicaType::MEMORY)
+                .has_value());
+    }
+
+    void AckBackup(const UUID& holder, const std::string& endpoint,
+                   const BackupBatch& batch) {
+        std::vector<StorageObjectMetadata> metas(batch.tasks.size());
+        for (size_t i = 0; i < batch.tasks.size(); ++i) {
+            metas[i].data_size =
+                batch.tasks[i].size > 0 ? batch.tasks[i].size : 1024;
+            metas[i].transport_endpoint = endpoint;
+        }
+        auto done = service_->NotifyBackupDone(holder, batch.batch_id,
+                                               batch.tasks, metas);
+        ASSERT_TRUE(done.has_value());
+        EXPECT_TRUE(done->empty());
+    }
+
     // Put `key`; return the DRAM owner (the backup source).
     UUID Put(const std::string& key, int64_t size = 1024) {
         ReplicateConfig config;
@@ -3946,10 +4038,9 @@ class SsdBackupMasterTest : public ::testing::Test {
 
     void PrimaryOffload(const UUID& owner, const std::string& key,
                         int64_t size = 1024) {
-        StorageObjectMetadata meta;
+        StorageObjectMetadata meta{};
         meta.data_size = size;
-        meta.transport_endpoint =
-            owner == a_ ? "seg_a" : (owner == b_ ? "seg_b" : "seg_c");
+        meta.transport_endpoint = SegName(owner, a_, b_);
         OffloadTaskItem task{
             .tenant_id = TenantId::Default().value(), .key = key, .size = size};
         ASSERT_TRUE(
@@ -3965,9 +4056,9 @@ class SsdBackupMasterTest : public ::testing::Test {
         const auto& batch = resp.batches[0];
         ASSERT_EQ(batch.tasks.size(), 1u);
         EXPECT_EQ(batch.tasks[0].key, key);
-        StorageObjectMetadata meta;
+        StorageObjectMetadata meta{};
         meta.data_size = size;
-        meta.transport_endpoint = target == a_ ? "seg_a" : "seg_b";
+        meta.transport_endpoint = SegName(target, a_, b_);
         ASSERT_TRUE(
             service_
                 ->NotifyBackupDone(target, batch.batch_id, batch.tasks, {meta})
@@ -3995,6 +4086,65 @@ class SsdBackupMasterTest : public ::testing::Test {
         }
         return n;
     }
+
+    int64_t EvictionRepairCount() const {
+        const auto metrics =
+            MasterMetricManager::instance().serialize_metrics();
+        const std::string prefix = "\nmaster_ssd_backup_evict_requeued_total ";
+        const auto pos = metrics.find(prefix);
+        if (pos == std::string::npos) {
+            ADD_FAILURE() << "missing eviction repair counter";
+            return -1;
+        }
+        return std::stoll(metrics.substr(pos + prefix.size()));
+    }
+
+    void PutWithBackup(const std::string& key) {
+        ASSERT_NO_FATAL_FAILURE(PutOn(a_, key));
+        PrimaryOffload(a_, key);
+        BackupDone(b_, key);
+        ASSERT_EQ(ResidencyFor(b_, key), BackupResidency::kInDram);
+    }
+
+    void AddRepairTarget() {
+        Mount(c_, "seg_c", 0x300000000);
+        EXPECT_TRUE(Heartbeat(c_).batches.empty());
+    }
+
+    void EvictLocal(const UUID& owner, const std::string& key) {
+        ASSERT_TRUE(service_
+                        ->EvictDiskReplica(owner, key, TenantId::Default(),
+                                           ReplicaType::LOCAL_DISK)
+                        .has_value());
+    }
+
+    void EvictWithoutRepair(const UUID& owner, const std::string& key) {
+        const auto before = service_->GetSsdBackupStatsForTest();
+        const auto count = EvictionRepairCount();
+        ASSERT_NO_FATAL_FAILURE(EvictLocal(owner, key));
+        EXPECT_EQ(EvictionRepairCount(), count);
+        const auto after = service_->GetSsdBackupStatsForTest();
+        EXPECT_EQ(after.objects_unplaced, before.objects_unplaced);
+        EXPECT_EQ(after.batches_dispatched, before.batches_dispatched);
+        EXPECT_EQ(after.waiting_tasks, before.waiting_tasks);
+    }
+
+    // Simulate a completion while the ordinary Put is still forming a batch
+    // or offload-on-evict has suppressed the initial backup.
+    void RegisterBackupOnB(const std::string& key, uint64_t batch_id) {
+        const auto records =
+            service_->DescribeSsdRecordsForTest({key}, TenantId::Default());
+        ASSERT_EQ(records.size(), 1u);
+        ASSERT_EQ(records[0].rfind("v=", 0), 0u);
+        BackupBatch batch{};
+        batch.batch_id = batch_id;
+        batch.tasks.push_back({TenantId::Default().value(), key, 1024,
+                               std::stoll(records[0].substr(2))});
+        ASSERT_NO_FATAL_FAILURE(AckBackup(b_, "seg_b", batch));
+        ASSERT_EQ(ResidencyFor(b_, key), BackupResidency::kInDram);
+    }
+
+    void CheckReputDuringRepair(const std::string& key, int64_t new_size);
 
     bool promotion_on_hit_ = false;
     uint64_t lease_ttl_ms_ = 0;
@@ -6672,6 +6822,484 @@ TEST_F(SsdBackupMasterTest, BackupQueryReturnsBackupWhilePrimaryListed) {
     EXPECT_FALSE(r[1].has_value());
 }
 
+TEST_F(SsdBackupMasterTest, BatchEvictionReprotectsHotBackupOnce) {
+    const std::string key = "hot-backup";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+
+    AddRepairTarget();
+
+    // A repeated notification for the same eviction must not duplicate work.
+    const auto before = service_->GetSsdBackupStatsForTest();
+    const auto metric_before = EvictionRepairCount();
+    auto results = service_->BatchEvictDiskReplica(
+        b_, {key, key}, TenantId::Default(), ReplicaType::LOCAL_DISK);
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_TRUE(results[0].has_value());
+    ASSERT_TRUE(results[1].has_value());
+    EXPECT_EQ(ResidencyFor(b_, key), BackupResidency::kMissing);
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().dedup_skipped,
+              before.dedup_skipped);
+    EXPECT_EQ(EvictionRepairCount(), metric_before + 1);
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    ASSERT_NO_FATAL_FAILURE(BackupDone(c_, key));
+    EXPECT_EQ(ResidencyFor(c_, key), BackupResidency::kInDram);
+    EXPECT_EQ(ResidencyFor(b_, key), BackupResidency::kMissing);
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+    auto listed =
+        service_->BatchGetBackupReplicaList({key}, TenantId::Default());
+    ASSERT_EQ(listed.size(), 1u);
+    ASSERT_TRUE(listed[0].has_value());
+    ASSERT_EQ(listed[0]->replicas.size(), 1u);
+    const auto& desc = listed[0]->replicas[0].get_local_disk_descriptor();
+    EXPECT_EQ(desc.client_id, c_);
+    EXPECT_EQ(desc.transport_endpoint, "seg_c");
+}
+
+TEST_F(SsdBackupMasterTest, ConditionalEvictionPreservesReplacementBackup) {
+    const std::string key = "conditional-backup";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    AddRepairTarget();
+    auto old = service_->BatchGetBackupReplicaList({key}, TenantId::Default());
+    ASSERT_EQ(old.size(), 1u);
+    ASSERT_TRUE(old[0].has_value());
+    ASSERT_EQ(old[0]->replicas.size(), 1u);
+    const ReplicaID old_id = old[0]->replicas[0].id;
+    // Losing the primary first must not prevent repair from DRAM alone.
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(a_, key));
+    ASSERT_TRUE(Heartbeat(b_).batches.empty());
+    ASSERT_TRUE(Heartbeat(c_).batches.empty());
+
+    const auto metric_before = EvictionRepairCount();
+    auto removed = service_->EvictDiskReplicaIfCurrent(
+        b_, key, TenantId::Default(), ReplicaType::LOCAL_DISK, old_id);
+    ASSERT_TRUE(removed.has_value());
+    ASSERT_TRUE(*removed);
+    EXPECT_EQ(EvictionRepairCount(), metric_before + 1);
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    ASSERT_NO_FATAL_FAILURE(BackupDone(c_, key));
+
+    // Check the stale ID against both holders to isolate the ID check.
+    auto stale_old_holder = service_->EvictDiskReplicaIfCurrent(
+        b_, key, TenantId::Default(), ReplicaType::LOCAL_DISK, old_id);
+    ASSERT_TRUE(stale_old_holder.has_value());
+    EXPECT_FALSE(*stale_old_holder);
+    auto stale_new_holder = service_->EvictDiskReplicaIfCurrent(
+        c_, key, TenantId::Default(), ReplicaType::LOCAL_DISK, old_id);
+    ASSERT_TRUE(stale_new_holder.has_value());
+    EXPECT_FALSE(*stale_new_holder);
+    EXPECT_EQ(EvictionRepairCount(), metric_before + 1);
+    EXPECT_EQ(ResidencyFor(c_, key), BackupResidency::kInDram);
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionDropsWhenNoOtherHostExists) {
+    const std::string key = "two-host-drop";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+
+    // Another client on b_'s host must also be excluded from this repair.
+    const UUID b2{0xb2, 0xb2};
+    Mount(b2, "seg_b2", 0x400000000, "host_seg_b");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(b2, "seg_b2", 0, 1 << 30).has_value());
+
+    const auto before = service_->GetSsdBackupStatsForTest();
+    const auto metric_before = EvictionRepairCount();
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    const auto after = service_->GetSsdBackupStatsForTest();
+    EXPECT_EQ(EvictionRepairCount(), metric_before + 1);
+    EXPECT_EQ(after.objects_unplaced, before.objects_unplaced + 1);
+    EXPECT_EQ(after.waiting_batches, before.waiting_batches);
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    auto b2_hb = service_->BackupObjectHeartbeat(b2, "seg_b2", 0, 1 << 30);
+    ASSERT_TRUE(b2_hb.has_value());
+    EXPECT_TRUE(b2_hb->batches.empty());
+    // DRAM stays readable (with no backup), and adding a new host later does
+    // not resurrect the dropped repair attempt.
+    auto list = service_->GetReplicaList(key, TenantId::Default());
+    ASSERT_TRUE(list.has_value());
+    ASSERT_FALSE(list->replicas.empty());
+    EXPECT_TRUE(list->replicas[0].is_memory_replica());
+    EXPECT_EQ(CountBackups(*list), 0u);
+    EXPECT_EQ(ResidencyFor(b_, key), BackupResidency::kMissing);
+    Mount(c_, "seg_c", 0x300000000);
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionUnknownEvictedHolderHostFailsClosed) {
+    const std::string key = "unknown-evicted-host";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    AddRepairTarget();
+
+    // No historical host is available before this group's first flush.
+    MasterServiceTestPeer::ForgetBackupClientHostForTesting(*service_, b_);
+    const auto before = service_->GetSsdBackupStatsForTest();
+    const auto metric_before = EvictionRepairCount();
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    const auto after = service_->GetSsdBackupStatsForTest();
+    EXPECT_EQ(EvictionRepairCount(), metric_before + 1);
+    EXPECT_EQ(after.batches_unknown_host, before.batches_unknown_host + 1);
+    EXPECT_EQ(after.objects_unplaced, before.objects_unplaced + 1);
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+}
+
+TEST_F(SsdBackupMasterTest,
+       BackupEvictionExcludesSameHostSiblingAndPicksOther) {
+    const std::string key = "exclude-same-host-sibling";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+
+    const UUID sibling{0xb3, 0xb3};
+    Mount(sibling, "seg_b3", 0x400000000, "host_seg_b");
+    ASSERT_TRUE(service_->BackupObjectHeartbeat(sibling, "seg_b3", 0, 1 << 30)
+                    .has_value());
+    AddRepairTarget();
+
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    auto sib_hb =
+        service_->BackupObjectHeartbeat(sibling, "seg_b3", 0, 1 << 30);
+    ASSERT_TRUE(sib_hb.has_value());
+    EXPECT_TRUE(sib_hb->batches.empty());
+    ASSERT_NO_FATAL_FAILURE(BackupDone(c_, key));
+    EXPECT_EQ(ResidencyFor(c_, key), BackupResidency::kInDram);
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionAvoidsPrimarySsdAndEvictedHolder) {
+    const std::string key = "primary-on-c-evict-b";
+    ASSERT_NO_FATAL_FAILURE(PutOn(a_, key));
+    BackupDone(b_, key);
+    AddRepairTarget();
+    PrimaryOffload(c_, key);
+    const UUID d{0xd, 0xd};
+    Mount(d, "seg_d", 0x400000000);
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+
+    // A owns DRAM, B evicted the backup and C owns the primary SSD.
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    for (const auto& owner : {a_, b_, c_})
+        EXPECT_TRUE(Heartbeat(owner).batches.empty());
+    auto hb = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+    ASSERT_TRUE(hb.has_value());
+    ASSERT_EQ(hb->batches.size(), 1u);
+    ASSERT_EQ(hb->batches[0].tasks.size(), 1u);
+    EXPECT_EQ(hb->batches[0].tasks[0].key, key);
+    AckBackup(d, "seg_d", hb->batches[0]);
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionDeferredWaitsAndKeepsHostAvoidance) {
+    const std::string key = "deferred-evict-repair";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+
+    // c_ is the only eligible target, initially busy (usage at 100%).
+    Mount(c_, "seg_c", 0x300000000);
+    ASSERT_TRUE(service_->BackupObjectHeartbeat(c_, "seg_c", 1 << 30, 1 << 30)
+                    .has_value());
+
+    const auto before = service_->GetSsdBackupStatsForTest();
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    const auto waiting = service_->GetSsdBackupStatsForTest();
+    EXPECT_EQ(waiting.batches_deferred, before.batches_deferred + 1);
+    EXPECT_EQ(waiting.waiting_batches, before.waiting_batches + 1);
+    // While waiting, neither a_ nor b_ may pick up the repair.
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+
+    // The deferred batch can still use B's last known host.
+    MasterServiceTestPeer::ForgetBackupClientHostForTesting(*service_, b_);
+    ASSERT_NO_FATAL_FAILURE(BackupDone(c_, key));
+    EXPECT_EQ(ResidencyFor(c_, key), BackupResidency::kInDram);
+}
+
+TEST_F(SsdBackupMasterTest, PrimaryEvictionDoesNotRequeueMissingBackup) {
+    const std::string key = "primary-only";
+    ASSERT_NO_FATAL_FAILURE(PutOn(a_, key));
+    PrimaryOffload(a_, key);
+    AddRepairTarget();
+    auto resp = Heartbeat(b_);
+    ASSERT_EQ(resp.batches.size(), 1u);
+    ASSERT_TRUE(service_->NotifyBackupDone(b_, resp.batches[0].batch_id, {}, {})
+                    .has_value());
+    EvictWithoutRepair(a_, key);
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionSkipsSuspectedDramSource) {
+    const std::string key = "suspected-source";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    AddRepairTarget();
+    MasterServiceTestPeer::SetClientLivenessForTesting(
+        *service_, a_, ClientLivenessState::SUSPECTED);
+    EvictWithoutRepair(b_, key);
+    EXPECT_EQ(ResidencyFor(b_, key), BackupResidency::kMissing);
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionWithoutDramDoesNotRequeue) {
+    const std::string key = "cold-backup";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    AddRepairTarget();
+    ASSERT_TRUE(service_->UnmountSegment(SegOf(a_), a_).has_value());
+    ASSERT_EQ(Residency(key), BackupResidency::kNoDram);
+    EvictWithoutRepair(b_, key);
+    EXPECT_EQ(ResidencyFor(b_, key), BackupResidency::kMissing);
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+    EXPECT_TRUE(service_->GetReplicaList(key, TenantId::Default()).has_value());
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionDisabledWhenOffloadOnEvict) {
+    StartMaster("1", /*offload_on_evict=*/true);
+    AddRepairTarget();
+    const std::string key = "offload-on-evict-disabled";
+    ASSERT_NO_FATAL_FAILURE(PutOn(a_, key));
+    ASSERT_NO_FATAL_FAILURE(RegisterBackupOnB(key, 999));
+    EvictWithoutRepair(b_, key);
+    EXPECT_EQ(ResidencyFor(b_, key), BackupResidency::kMissing);
+    for (const auto& holder : {a_, b_, c_})
+        EXPECT_TRUE(Heartbeat(holder).batches.empty());
+}
+
+void SsdBackupMasterTest::CheckReputDuringRepair(const std::string& key,
+                                                 int64_t new_size) {
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    AddRepairTarget();
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    auto repair = Heartbeat(c_);
+    ASSERT_EQ(repair.batches.size(), 1u);
+    const auto& old = repair.batches.front();
+    ASSERT_EQ(old.tasks.size(), 1u);
+    ASSERT_EQ(old.tasks.front().key, key);
+
+    // Clear the original Put's mailbox. Keep the new DRAM copy off C so
+    // placement alone cannot reject the stale completion.
+    ASSERT_TRUE(service_->OffloadObjectHeartbeat(a_, true).has_value());
+    ASSERT_TRUE(service_->Remove(key, TenantId::Default(), true).has_value());
+    ASSERT_NO_FATAL_FAILURE(PutOn(a_, key, "seg_a", new_size));
+    const auto records =
+        service_->DescribeSsdRecordsForTest({key}, TenantId::Default());
+    ASSERT_EQ(records.size(), 1u);
+    ASSERT_EQ(records[0].rfind("v=", 0), 0u);
+    const auto new_version = std::stoll(records[0].substr(2));
+    ASSERT_NE(new_version, old.tasks[0].version);
+
+    StorageObjectMetadata meta{};
+    meta.data_size = old.tasks[0].size;
+    meta.transport_endpoint = "seg_c";
+    auto refused =
+        service_->NotifyBackupDone(c_, old.batch_id, old.tasks, {meta});
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ(*refused, std::vector<uint32_t>{0});
+    EXPECT_EQ(ResidencyFor(c_, key), BackupResidency::kMissing);
+
+    // The new version may legitimately use either B or C.
+    size_t delivered = 0;
+    for (const auto& holder : {b_, c_}) {
+        const auto hb = Heartbeat(holder);
+        if (hb.batches.empty()) continue;
+        ASSERT_EQ(hb.batches.size(), 1u);
+        const auto& batch = hb.batches.front();
+        ASSERT_EQ(batch.tasks.size(), 1u);
+        EXPECT_EQ(batch.tasks[0].key, key);
+        EXPECT_EQ(batch.tasks[0].version, new_version);
+        EXPECT_EQ(batch.tasks[0].size, new_size);
+        ASSERT_NO_FATAL_FAILURE(
+            AckBackup(holder, SegName(holder, a_, b_), batch));
+        auto listed =
+            service_->BatchGetBackupReplicaList({key}, TenantId::Default());
+        ASSERT_EQ(listed.size(), 1u);
+        ASSERT_TRUE(listed[0].has_value());
+        ASSERT_EQ(listed[0]->replicas.size(), 1u);
+        const auto& desc = listed[0]->replicas[0].get_local_disk_descriptor();
+        EXPECT_EQ(desc.client_id, holder);
+        EXPECT_EQ(desc.object_size, static_cast<uint64_t>(new_size));
+        ++delivered;
+    }
+    EXPECT_EQ(delivered, 1u);
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionReputRejectsStaleRepairAndKeepsNew) {
+    CheckReputDuringRepair("reput-during-evict-repair", 2048);
+}
+
+TEST_F(SsdBackupMasterTest,
+       BackupEvictionSameSizeReputRejectsStaleRepairByVersion) {
+    CheckReputDuringRepair("reput-same-size-version", 1024);
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionDuplicateAndEmptyAckBehavior) {
+    const std::string key_dup = "evict-dup-ack";
+    const std::string key_empty = "evict-empty-ack";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key_dup));
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key_empty));
+    AddRepairTarget();
+    const auto count = EvictionRepairCount();
+
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key_dup));
+    auto first = Heartbeat(c_);
+    ASSERT_EQ(first.batches.size(), 1u);
+    const auto& batch = first.batches.front();
+    ASSERT_EQ(batch.tasks.size(), 1u);
+    ASSERT_EQ(batch.tasks[0].key, key_dup);
+    ASSERT_NO_FATAL_FAILURE(AckBackup(c_, "seg_c", batch));
+    const auto registered =
+        service_->GetSsdBackupStatsForTest().backed_up_batches;
+    ASSERT_NO_FATAL_FAILURE(AckBackup(c_, "seg_c", batch));
+    EXPECT_EQ(service_->GetSsdBackupStatsForTest().backed_up_batches,
+              registered);
+    const auto records =
+        service_->DescribeSsdRecordsForTest({key_dup}, TenantId::Default());
+    ASSERT_EQ(records.size(), 1u);
+    const auto pos = records[0].find(";B:");
+    ASSERT_NE(pos, std::string::npos);
+    EXPECT_EQ(pos, records[0].find(";B:" + UuidToString(c_) + ":1024:"));
+    EXPECT_EQ(records[0].find(";B:", pos + 3), std::string::npos);
+
+    // An empty ACK must release the reservation without publishing a copy.
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key_empty));
+    auto second = Heartbeat(c_);
+    ASSERT_EQ(second.batches.size(), 1u);
+    ASSERT_EQ(second.batches[0].tasks.size(), 1u);
+    ASSERT_EQ(second.batches[0].tasks[0].key, key_empty);
+    ASSERT_TRUE(
+        service_->NotifyBackupDone(c_, second.batches[0].batch_id, {}, {})
+            .has_value());
+    auto snapshot = service_->GetSsdBackupClientSnapshotForTest(c_);
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_TRUE(snapshot->inflight_batches.empty());
+    EXPECT_EQ(snapshot->inflight_bytes, 0u);
+    EXPECT_EQ(ResidencyFor(c_, key_empty), BackupResidency::kMissing);
+    EXPECT_EQ(EvictionRepairCount(), count + 2);
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionBatchingSeparatesEvictedHolder) {
+    StartMaster("2");
+    for (const auto& key : {"mix-evict-1", "mix-evict-2"}) {
+        ASSERT_NO_FATAL_FAILURE(PutOn(a_, key));
+        PrimaryOffload(a_, key);
+    }
+    auto initial = Heartbeat(b_);
+    ASSERT_EQ(initial.batches.size(), 1u);
+    ASSERT_EQ(initial.batches[0].tasks.size(), 2u);
+    ASSERT_NO_FATAL_FAILURE(AckBackup(b_, "seg_b", initial.batches[0]));
+    AddRepairTarget();
+
+    // One eviction repair ("A|B") + one normal Put ("A") must not merge into a
+    // single 2-key batch.
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, "mix-evict-1"));
+    PutOn(a_, "mix-fresh-1");
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+
+    // A second eviction from b_ completes the 2-key "A|B" batch and dispatches
+    // it exclusively to c_, never back to b_.
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, "mix-evict-2"));
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    auto repair_hb = Heartbeat(c_);
+    ASSERT_EQ(repair_hb.batches.size(), 1u);
+    std::set<std::string> repaired_keys;
+    for (const auto& t : repair_hb.batches[0].tasks) {
+        repaired_keys.insert(t.key);
+    }
+    EXPECT_EQ(repaired_keys,
+              (std::set<std::string>{"mix-evict-1", "mix-evict-2"}));
+
+    // A second fresh Put completes the 2-key "A" batch independently.
+    PutOn(a_, "mix-fresh-2");
+    std::set<std::string> fresh_keys;
+    for (const UUID& cand : {b_, c_}) {
+        for (const auto& batch : Heartbeat(cand).batches) {
+            for (const auto& t : batch.tasks) fresh_keys.insert(t.key);
+        }
+    }
+    EXPECT_EQ(fresh_keys,
+              (std::set<std::string>{"mix-fresh-1", "mix-fresh-2"}));
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionRemoveRejectsLateRepairAck) {
+    const std::string key = "remove-during-evict-repair";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    AddRepairTarget();
+
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    auto hb = Heartbeat(c_);
+    ASSERT_EQ(hb.batches.size(), 1u);
+    const BackupBatch repair_batch = hb.batches[0];
+
+    ASSERT_TRUE(
+        service_->Remove(key, TenantId::Default(), /*force=*/true).has_value());
+    StorageObjectMetadata meta{};
+    meta.data_size = 1024;
+    meta.transport_endpoint = "seg_c";
+    auto refused = service_->NotifyBackupDone(c_, repair_batch.batch_id,
+                                              repair_batch.tasks, {meta});
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ(*refused, std::vector<uint32_t>{0});
+    EXPECT_FALSE(
+        service_->GetReplicaList(key, TenantId::Default()).has_value());
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionUndeliveredRequeueStillAvoidsHolder) {
+    const std::string key = "requeue-undelivered-evict";
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+
+    AddRepairTarget();
+    // Repair queues onto c_ (undelivered).
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    // Removing C before delivery must move the repair to D, never back to B.
+    const UUID d{0xd, 0xd};
+    Mount(d, "seg_d", 0x400000000, "host_seg_d");
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    ASSERT_TRUE(service_->UnmountLocalDiskSegment(c_).has_value());
+
+    EXPECT_TRUE(Heartbeat(a_).batches.empty());
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    auto d_hb = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+    ASSERT_TRUE(d_hb.has_value());
+    ASSERT_EQ(d_hb->batches.size(), 1u);
+    ASSERT_EQ(d_hb->batches[0].tasks.size(), 1u);
+    EXPECT_EQ(d_hb->batches[0].tasks[0].key, key);
+}
+
+TEST_F(SsdBackupMasterTest, BackupEvictionSameVersionMigratesFormingTask) {
+    StartMaster("2");
+    AddRepairTarget();
+    const std::set<std::string> keys{"migrate-same-ver", "migrate-flush-2"};
+    uint64_t batch_id = 777;
+    for (const auto& key : keys) {
+        ASSERT_NO_FATAL_FAILURE(PutOn(a_, key));
+        ASSERT_NO_FATAL_FAILURE(RegisterBackupOnB(key, batch_id++));
+        ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    }
+
+    // Both tasks must migrate from A to A|B, leaving no originals behind.
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    auto hb = Heartbeat(c_);
+    ASSERT_EQ(hb.batches.size(), 1u);
+    ASSERT_EQ(hb.batches[0].tasks.size(), keys.size());
+    std::set<std::string> got;
+    for (const auto& task : hb.batches[0].tasks) got.insert(task.key);
+    EXPECT_EQ(got, keys);
+    AckBackup(c_, "seg_c", hb.batches[0]);
+    const auto before = service_->GetSsdBackupStatsForTest();
+    MasterServiceTestPeer::RunBackupMaintenanceForTesting(
+        *service_,
+        SsdBackupCoordinator::Clock::now() + std::chrono::seconds(11));
+    const auto after = service_->GetSsdBackupStatsForTest();
+    EXPECT_EQ(after.batches_dispatched, before.batches_dispatched);
+    EXPECT_EQ(after.waiting_tasks, 0u);
+    EXPECT_EQ(after.objects_unplaced, before.objects_unplaced);
+    EXPECT_TRUE(Heartbeat(b_).batches.empty());
+    EXPECT_TRUE(Heartbeat(c_).batches.empty());
+}
+
 // T2 control: when the expected replica is already gone, a conditional
 // eviction is a precondition miss and leaves the current copy alone.
 TEST_F(SsdBackupMasterTest, ConditionalEvictionMissLeavesPrimary) {
@@ -8146,22 +8774,6 @@ class SsdBackupDrainTest : public SsdBackupMasterTest {
         Mount(c_, "seg_c", 0x300000000);
         Heartbeat(c_);
     }
-    static std::string SegName(const UUID& c, const UUID& a, const UUID& b) {
-        return c == a ? "seg_a" : (c == b ? "seg_b" : "seg_c");
-    }
-    void PutOn(const UUID& owner, const std::string& key,
-               const std::string& seg = {}, uint64_t size = 1024) {
-        ReplicateConfig rc;
-        rc.replica_num = 1;
-        rc.preferred_segments = {seg.empty() ? SegName(owner, a_, b_) : seg};
-        ASSERT_TRUE(
-            service_->PutStart(owner, key, TenantId::Default(), size, rc)
-                .has_value());
-        ASSERT_TRUE(
-            service_
-                ->PutEnd(owner, key, TenantId::Default(), ReplicaType::MEMORY)
-                .has_value());
-    }
     tl::expected<UUID, ErrorCode> Drain(
         const std::vector<std::string>& segments,
         const std::vector<std::string>& targets = {},
@@ -8268,19 +8880,6 @@ class SsdBackupDrainTest : public SsdBackupMasterTest {
         auto tasks = PollOffload(client_id);
         if (!tasks.empty()) CompleteOffload(client_id, endpoint, tasks);
     }
-    void AckBackup(const UUID& holder, const std::string& endpoint,
-                   const BackupBatch& batch) {
-        std::vector<StorageObjectMetadata> metas(batch.tasks.size());
-        for (size_t i = 0; i < batch.tasks.size(); ++i) {
-            metas[i].data_size =
-                batch.tasks[i].size > 0 ? batch.tasks[i].size : 1024;
-            metas[i].transport_endpoint = endpoint;
-        }
-        auto done = service_->NotifyBackupDone(holder, batch.batch_id,
-                                               batch.tasks, metas);
-        ASSERT_TRUE(done.has_value());
-        EXPECT_TRUE(done->empty());
-    }
 };
 
 TEST_F(SsdBackupDrainTest, DrainJobStopsNewBackupsToItsClient) {
@@ -8325,6 +8924,41 @@ TEST_F(SsdBackupDrainTest, DrainJobStopsNewBackupsToItsClient) {
     // c reports room again and picks up the waiting batch in the same
     // heartbeat.
     EXPECT_EQ(TakeKeys(c_), (std::set<std::string>{"after"}));
+}
+
+TEST_F(SsdBackupDrainTest, BackupEvictionAvoidsDrainingHolder) {
+    const std::string key = "evicted-during-drain";
+    FillC();
+    PutOn(a_, key);
+    PrimaryOffload(a_, key);
+    BackupDone(b_, key);
+    Heartbeat(c_);
+    ASSERT_TRUE(Drain("seg_b").has_value());
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    EXPECT_TRUE(TakeKeys(a_).empty());
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    EXPECT_EQ(TakeKeys(c_), (std::set<std::string>{key}));
+}
+
+TEST_F(SsdBackupDrainTest, BackupEvictionAvoidsDrainingThirdParty) {
+    const std::string key = "evicted-while-c-draining";
+    const UUID d = generate_uuid();
+    FillC();
+    ASSERT_NO_FATAL_FAILURE(PutWithBackup(key));
+    Heartbeat(c_);
+    Mount(d, "seg_d", 0x400000000);
+    ASSERT_TRUE(
+        service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30).has_value());
+    ASSERT_TRUE(Drain("seg_c").has_value());
+    ASSERT_NO_FATAL_FAILURE(EvictLocal(b_, key));
+    EXPECT_TRUE(TakeKeys(a_).empty());
+    EXPECT_TRUE(TakeKeys(b_).empty());
+    EXPECT_TRUE(TakeKeys(c_).empty());
+    auto d_hb = service_->BackupObjectHeartbeat(d, "seg_d", 0, 1 << 30);
+    ASSERT_TRUE(d_hb.has_value());
+    ASSERT_EQ(d_hb->batches.size(), 1u);
+    ASSERT_EQ(d_hb->batches[0].tasks.size(), 1u);
+    EXPECT_EQ(d_hb->batches[0].tasks[0].key, key);
 }
 
 TEST_F(SsdBackupDrainTest, QueuedBatchMovesOffDrainingClient) {

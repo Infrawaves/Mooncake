@@ -160,6 +160,15 @@ TEST_F(MasterMetricsTest, ClientOffboardingMetricsAreExported) {
               std::string::npos);
 }
 
+TEST_F(MasterMetricsTest, SsdBackupEvictRequeuedMetricIsExported) {
+    const auto text = MasterMetricManager::instance().serialize_metrics();
+    EXPECT_NE(
+        text.find("# TYPE master_ssd_backup_evict_requeued_total counter"),
+        std::string::npos);
+    EXPECT_NE(text.find("\nmaster_ssd_backup_evict_requeued_total "),
+              std::string::npos);
+}
+
 TEST_F(MasterMetricsTest, BasicRequestTest) {
     const uint64_t default_kv_lease_ttl = 100;
     auto& metrics = MasterMetricManager::instance();
