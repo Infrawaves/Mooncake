@@ -515,11 +515,16 @@ class ScriptedBackupClient : public Client {
         const std::vector<BackupRefreshItem>& keys) override {
         ++residency_calls;
         if (residency_hook) residency_hook();
-        return std::vector<uint8_t>(
-            keys.size(), static_cast<uint8_t>(BackupResidency::kInDram));
+        if (residency_fn) return residency_fn(keys);
+        return std::vector<uint8_t>(keys.size(),
+                                    static_cast<uint8_t>(residency.load()));
     }
+    std::atomic<BackupResidency> residency{BackupResidency::kInDram};
     std::function<BackupHeartbeatResponse()> heartbeat;
     std::function<void()> residency_hook;
+    std::function<tl::expected<std::vector<uint8_t>, ErrorCode>(
+        const std::vector<BackupRefreshItem>&)>
+        residency_fn;
     std::atomic<int> heartbeats{0};
     std::atomic<int64_t> last_used{-1};
     std::atomic<int64_t> last_capacity{-1};
@@ -3863,6 +3868,207 @@ TEST_F(FileStorageBackupTest, ScanDemotesBucketsNoKeyMapsTo) {
         << "the bucket no key maps to is still pinned";
     EXPECT_EQ(DemotedUnmapped(storage), 1u);
     EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 3u);
+}
+
+// A new master after a failover knows no backups, so every sampled key comes
+// back kMissing. The scan holds such chunks (no demotion) for
+// kBackupAllMissingHold rounds, so the re-registration can still report the
+// pinned buckets first; a bucket that really lost every key is demoted after.
+// kNoDram on the same bucket demotes it at once (control).
+TEST_F(FileStorageBackupTest, ScanHoldsAllMissingChunksThenDemotes) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    auto backend = Backend(storage);
+    std::vector<std::string> data;
+    WritePinnedBackupBucket(*backend, "fo_", 4, data);
+    ConfigureBackup(storage, 4);
+    RunScan(storage);  // first sighting
+    client->residency = BackupResidency::kMissing;
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        RunScan(storage);
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+            << "demoted while held, round " << r;
+    }
+    ResetScanSchedule(storage);
+    RunScan(storage);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 0u)
+        << "still pinned after the hold";
+
+    WritePinnedBackupBucket(*backend, "nd_", 4, data);
+    client->residency = BackupResidency::kNoDram;
+    RunScan(storage);  // first sighting of the new bucket
+    ResetScanSchedule(storage);
+    RunScan(storage);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 0u);
+}
+
+// The all-missing hold counts scans, not residency chunks: one scan of six
+// 200-key buckets needs two chunks, and both must be held.
+TEST_F(FileStorageBackupTest, ScanHoldCountsScansNotChunks) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    std::vector<std::string> data;
+    for (int b = 0; b < 6; ++b) {
+        WritePinnedBackupBucket(*Backend(storage),
+                                "mc" + std::to_string(b) + "_", 200, data);
+    }
+    ConfigureBackup(storage, 200);
+    RunScan(storage);  // first sighting
+    client->residency = BackupResidency::kMissing;
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        client->residency_calls = 0;
+        RunScan(storage);
+        EXPECT_EQ(client->residency_calls.load(), 2) << "round " << r;
+        EXPECT_EQ(Backend(storage)->GetBackupUsage().pinned_buckets, 6u)
+            << "demoted while held, round " << r;
+    }
+    ResetScanSchedule(storage);
+    RunScan(storage);
+    EXPECT_EQ(Backend(storage)->GetBackupUsage().pinned_buckets, 0u);
+}
+
+// Mixed multi-chunk scan: chunk 1 is all kMissing while chunk 2 is kInDram.
+// Because the scan as a whole saw live backups on the master (not an empty
+// post-failover master), chunk 1 must NOT be held indefinitely by the
+// all-missing failover guard and must be demoted.
+TEST_F(FileStorageBackupTest, ScanMixedMissingAndInDramChunksDemotesMissing) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    auto backend = Backend(storage);
+    std::vector<std::string> data;
+    for (int b = 0; b < 6; ++b) {
+        WritePinnedBackupBucket(*backend, "mx" + std::to_string(b) + "_", 200,
+                                data);
+    }
+    ConfigureBackup(storage, 200);
+    RunScan(storage);  // first sighting
+
+    client->residency_calls = 0;
+    client->residency_fn = [&](const std::vector<BackupRefreshItem>& keys) {
+        // Chunk 1: all kMissing; Chunk 2: all kInDram.
+        const auto val = (client->residency_calls.load() % 2 == 1)
+                             ? BackupResidency::kMissing
+                             : BackupResidency::kInDram;
+        return std::vector<uint8_t>(keys.size(), static_cast<uint8_t>(val));
+    };
+    ResetScanSchedule(storage);
+    RunScan(storage);
+    EXPECT_EQ(client->residency_calls.load(), 2);
+    // Chunk 1 had 5 buckets (5*200 = 1000 == kBackupScanMaxKeysPerCall);
+    // chunk 2 had 1 bucket (kept in DRAM). The 5 missing buckets must be
+    // demoted rather than held forever by a streak reset on chunk 2.
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u);
+}
+
+// If a failover remount advances the backend rereg epoch while
+// QueryBackupResidency is in flight, the stale residency response must be
+// discarded and must NOT demote any pinned backup bucket.
+TEST_F(FileStorageBackupTest, ScanDiscardsStaleResidencyAfterRemountEpoch) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    auto backend = Backend(storage);
+    std::vector<std::string> data;
+    WritePinnedBackupBucket(*backend, "stale_", 4, data);
+    ConfigureBackup(storage, 4);
+    RunScan(storage);  // first sighting
+
+    client->residency = BackupResidency::kNoDram;
+    client->residency_hook = [&] {
+        // Simulate a failover remount bumping the epoch while the old
+        // QueryBackupResidency RPC is in flight.
+        backend->BeginReregEpoch(backend->GetReregState().epoch + 1);
+    };
+    ResetScanSchedule(storage);
+    RunScan(storage);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+        << "stale residency response demoted a pinned bucket after remount";
+}
+
+// An empty scan (no due buckets, total_queried == 0) must not reset
+// backup_scan_all_missing_streak_, otherwise an early scan triggered by
+// EnforceBackupPinCap would prevent genuinely missing buckets from ever
+// completing the 3-round hold and being demoted.
+TEST_F(FileStorageBackupTest, EmptyScanDoesNotResetAllMissingStreak) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    auto backend = Backend(storage);
+    std::vector<std::string> data;
+    WritePinnedBackupBucket(*backend, "es_", 4, data);
+    ConfigureBackup(storage, 4);
+    SetScanInterval(storage, std::chrono::milliseconds(60000));
+    RunScan(storage);  // first sighting (next_check = now + 60s)
+
+    client->residency = BackupResidency::kMissing;
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        RunScan(storage);  // holds, pushes next_check to now + 60s
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+            << "demoted early on round " << r;
+        // Intervening empty scan (nothing is due yet): must NOT reset streak.
+        client->residency_calls = 0;
+        RunScan(storage);
+        EXPECT_EQ(client->residency_calls.load(), 0);
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u);
+    }
+    // 4th real due scan must demote (streak was preserved across empty scans).
+    ResetScanSchedule(storage);
+    RunScan(storage);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 0u)
+        << "empty scans reset the all-missing streak";
+}
+
+// The all-missing streak belongs to one rereg epoch: once the scan thread
+// observes a new epoch (failover), it starts a fresh streak so the next scans
+// get the full kBackupAllMissingHold protection again. Without the reset, the
+// old epoch's streak would demote on the first all-missing scan of the new
+// epoch.
+TEST_F(FileStorageBackupTest, ScanAllMissingStreakResetsOnNewEpoch) {
+    auto client = std::make_shared<ScriptedBackupClient>();
+    FileStorage storage(Config(), client, "127.0.0.1:17990");
+    ASSERT_TRUE(InitBackend(storage).has_value());
+    auto backend = Backend(storage);
+    std::vector<std::string> data;
+    WritePinnedBackupBucket(*backend, "ep_", 4, data);
+    ConfigureBackup(storage, 4);
+    RunScan(storage);  // first sighting
+
+    client->residency = BackupResidency::kMissing;
+    // Old epoch: three all-missing scans reach the hold limit.
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        client->residency_calls = 0;
+        RunScan(storage);
+        EXPECT_GT(client->residency_calls.load(), 0) << "round " << r;
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+            << "demoted while held, old epoch round " << r;
+    }
+
+    // A new epoch starts a fresh streak: the next three scans are held again
+    // and the fourth demotes.
+    const uint64_t cur = backend->GetReregState().epoch;
+    backend->BeginReregEpoch(cur + 1);
+    backend->CompleteReregEpoch(cur + 1);
+    for (int r = 0; r < 3; ++r) {
+        ResetScanSchedule(storage);
+        client->residency_calls = 0;
+        RunScan(storage);
+        EXPECT_GT(client->residency_calls.load(), 0) << "round " << r;
+        EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+            << "demoted while held, new epoch round " << r;
+    }
+    ResetScanSchedule(storage);
+    client->residency_calls = 0;
+    RunScan(storage);
+    EXPECT_GT(client->residency_calls.load(), 0);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 0u)
+        << "still pinned after the new epoch hold";
 }
 
 // A bucket's first residency check is due one scan interval after it was

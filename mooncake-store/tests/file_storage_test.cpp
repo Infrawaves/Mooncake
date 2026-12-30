@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -1240,6 +1241,71 @@ class FileStorageTest : public ::testing::Test {
     static tl::expected<void, ErrorCode> FileStorageHeartbeat(
         FileStorage& fileStorage) {
         return fileStorage.Heartbeat();
+    }
+    static void SetRescanDoneHook(FileStorage& fs, std::function<void()> hook) {
+        fs.test_rescan_done_hook_ = std::move(hook);
+    }
+    static void SetRescanExitHook(FileStorage& fs, std::function<void()> hook) {
+        fs.test_rescan_exit_hook_ = std::move(hook);
+    }
+    static void WaitRescan(FileStorage& fs) {
+        if (fs.rescan_future_.valid()) fs.rescan_future_.wait();
+    }
+    static bool ResyncPending(FileStorage& fs) {
+        return fs.MetadataResyncPending();
+    }
+    // Heartbeat-thread wait, and the state its predicate reads.
+    static void WaitForNextHeartbeat(FileStorage& fs) {
+        fs.WaitForNextHeartbeat();
+    }
+    static void WakeHeartbeat(FileStorage& fs) { fs.WakeHeartbeat(); }
+    static void SetHeartbeatRunning(FileStorage& fs, bool v) {
+        fs.heartbeat_running_.store(v);
+    }
+    static void SetFenceState(FileStorage& fs, bool fenced, bool draining) {
+        fs.disk_fenced_.store(fenced);
+        fs.draining_.store(draining);
+    }
+    static bool HeartbeatWakePending(FileStorage& fs) {
+        std::lock_guard<std::mutex> lock(fs.heartbeat_wake_mutex_);
+        return fs.heartbeat_wake_;
+    }
+    static std::shared_ptr<BucketStorageBackend> BucketBackend(
+        FileStorage& fs) {
+        return std::dynamic_pointer_cast<BucketStorageBackend>(
+            fs.storage_backend_);
+    }
+    static void SetPinCapAfterListHook(FileStorage& fs,
+                                       std::function<void()> hook) {
+        fs.test_pin_cap_after_list_hook_ = std::move(hook);
+    }
+    static void SetAfterBeginReregEpochHook(FileStorage& fs,
+                                            std::function<void()> hook) {
+        fs.test_after_begin_rereg_epoch_hook_ = std::move(hook);
+    }
+    static void SetBeforeEnsureRescanHook(FileStorage& fs,
+                                          std::function<void()> hook) {
+        fs.test_before_ensure_rescan_hook_ = std::move(hook);
+    }
+    static void SetAfterReportBatchHook(FileStorage& fs,
+                                        std::function<void(int)> hook) {
+        fs.test_after_report_batch_hook_ = std::move(hook);
+    }
+    static void SetMountLocalDiskOverride(
+        FileStorage& fs,
+        std::function<tl::expected<void, ErrorCode>(bool)> fn) {
+        fs.test_mount_local_disk_override_ = std::move(fn);
+    }
+    static void SetBeforeAsyncLaunchHook(FileStorage& fs,
+                                         std::function<void()> hook) {
+        fs.test_before_async_launch_hook_ = std::move(hook);
+    }
+    static void ConfigurePinCapForTest(FileStorage& fs, int64_t capacity_bytes,
+                                       double high_ratio, double low_ratio) {
+        fs.backup_config_.enabled = true;
+        fs.backup_config_.capacity_bytes = capacity_bytes;
+        fs.backup_config_.pin_high_ratio = high_ratio;
+        fs.backup_config_.pin_low_ratio = low_ratio;
     }
 
     // Drives the drain-vs-heartbeat interleaving deterministically: a
@@ -2742,6 +2808,1324 @@ TEST_F(FileStorageTest, DrainSurvivesParkedHeartbeatTick) {
         client.value()->OffloadObjectHeartbeat(true, offload_items);
     ASSERT_FALSE(heartbeat_rpc.has_value());
     EXPECT_EQ(ErrorCode::SEGMENT_NOT_FOUND, heartbeat_rpc.error());
+}
+
+// Two failovers in a row: the rescan for the first new master is finishing
+// when the second one takes over and the heartbeat re-mounts the disk tier.
+// That heartbeat starts no rescan (one is still running), so the finishing
+// rescan must not clear the pending state, and must itself rescan for the
+// second master at once rather than leave it to the next tick (up to one
+// heartbeat interval, longer than the clients' failover hold).
+TEST_F(FileStorageTest, RescanFinishingAcrossSecondRemountRescansAgain) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "rescan_epoch_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    config.storage_filepath = data_path + "/rescan_epoch";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+
+    // First failover: the master forgets our disk tier.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    // The first rescan stops right after it reported everything, before it
+    // resolves the pending state. Only this (main) thread touches
+    // rescan_future_ and runs Heartbeat(), as the one heartbeat thread does
+    // in production.
+    std::atomic<int> hook_calls{0};
+    std::promise<void> reached, release;
+    auto release_f = release.get_future().share();
+    SetRescanDoneHook(file_storage, [&] {
+        if (hook_calls++ != 0) return;
+        reached.set_value();
+        release_f.wait();
+    });
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    reached.get_future().wait();
+
+    // Second failover right then: this tick re-mounts the disk tier but
+    // starts no rescan, since the first one is still running.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    EXPECT_EQ(hook_calls.load(), 1);
+    EXPECT_TRUE(ResyncPending(file_storage));
+    release.set_value();
+
+    // The same task rescans for the current master, without another tick.
+    WaitRescan(file_storage);
+    EXPECT_EQ(hook_calls.load(), 2)
+        << "the rescan for the first master did not rescan for the second";
+    EXPECT_FALSE(ResyncPending(file_storage));
+
+    // Nothing left: the next tick starts no rescan.
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_EQ(hook_calls.load(), 2);
+    EXPECT_FALSE(ResyncPending(file_storage));
+}
+
+// Second failover hits right in the exit-handoff window: the first rescan
+// worker already saw no pending resync and cleared rescan_active_, but its
+// std::async lambda has not returned yet (rescan_future_ is not ready). The
+// heartbeat's EnsureMetadataRescan() must join and start the new worker
+// immediately instead of deferring to the next heartbeat tick.
+TEST_F(FileStorageTest, RescanExitHandoffStartsNewRescanWithoutNextTick) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "rescan_exit_handoff_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    config.storage_filepath = data_path + "/rescan_exit_handoff";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+
+    std::atomic<int> rounds{0};
+    SetRescanDoneHook(file_storage, [&] { ++rounds; });
+    std::atomic<int> exits{0};
+    std::promise<void> in_exit, allow_exit;
+    auto allow_exit_f = allow_exit.get_future().share();
+    SetRescanExitHook(file_storage, [&] {
+        if (exits++ != 0) return;
+        in_exit.set_value();
+        allow_exit_f.wait();
+    });
+
+    // First failover: let the first worker reach the exit window.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    in_exit.get_future().wait();
+    EXPECT_EQ(rounds.load(), 1);
+    EXPECT_FALSE(ResyncPending(file_storage));
+
+    // Second failover while the first worker is still inside its exit window:
+    // run Heartbeat() on a helper thread since EnsureMetadataRescan() waits
+    // for the exiting lambda to finish before launching the second worker.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    auto hb = std::async(std::launch::async,
+                         [&] { return FileStorageHeartbeat(file_storage); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    allow_exit.set_value();
+    ASSERT_TRUE(hb.get().has_value());
+
+    WaitRescan(file_storage);
+    EXPECT_EQ(rounds.load(), 2)
+        << "second failover during exit window waited for next tick";
+    EXPECT_FALSE(ResyncPending(file_storage));
+}
+
+// Single remount while a write B has displaced key K from pinned backup bucket
+// A (which holds K and J): the initial pinned pass skips A so B can still roll
+// K back into A as a backup, then waits for B to resolve and reports A before
+// ending the round. With only one failover remount, the new master sees both J
+// and rolled-back K.
+TEST_F(FileStorageTest,
+       DisplacedPinnedBucketReportedAfterRollbackInOneRemount) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "displaced_one_remount_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/displaced_one_remount";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    std::string buf_k(4096, 'k'), buf_j(4096, 'j'), buf_b(4096, 'b');
+    std::unordered_map<std::string, std::vector<Slice>> batch_a{
+        {"k_disp", {Slice{buf_k.data(), buf_k.size()}}},
+        {"j_stay", {Slice{buf_j.data(), buf_j.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(batch_a,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+
+    // Start backup write B displacing k_disp from A, pause it in its ACK.
+    std::promise<void> b_acking, b_go;
+    auto b_go_f = b_go.get_future().share();
+    std::thread b_writer([&] {
+        std::unordered_map<std::string, std::vector<Slice>> batch_b{
+            {"k_disp", {Slice{buf_b.data(), buf_b.size()}}},
+        };
+        auto r = backend->BatchOffloadBackup(
+            batch_b, [&](const std::vector<std::string>&,
+                         std::vector<StorageObjectMetadata>&) {
+                b_acking.set_value();
+                b_go_f.wait();
+                return ErrorCode::RPC_FAIL;
+            });
+        EXPECT_FALSE(r.has_value());
+    });
+    b_acking.get_future().wait();
+
+    // Single failover remount: master forgets our disk tier and keys.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+
+    // Let the initial scan skip A and park waiting for B, then fail B so it
+    // rolls k_disp back into A.
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    EXPECT_TRUE(ResyncPending(file_storage))
+        << "round completed before displaced pinned bucket was reported";
+    b_go.set_value();
+    b_writer.join();
+
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    auto has_j = client.value()->IsExist("j_stay");
+    ASSERT_TRUE(has_j.has_value());
+    EXPECT_TRUE(has_j.value()) << "j_stay missed after single remount";
+    auto has_k = client.value()->IsExist("k_disp");
+    ASSERT_TRUE(has_k.has_value());
+    EXPECT_TRUE(has_k.value())
+        << "rolled-back k_disp missed after single remount";
+}
+
+// EnforceBackupPinCap already obtained the pinned bucket list when a failover
+// remount advances the rereg epoch: the stale cap pass must not demote those
+// buckets, so the failover report still recovers them as primaries.
+TEST_F(FileStorageTest, PinCapStartedBeforeRemountDoesNotDemotePinnedBackup) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "pincap_race_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/pincap_race";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    std::string payload(4096, 'p');
+    std::unordered_map<std::string, std::vector<Slice>> batch{
+        {"pin_cap_k", {Slice{payload.data(), payload.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(batch,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+    // Capacity small enough that EnforceBackupPinCap wants to demote the
+    // bucket.
+    ConfigurePinCapForTest(file_storage, /*capacity_bytes=*/1024,
+                           /*high_ratio=*/0.9, /*low_ratio=*/0.5);
+
+    std::promise<void> listed, resume_cap;
+    auto resume_cap_f = resume_cap.get_future().share();
+    SetPinCapAfterListHook(file_storage, [&] {
+        listed.set_value();
+        resume_cap_f.wait();
+    });
+
+    std::thread cap_thread(
+        [&] { file_storage.RunEnforceBackupPinCapForTest(); });
+    listed.get_future().wait();
+
+    // Failover remount occurs while EnforceBackupPinCap is parked after
+    // listing.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    resume_cap.set_value();
+    cap_thread.join();
+
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_EQ(file_storage.GetBackupScanStats().demoted_cap, 0u)
+        << "stale cap pass demoted pinned backup after remount";
+    auto exists = client.value()->IsExist("pin_cap_k");
+    ASSERT_TRUE(exists.has_value());
+    EXPECT_TRUE(exists.value())
+        << "pinned backup lost to concurrent pin-cap demotion";
+}
+
+// Disabling MC_REREGISTER_HOT_FIRST must only change primary scan ordering and
+// must NOT disable MC_REREGISTER_BACKUP_AS_PRIMARY.
+TEST_F(FileStorageTest, HotFirstOffStillReportsPinnedBackupsAsPrimary) {
+    struct EnvRestore {
+        const char* name;
+        std::optional<std::string> prev;
+        explicit EnvRestore(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) prev = v;
+        }
+        ~EnvRestore() {
+            if (prev) {
+                setenv(name, prev->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    } r_hot("MC_REREGISTER_HOT_FIRST"), r_bk("MC_REREGISTER_BACKUP_AS_PRIMARY");
+    setenv("MC_REREGISTER_HOT_FIRST", "0", 1);
+    setenv("MC_REREGISTER_BACKUP_AS_PRIMARY", "1", 1);
+
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "hot_first_off_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/hot_first_off";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    std::string p1(4096, '1'), p2(4096, '2');
+    std::unordered_map<std::string, std::vector<Slice>> bk_batch{
+        {"bk_keep", {Slice{p1.data(), p1.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(bk_batch,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+    std::unordered_map<std::string, std::vector<Slice>> pr_batch{
+        {"pr_keep", {Slice{p2.data(), p2.size()}}},
+    };
+    ASSERT_TRUE(backend
+                    ->BatchOffload(pr_batch,
+                                   [](const std::vector<std::string>&,
+                                      std::vector<StorageObjectMetadata>&) {
+                                       return ErrorCode::OK;
+                                   })
+                    .has_value());
+
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+
+    auto has_bk = client.value()->IsExist("bk_keep");
+    ASSERT_TRUE(has_bk.has_value());
+    EXPECT_TRUE(has_bk.value())
+        << "MC_REREGISTER_HOT_FIRST=0 disabled pinned backup recovery";
+    auto has_pr = client.value()->IsExist("pr_keep");
+    ASSERT_TRUE(has_pr.has_value());
+    EXPECT_TRUE(has_pr.value());
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 0u);
+}
+
+// Single point of effect (P3): Heartbeat() publishes BeginReregEpoch(new_epoch)
+// on the backend BEFORE storing FileStorage::rescan_epoch_. Even if paused
+// right between the two publishes:
+//   (1) an EnforceBackupPinCap that already listed pinned buckets before
+//       BeginReregEpoch is rejected by DemoteBackupBucket under backend mutex_;
+//   (2) a fresh EnforceBackupPinCap entering between the two publishes (while
+//       MetadataResyncPending() is still false) sees rereg_pending_ == true
+//       and returns without demoting.
+// Also verifies rereg_pending_ remains true if the same-epoch rescan fails and
+// clears once a rescan for that epoch succeeds.
+TEST_F(FileStorageTest, PinCapBlockedBetweenBackendAndStorageEpochPublish) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "pincap_single_point_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/pincap_single_point";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    std::string payload(4096, 's');
+    std::unordered_map<std::string, std::vector<Slice>> batch{
+        {"sp_pin_k", {Slice{payload.data(), payload.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(batch,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+    ConfigurePinCapForTest(file_storage, /*capacity_bytes=*/1024,
+                           /*high_ratio=*/0.9, /*low_ratio=*/0.5);
+
+    // (1) Cap thread enters BEFORE BeginReregEpoch and parks after listing.
+    std::promise<void> cap1_listed, cap1_resume;
+    auto cap1_resume_f = cap1_resume.get_future().share();
+    SetPinCapAfterListHook(file_storage, [&] {
+        cap1_listed.set_value();
+        cap1_resume_f.wait();
+    });
+    std::thread cap1([&] { file_storage.RunEnforceBackupPinCapForTest(); });
+    cap1_listed.get_future().wait();
+
+    // Pause Heartbeat() right between BeginReregEpoch and rescan_epoch_.store.
+    std::promise<void> between_publishes, resume_hb;
+    auto resume_hb_f = resume_hb.get_future().share();
+    SetAfterBeginReregEpochHook(file_storage, [&] {
+        between_publishes.set_value();
+        resume_hb_f.wait();
+    });
+
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    auto hb = std::async(std::launch::async,
+                         [&] { return FileStorageHeartbeat(file_storage); });
+    between_publishes.get_future().wait();
+
+    // At this exact point MetadataResyncPending() is still false, yet the
+    // backend already published (epoch=1, pending=true).
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_TRUE(backend->GetReregState().pending);
+
+    // Release cap1: must be rejected under backend mutex_.
+    cap1_resume.set_value();
+    cap1.join();
+    EXPECT_EQ(file_storage.GetBackupScanStats().demoted_cap, 0u);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u);
+
+    // (2) Fresh cap pass entering right in the gap must also refuse
+    // immediately.
+    SetPinCapAfterListHook(file_storage, {});
+    file_storage.RunEnforceBackupPinCapForTest();
+    EXPECT_EQ(file_storage.GetBackupScanStats().demoted_cap, 0u);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u);
+
+    // Resume heartbeat and wait for rescan to succeed -> rereg_pending_ clears.
+    resume_hb.set_value();
+    ASSERT_TRUE(hb.get().has_value());
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_FALSE(backend->GetReregState().pending);
+    auto exists = client.value()->IsExist("sp_pin_k");
+    ASSERT_TRUE(exists.has_value());
+    EXPECT_TRUE(exists.value());
+
+    // Late CompleteReregEpoch from an older epoch must not clear rereg_pending_
+    // for a newer epoch; only completing the current epoch clears it.
+    SetAfterBeginReregEpochHook(file_storage, {});
+    const uint64_t cur = backend->GetReregState().epoch;
+    backend->BeginReregEpoch(cur + 1);
+    backend->CompleteReregEpoch(cur);
+    EXPECT_TRUE(backend->GetReregState().pending);
+    backend->CompleteReregEpoch(cur + 1);
+    EXPECT_FALSE(backend->GetReregState().pending);
+}
+
+// Fix 1: If an already-running rescan worker finishes the newly bumped epoch
+// while Heartbeat() is still in ReportSsdCapacity (before calling
+// EnsureMetadataRescan), EnsureMetadataRescan() sees !MetadataResyncPending()
+// and does not launch a redundant full rescan.
+TEST_F(FileStorageTest, EnsureMetadataRescanSkipsAlreadyCompletedEpoch) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "skip_done_epoch_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    config.storage_filepath = data_path + "/skip_done_epoch";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+
+    // Start failover 1 and park the worker right before resolving epoch 1.
+    std::atomic<int> rounds{0};
+    std::promise<void> r1_reached, r1_release, r2_done;
+    auto r1_release_f = r1_release.get_future().share();
+    SetRescanDoneHook(file_storage, [&] {
+        const int n = ++rounds;
+        if (n == 1) {
+            r1_reached.set_value();
+            r1_release_f.wait();
+        } else if (n == 2) {
+            r2_done.set_value();
+        }
+    });
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    r1_reached.get_future().wait();
+
+    // Failover 2: pause Heartbeat right before EnsureMetadataRescan (as if
+    // ReportSsdCapacity took long enough for the running worker to pick up
+    // epoch 2, finish it, and exit).
+    SetBeforeEnsureRescanHook(file_storage, [&] {
+        r1_release.set_value();
+        r2_done.get_future().wait();
+        WaitRescan(file_storage);
+    });
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+
+    EXPECT_EQ(rounds.load(), 2)
+        << "EnsureMetadataRescan launched a redundant 3rd full rescan";
+    EXPECT_FALSE(ResyncPending(file_storage));
+}
+
+// Fix 4: When a second failover remount bumps rescan_epoch_ mid-scan, the
+// superseded round aborts at the next report_batch boundary instead of sending
+// remaining cold batches, releases its in-flight buckets from
+// registering_buckets_ so they stay evictable, and immediately starts a fresh
+// round for the new master.
+TEST_F(FileStorageTest, SecondRemountAbortsStaleRescanAtBatchBoundary) {
+    struct EnvRestore {
+        const char* name;
+        std::optional<std::string> prev;
+        explicit EnvRestore(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) prev = v;
+        }
+        ~EnvRestore() {
+            if (prev) {
+                setenv(name, prev->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    } r_batch("MC_REREGISTER_BATCH_KEYS"),
+        r_max("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE"),
+        r_policy("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY");
+    setenv("MC_REREGISTER_BATCH_KEYS", "1", 1);
+    // Cap at 6 buckets under LRU so writing 8 more after the rescan forces
+    // eviction of every original bucket (proving none stayed stuck in
+    // registering_buckets_ and lru_index_ stays intact).
+    setenv("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "32768", 1);
+    setenv("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY", "lru", 1);
+
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "abort_stale_batch_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/abort_stale_batch";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    // Write 6 separate primary buckets so batch_keys=1 sends 6 batches per
+    // full round.
+    constexpr int kBuckets = 6;
+    std::vector<std::string> bufs(kBuckets, std::string(4096, 'x'));
+    for (int i = 0; i < kBuckets; ++i) {
+        std::unordered_map<std::string, std::vector<Slice>> b{
+            {"ab_k_" + std::to_string(i),
+             {Slice{bufs[i].data(), bufs[i].size()}}},
+        };
+        ASSERT_TRUE(backend
+                        ->BatchOffload(b,
+                                       [](const std::vector<std::string>&,
+                                          std::vector<StorageObjectMetadata>&) {
+                                           return ErrorCode::OK;
+                                       })
+                        .has_value());
+    }
+
+    std::atomic<int> total_batches_sent{0};
+    std::promise<void> batch1_done, release_batch1;
+    auto release_batch1_f = release_batch1.get_future().share();
+    SetAfterReportBatchHook(file_storage, [&](int /*batch_index*/) {
+        const int n = ++total_batches_sent;
+        if (n == 1) {
+            batch1_done.set_value();
+            release_batch1_f.wait();
+        }
+    });
+
+    // Failover 1: let batch 1 complete, then trigger failover 2 while round 1
+    // still has 5 remaining cold batches.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    batch1_done.get_future().wait();
+
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    release_batch1.set_value();
+
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_FALSE(backend->GetReregState().pending);
+    // Round 1 sent 1 batch then aborted before batch 2; round 2 sent all 6 ->
+    // 7 batches total instead of 12.
+    EXPECT_EQ(total_batches_sent.load(), 1 + kBuckets)
+        << "superseded round did not abort remaining cold batches";
+    for (int i = 0; i < kBuckets; ++i) {
+        auto ex = client.value()->IsExist("ab_k_" + std::to_string(i));
+        ASSERT_TRUE(ex.has_value());
+        EXPECT_TRUE(ex.value()) << "missing key ab_k_" << i;
+    }
+
+    // Prove none of the aborted round's buckets stayed pinned in
+    // registering_buckets_: writing 8 fresh buckets evicts all original ones.
+    std::vector<std::string> post_bufs(8, std::string(4096, 'y'));
+    for (int i = 0; i < 8; ++i) {
+        std::unordered_map<std::string, std::vector<Slice>> b{
+            {"post_k_" + std::to_string(i),
+             {Slice{post_bufs[i].data(), post_bufs[i].size()}}},
+        };
+        ASSERT_TRUE(backend
+                        ->BatchOffload(b,
+                                       [](const std::vector<std::string>&,
+                                          std::vector<StorageObjectMetadata>&) {
+                                           return ErrorCode::OK;
+                                       })
+                        .has_value());
+    }
+    for (int i = 0; i < kBuckets; ++i) {
+        EXPECT_FALSE(backend->IsExist("ab_k_" + std::to_string(i)).value())
+            << "aborted batch bucket ab_k_" << i
+            << " remained stuck in registering_buckets_";
+    }
+}
+
+// P2-1: If an exception escapes during a background metadata rescan round,
+// StartMetadataRescan() must catch it, clear rescan_active_, keep
+// rereg_pending_ true, and allow the next heartbeat tick to retry and finish
+// re-registration cleanly instead of wedging rescan_active_ forever.
+TEST_F(FileStorageTest, RescanExceptionClearsActiveAndRecoversOnNextHeartbeat) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "rescan_throw_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/rescan_throw";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    std::string p1(4096, 't'), p2(4096, 'u');
+    std::unordered_map<std::string, std::vector<Slice>> b1{
+        {"throw_k1", {Slice{p1.data(), p1.size()}}},
+    };
+    std::unordered_map<std::string, std::vector<Slice>> b2{
+        {"throw_k2", {Slice{p2.data(), p2.size()}}},
+    };
+    ASSERT_TRUE(backend
+                    ->BatchOffload(b1,
+                                   [](const std::vector<std::string>&,
+                                      std::vector<StorageObjectMetadata>&) {
+                                       return ErrorCode::OK;
+                                   })
+                    .has_value());
+    ASSERT_TRUE(backend
+                    ->BatchOffload(b2,
+                                   [](const std::vector<std::string>&,
+                                      std::vector<StorageObjectMetadata>&) {
+                                       return ErrorCode::OK;
+                                   })
+                    .has_value());
+
+    // Make the first rescan throw inside ReRegisterOffloadedObjects (via the
+    // batch hook, simulating an exception from ScanMeta/filesystem).
+    std::atomic<int> hook_calls{0};
+    SetAfterReportBatchHook(file_storage, [&](int /*batch_index*/) {
+        if (hook_calls++ == 0) {
+            throw std::runtime_error("simulated scan exception");
+        }
+    });
+    struct EnvRestore {
+        std::optional<std::string> prev;
+        EnvRestore() {
+            if (const char* v = std::getenv("MC_REREGISTER_BATCH_KEYS")) {
+                prev = v;
+            }
+            setenv("MC_REREGISTER_BATCH_KEYS", "1", 1);
+        }
+        ~EnvRestore() {
+            if (prev) {
+                setenv("MC_REREGISTER_BATCH_KEYS", prev->c_str(), 1);
+            } else {
+                unsetenv("MC_REREGISTER_BATCH_KEYS");
+            }
+        }
+    } r_batch;
+
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    // Round 1 threw -> still pending (both resync flag and backend
+    // rereg_pending_), and throw_k2 was not registered yet.
+    EXPECT_TRUE(ResyncPending(file_storage));
+    EXPECT_TRUE(backend->GetReregState().pending);
+
+    // Next heartbeat tick must launch retry and succeed (not wedged by
+    // rescan_active_ == true).
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage))
+        << "rescan_active_ stayed wedged after exception";
+    EXPECT_FALSE(backend->GetReregState().pending);
+    auto has_k1 = client.value()->IsExist("throw_k1");
+    auto has_k2 = client.value()->IsExist("throw_k2");
+    ASSERT_TRUE(has_k1.has_value());
+    ASSERT_TRUE(has_k2.has_value());
+    EXPECT_TRUE(has_k1.value());
+    EXPECT_TRUE(has_k2.value());
+}
+
+// P2-2 end-to-end: First rescan round fails; while retry is pending for the
+// same failover epoch, the new master commits a fresh pinned backup bucket
+// B_new on this client. On the same-epoch retry, pre-failover backup B_old is
+// recovered as a primary on the new master, while B_new stays a pinned backup
+// and is NOT registered as a duplicate LOCAL_DISK primary on the new master.
+TEST_F(FileStorageTest,
+       SameEpochRescanRetryDoesNotConvertNewMastersFreshBackup) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "fresh_bk_retry_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/fresh_bk_retry";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    // Pre-failover pinned backup bucket B_old (backup_rereg_epoch == 0).
+    std::string p_old(4096, 'o'), p_new(4096, 'n');
+    std::unordered_map<std::string, std::vector<Slice>> b_old{
+        {"old_bk_k", {Slice{p_old.data(), p_old.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(b_old,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+
+    // Throw inside test_after_report_batch_hook_ (inside handler, before
+    // flush() converts B_old) so the first rescan attempt fails while B_old
+    // remains a pinned backup via ReleaseGuard.
+    std::atomic<int> batch_hooks{0};
+    SetAfterReportBatchHook(file_storage, [&](int /*batch_index*/) {
+        if (batch_hooks++ == 0) {
+            throw std::runtime_error("fail first round before conversion");
+        }
+    });
+
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    ASSERT_TRUE(ResyncPending(file_storage));
+    ASSERT_EQ(backend->GetBackupUsage().pinned_buckets, 1u);
+
+    // While epoch 1 retry is still pending, commit a fresh pinned backup bucket
+    // B_new acknowledged by the new master (backup_rereg_epoch == 1).
+    std::unordered_map<std::string, std::vector<Slice>> b_new{
+        {"new_bk_k", {Slice{p_new.data(), p_new.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(b_new,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+    ASSERT_EQ(backend->GetBackupUsage().pinned_buckets, 2u);
+
+    // Retry for the same epoch 1: B_old must be recovered and converted, while
+    // B_new must stay pinned and NOT be registered as a primary LOCAL_DISK
+    // replica on the new master.
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_FALSE(backend->GetReregState().pending);
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u)
+        << "fresh backup from current epoch was unpinned/converted on retry";
+
+    auto has_old = client.value()->IsExist("old_bk_k");
+    ASSERT_TRUE(has_old.has_value());
+    EXPECT_TRUE(has_old.value());
+    auto has_new = client.value()->IsExist("new_bk_k");
+    ASSERT_TRUE(has_new.has_value());
+    EXPECT_FALSE(has_new.value())
+        << "fresh backup from current epoch was misreported as primary";
+}
+
+// High-priority regression + P3 root-cause fix:
+// When OffloadObjectHeartbeat returns SEGMENT_NOT_FOUND and the subsequent
+// MountLocalDiskSegment succeeds on the new master but its reply is lost
+// (RPC_FAIL), the next heartbeat gets OK without SEGMENT_NOT_FOUND.
+// Heartbeat() must:
+//   1. Stamp BeginReregEpoch(new_epoch) BEFORE MountLocalDiskSegment, so any
+//      fresh backup dispatched by the new master before the mount reply is
+//      confirmed gets backup_rereg_epoch == new_epoch and is NOT misconverted;
+//   2. Remember remount_rescan_needed_ and start the full metadata rescan on
+//      the next OK heartbeat instead of skipping recovery for the master's
+//      lifetime.
+TEST_F(FileStorageTest,
+       LostMountReplyStillTriggersRescanAndProtectsFreshBackup) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "lost_mount_reply_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/lost_mount_reply";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    // Pre-failover primary bucket and pinned backup bucket (epoch 0).
+    std::string p_pr(4096, 'a'), p_old(4096, 'b'), p_new(4096, 'c');
+    std::unordered_map<std::string, std::vector<Slice>> b_pr{
+        {"lm_pr_k", {Slice{p_pr.data(), p_pr.size()}}},
+    };
+    ASSERT_TRUE(backend
+                    ->BatchOffload(b_pr,
+                                   [](const std::vector<std::string>&,
+                                      std::vector<StorageObjectMetadata>&) {
+                                       return ErrorCode::OK;
+                                   })
+                    .has_value());
+    std::unordered_map<std::string, std::vector<Slice>> b_old{
+        {"lm_old_bk_k", {Slice{p_old.data(), p_old.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(b_old,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+
+    // Simulate server-side MountLocalDiskSegment succeeding while the client
+    // receives RPC_FAIL (lost reply).
+    SetMountLocalDiskOverride(
+        file_storage, [&](bool enable) -> tl::expected<void, ErrorCode> {
+            EXPECT_TRUE(
+                client.value()->MountLocalDiskSegment(enable).has_value());
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        });
+
+    // Failover: master forgets our disk tier and keys.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    auto hb1 = FileStorageHeartbeat(file_storage);
+    ASSERT_FALSE(hb1.has_value());
+    EXPECT_EQ(hb1.error(), ErrorCode::RPC_FAIL);
+    // Backend epoch is ALREADY advanced with rereg_pending_ == true before
+    // MountLocalDiskSegment returned!
+    EXPECT_TRUE(backend->GetReregState().pending);
+    EXPECT_EQ(backend->GetReregState().epoch, 1u);
+
+    // Before the next heartbeat runs, the new master (which DID mount our disk
+    // segment) dispatches a fresh backup B_new that commits locally: because
+    // BeginReregEpoch(1) ran before MountLocalDiskSegment, B_new is stamped
+    // with backup_rereg_epoch == 1.
+    std::unordered_map<std::string, std::vector<Slice>> b_new{
+        {"lm_new_bk_k", {Slice{p_new.data(), p_new.size()}}},
+    };
+    ASSERT_TRUE(
+        backend
+            ->BatchOffloadBackup(b_new,
+                                 [](const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&) {
+                                     return ErrorCode::OK;
+                                 })
+            .has_value());
+    ASSERT_EQ(backend->GetBackupUsage().pinned_buckets, 2u);
+
+    // Next heartbeat gets OK directly (no SEGMENT_NOT_FOUND), yet still runs
+    // the deferred metadata rescan for epoch 1.
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_FALSE(backend->GetReregState().pending);
+
+    // Pre-failover primary and old pinned backup are recovered; fresh backup
+    // from the new master stays pinned and is NOT misreported as primary.
+    auto has_pr = client.value()->IsExist("lm_pr_k");
+    ASSERT_TRUE(has_pr.has_value());
+    EXPECT_TRUE(has_pr.value())
+        << "primary key permanently missed after lost mount reply";
+    auto has_old = client.value()->IsExist("lm_old_bk_k");
+    ASSERT_TRUE(has_old.has_value());
+    EXPECT_TRUE(has_old.value())
+        << "old pinned backup permanently missed after lost mount reply";
+    auto has_new = client.value()->IsExist("lm_new_bk_k");
+    ASSERT_TRUE(has_new.has_value());
+    EXPECT_FALSE(has_new.value()) << "fresh backup written during lost-mount "
+                                     "window misreported as primary";
+    EXPECT_EQ(backend->GetBackupUsage().pinned_buckets, 1u);
+}
+
+// P2-2: If std::async inside StartMetadataRescan() throws std::system_error
+// (e.g. thread creation failure), EnsureMetadataRescan() must catch it, reset
+// rescan_active_ to false, keep resync/rereg_pending_ pending, and let the next
+// heartbeat tick recover cleanly instead of terminating the heartbeat thread or
+// wedging rescan_active_ forever.
+TEST_F(FileStorageTest, AsyncLaunchFailureResetsActiveAndRecoversOnNextTick) {
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "async_launch_fail_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/async_launch_fail";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    std::string p(4096, 'l');
+    std::unordered_map<std::string, std::vector<Slice>> b{
+        {"launch_fail_k", {Slice{p.data(), p.size()}}},
+    };
+    ASSERT_TRUE(backend
+                    ->BatchOffload(b,
+                                   [](const std::vector<std::string>&,
+                                      std::vector<StorageObjectMetadata>&) {
+                                       return ErrorCode::OK;
+                                   })
+                    .has_value());
+
+    // Simulate std::async throwing std::system_error on the first launch.
+    std::atomic<int> launches{0};
+    SetBeforeAsyncLaunchHook(file_storage, [&] {
+        if (launches++ == 0) {
+            throw std::system_error(
+                std::make_error_code(std::errc::resource_unavailable_try_again),
+                "simulated thread creation failure");
+        }
+    });
+
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    // Must not throw out of Heartbeat(); resync & backend pending stay true.
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    EXPECT_TRUE(ResyncPending(file_storage));
+    EXPECT_TRUE(backend->GetReregState().pending);
+    EXPECT_EQ(launches.load(), 1);
+
+    // Next heartbeat retries launching the rescan and completes recovery.
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_EQ(launches.load(), 2);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_FALSE(backend->GetReregState().pending);
+    auto exists = client.value()->IsExist("launch_fail_k");
+    ASSERT_TRUE(exists.has_value());
+    EXPECT_TRUE(exists.value());
+}
+
+// Consecutive failover with a delayed/lost second MountLocalDiskSegment reply:
+// Old worker (epoch 1) is paused between batch 1 and batch 2 of cold buckets.
+// Second failover detects SEGMENT_NOT_FOUND, advances rescan_cancel_epoch_ to 2
+// BEFORE MountLocalDiskSegment, succeeds mounting on the new master, and holds
+// / drops the reply (rescan_epoch_ is still 1). Releasing the old worker must
+// abort immediately before sending batch 2 (0 extra cold batches sent to the
+// new master before mount confirmation); then the next OK heartbeat launches
+// epoch 2 and recovers all keys.
+TEST_F(FileStorageTest, SecondFailoverCancelsOldWorkerBeforeDelayedMountReply) {
+    struct EnvRestore {
+        const char* name;
+        std::optional<std::string> prev;
+        explicit EnvRestore(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) prev = v;
+        }
+        ~EnvRestore() {
+            if (prev) {
+                setenv(name, prev->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    } r_batch("MC_REREGISTER_BATCH_KEYS");
+    setenv("MC_REREGISTER_BATCH_KEYS", "1", 1);
+
+    std::filesystem::path master_root =
+        std::filesystem::path(data_path) / "cancel_before_mount_master";
+    std::filesystem::create_directories(master_root);
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_root_fs_dir(master_root.string())
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/cancel_before_mount";
+    config.local_buffer_size = 4 * 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    auto backend = BucketBackend(file_storage);
+    ASSERT_NE(backend, nullptr);
+
+    constexpr int kBuckets = 6;
+    std::vector<std::string> bufs(kBuckets, std::string(4096, 'c'));
+    for (int i = 0; i < kBuckets; ++i) {
+        std::unordered_map<std::string, std::vector<Slice>> b{
+            {"cm_k_" + std::to_string(i),
+             {Slice{bufs[i].data(), bufs[i].size()}}},
+        };
+        ASSERT_TRUE(backend
+                        ->BatchOffload(b,
+                                       [](const std::vector<std::string>&,
+                                          std::vector<StorageObjectMetadata>&) {
+                                           return ErrorCode::OK;
+                                       })
+                        .has_value());
+    }
+
+    // Pause epoch 1 worker right after batch 1 completes (between batch 1 and
+    // batch 2), and track how many times a rescan worker is launched.
+    std::atomic<int> worker_launches{0};
+    SetBeforeAsyncLaunchHook(file_storage, [&] { ++worker_launches; });
+    std::atomic<int> batches_sent{0};
+    std::promise<void> batch1_done, release_worker;
+    auto release_worker_f = release_worker.get_future().share();
+    SetAfterReportBatchHook(file_storage, [&](int /*batch_index*/) {
+        if (++batches_sent == 1) {
+            batch1_done.set_value();
+            release_worker_f.wait();
+        }
+    });
+
+    // Failover 1: mounts normally, worker sends batch 1 then pauses.
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    batch1_done.get_future().wait();
+    ASSERT_EQ(worker_launches.load(), 1);
+    ASSERT_EQ(batches_sent.load(), 1);
+
+    // Failover 2, attempt 1: mount fails before confirmation (RPC_FAIL), so
+    // rescan_epoch_ is still 1 while rescan_cancel_epoch_ is already 2.
+    std::atomic<int> mount_attempts{0};
+    SetMountLocalDiskOverride(
+        file_storage, [&](bool enable) -> tl::expected<void, ErrorCode> {
+            const int attempt = ++mount_attempts;
+            if (attempt == 1) {
+                // First failure leaves segment unmounted on master.
+                return tl::make_unexpected(ErrorCode::RPC_FAIL);
+            }
+            // Second failure simulates server-side mount with lost reply.
+            EXPECT_TRUE(
+                client.value()->MountLocalDiskSegment(enable).has_value());
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        });
+    ASSERT_TRUE(client.value()->UnmountLocalDiskSegment().has_value());
+    auto hb2 = FileStorageHeartbeat(file_storage);
+    ASSERT_FALSE(hb2.has_value());
+    EXPECT_EQ(hb2.error(), ErrorCode::RPC_FAIL);
+
+    // Release epoch 1 worker while epoch 2 mount reply is still unconfirmed:
+    // it must abort BEFORE sending batch 2 (0 extra cold batches sent to the
+    // new master) and exit cleanly.
+    release_worker.set_value();
+    WaitRescan(file_storage);
+    EXPECT_EQ(batches_sent.load(), 1)
+        << "old worker kept sending cold batches while epoch 2 mount reply was "
+           "unconfirmed";
+    EXPECT_EQ(worker_launches.load(), 1);
+    EXPECT_TRUE(backend->GetReregState().pending);
+
+    // Failover 2, attempt 2: heartbeat retries while mount is still
+    // unconfirmed (rescan_epoch_ == 1 != rescan_cancel_epoch_ == 2 -> 3).
+    // EnsureMetadataRescan("retry") at Heartbeat() entry MUST NOT relaunch the
+    // already-canceled epoch 1 worker (no wasted bucket scan/sort per tick).
+    auto hb3 = FileStorageHeartbeat(file_storage);
+    ASSERT_FALSE(hb3.has_value());
+    EXPECT_EQ(hb3.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(worker_launches.load(), 1)
+        << "Heartbeat relaunched already-canceled worker while newer mount "
+           "remained unconfirmed";
+    EXPECT_EQ(batches_sent.load(), 1);
+    EXPECT_TRUE(backend->GetReregState().pending);
+
+    // Next normal heartbeat gets OK, confirms mount for epoch 3, and launches
+    // exactly one new worker recovering all 6 keys.
+    ASSERT_TRUE(FileStorageHeartbeat(file_storage).has_value());
+    WaitRescan(file_storage);
+    EXPECT_FALSE(ResyncPending(file_storage));
+    EXPECT_FALSE(backend->GetReregState().pending);
+    EXPECT_EQ(worker_launches.load(), 2);
+    EXPECT_EQ(batches_sent.load(), 1 + kBuckets);
+    for (int i = 0; i < kBuckets; ++i) {
+        auto ex = client.value()->IsExist("cm_k_" + std::to_string(i));
+        ASSERT_TRUE(ex.has_value());
+        EXPECT_TRUE(ex.value()) << "missing key cm_k_" << i;
+    }
+}
+
+// The heartbeat thread's wait merges two early wakeups: a re-mount on a
+// new master (WakeHeartbeat sets heartbeat_wake_) and a fence the heartbeat
+// has not applied yet (disk_fenced_ && !draining_). Either must cut the
+// interval short; the one-shot wake flag is consumed, while an unapplied
+// fence keeps the wait short until a tick applies it (draining_), after
+// which the full interval applies again (no spinning).
+TEST_F(FileStorageTest, HeartbeatWaitWakesOnRemountAndUnappliedFence) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path + "/heartbeat_wait";
+    config.heartbeat_interval_seconds = 2;
+    fs::create_directories(config.storage_filepath);
+    FileStorage storage(config, nullptr, "localhost:9003");
+    SetHeartbeatRunning(storage, true);
+
+    using Clock = std::chrono::steady_clock;
+    const auto kShort = std::chrono::milliseconds(1000);  // half an interval
+    // Runs one wait on another thread, `trigger` 50 ms into it; returns how
+    // long the wait took.
+    auto timed_wait = [&](const std::function<void()>& trigger) {
+        std::promise<void> entered;
+        auto entered_f = entered.get_future();
+        Clock::time_point start;
+        auto done = std::async(std::launch::async, [&] {
+            start = Clock::now();
+            entered.set_value();
+            WaitForNextHeartbeat(storage);
+            return Clock::now();
+        });
+        entered_f.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (trigger) trigger();
+        const auto end = done.get();
+        return end - start;
+    };
+
+    // Re-mount wakeup: returns early and consumes the flag.
+    EXPECT_LT(timed_wait([&] { WakeHeartbeat(storage); }), kShort);
+    EXPECT_FALSE(HeartbeatWakePending(storage));
+    // With nothing pending, the full interval applies.
+    EXPECT_GE(timed_wait({}), kShort);
+
+    // Fence latched by the I/O path (OnDiskError sets it, then wakes) at the
+    // same time as a re-mount wakeup: one early return...
+    EXPECT_LT(timed_wait([&] {
+                  SetFenceState(storage, /*fenced=*/true, /*draining=*/false);
+                  WakeHeartbeat(storage);
+              }),
+              kShort);
+    EXPECT_FALSE(HeartbeatWakePending(storage));
+    // ...and, the flag consumed, the unapplied fence alone still returns at
+    // once, so the next tick runs ApplyDiskFence without waiting.
+    EXPECT_LT(timed_wait({}), kShort);
+    EXPECT_LT(timed_wait({}), kShort);
+
+    // Fence applied by a tick (draining_): back to the full interval.
+    SetFenceState(storage, /*fenced=*/true, /*draining=*/true);
+    EXPECT_GE(timed_wait({}), kShort);
+    // A wakeup still cuts it short (e.g. shutdown, or a later re-mount).
+    EXPECT_LT(timed_wait([&] { WakeHeartbeat(storage); }), kShort);
+
+    // Shutdown returns at once even without a notify.
+    SetHeartbeatRunning(storage, false);
+    EXPECT_LT(timed_wait({}), kShort);
 }
 
 TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {

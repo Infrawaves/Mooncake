@@ -1,9 +1,11 @@
+#include "local_ssd/manager.h"
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -518,6 +520,91 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     EXPECT_TRUE(late_replicas.value().replicas[0].is_local_disk_replica());
 }
 
+namespace {
+std::vector<OffloadTaskItem> RereportTasks(const std::string& prefix, int n,
+                                           int64_t size) {
+    std::vector<OffloadTaskItem> tasks;
+    for (int i = 0; i < n; ++i) {
+        tasks.push_back(
+            OffloadTaskItem{.tenant_id = TenantId::Default().value(),
+                            .key = prefix + std::to_string(i),
+                            .size = size});
+    }
+    return tasks;
+}
+
+size_t LocalDiskReplicasOf(MasterService& service, const std::string& key) {
+    auto r = service.GetReplicaList(key, TenantId::Default());
+    if (!r) return 0;
+    size_t n = 0;
+    for (const auto& rep : r.value().replicas) n += rep.is_local_disk_replica();
+    return n;
+}
+}  // namespace
+
+// NotifyOffloadSuccess holds master_state_mutex_ once per chunk of entries
+// instead of per entry. A batch spanning several chunks, with a NACK entry
+// on a chunk boundary and a key repeated in a later chunk, registers every
+// key exactly once.
+TEST_F(MasterServiceSSDTest, RereportBatchAcrossStateLockChunks) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID client = generate_uuid();
+    MountMemoryAndLocalDisk(*service, client, "ssd_chunk_segment",
+                            0x1500000000);
+    auto tasks = RereportTasks("ssd_chunk_key_", 200, 1024);
+    std::vector<StorageObjectMetadata> metas(tasks.size());
+    for (auto& m : metas) {
+        m.data_size = 1024;
+        m.transport_endpoint = "ssd_chunk_segment";
+    }
+    metas[64].data_size = -1;       // NACK, first entry of the second chunk
+    tasks[130].key = tasks[5].key;  // the same key again, two chunks later
+    ASSERT_TRUE(service->NotifyOffloadSuccess(client, tasks, metas));
+    for (int i = 0; i < 200; ++i) {
+        const auto& key = tasks[i].key;
+        if (i == 64) {
+            EXPECT_EQ(LocalDiskReplicasOf(*service, key), 0u) << key;
+        } else {
+            EXPECT_EQ(LocalDiskReplicasOf(*service, key), 1u) << key;
+        }
+    }
+}
+
+// An unmount that lands in the middle of a multi-chunk batch: whatever the
+// interleaving, the departed owner keeps no disk replica (keys registered
+// before the unmount are swept, later chunks are refused), and the batch
+// reports the refusal.
+TEST_F(MasterServiceSSDTest, UnmountDuringChunkedRereportLeavesNoReplica) {
+    for (int round = 0; round < 20; ++round) {
+        auto service = CreateSsdAwareOffloadService();
+        const UUID client = generate_uuid();
+        MountMemoryAndLocalDisk(*service, client, "ssd_chunk_unmount_segment",
+                                0x1600000000);
+        const std::string prefix =
+            "ssd_chunk_unmount_" + std::to_string(round) + "_";
+        auto tasks = RereportTasks(prefix, 4000, 1024);
+        std::vector<StorageObjectMetadata> metas(tasks.size());
+        for (auto& m : metas) {
+            m.data_size = 1024;
+            m.transport_endpoint = "ssd_chunk_unmount_segment";
+        }
+        std::atomic<bool> started{false};
+        tl::expected<void, ErrorCode> result;
+        std::thread reporter([&] {
+            started = true;
+            result = service->NotifyOffloadSuccess(client, tasks, metas);
+        });
+        while (!started.load()) std::this_thread::yield();
+        ASSERT_TRUE(service->UnmountLocalDiskSegment(client).has_value());
+        reporter.join();
+        size_t left = 0;
+        for (const auto& t : tasks)
+            left += LocalDiskReplicasOf(*service, t.key);
+        EXPECT_EQ(left, 0u) << "round " << round;
+        if (!result) EXPECT_EQ(result.error(), ErrorCode::SEGMENT_NOT_FOUND);
+    }
+}
+
 // Regression test for issue #2997.
 //
 // PushOffloadingQueue has two no-op paths that used to return a silent success
@@ -569,6 +656,35 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     ASSERT_FALSE(r1.has_value())
         << "empty segment names must not report a silent success (issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r1.error());
+}
+
+// The per-batch membership handle answers like a fresh lookup: false once the
+// client is unregistered or cleared, and an old handle stays false after the
+// client registers again (a new record), so callers fall back to a lookup.
+TEST(LocalSsdManagerMembershipTest, FollowsRegistration) {
+    LocalSsdManager manager;
+    const UUID a{1, 1};
+    const UUID b{2, 2};
+    EXPECT_FALSE(manager.GetMembership(a).Registered());
+
+    ASSERT_EQ(manager.RegisterClient(a, true), ErrorCode::OK);
+    ASSERT_EQ(manager.RegisterClient(b, true), ErrorCode::OK);
+    const auto ma = manager.GetMembership(a);
+    const auto mb = manager.GetMembership(b);
+    EXPECT_TRUE(ma.Registered());
+    EXPECT_TRUE(mb.Registered());
+
+    ASSERT_TRUE(manager.UnregisterClient(a).has_value());
+    EXPECT_FALSE(ma.Registered());
+    EXPECT_TRUE(mb.Registered());
+
+    ASSERT_EQ(manager.RegisterClient(a, true), ErrorCode::OK);
+    EXPECT_FALSE(ma.Registered());  // the old record
+    EXPECT_TRUE(manager.GetMembership(a).Registered());
+
+    manager.Clear();
+    EXPECT_FALSE(mb.Registered());
+    EXPECT_FALSE(manager.GetMembership(a).Registered());
 }
 
 }  // namespace mooncake::test
