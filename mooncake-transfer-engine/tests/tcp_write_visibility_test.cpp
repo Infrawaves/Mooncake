@@ -1965,6 +1965,55 @@ TEST(TcpWriteVisibilityTest, GroupedScatterPreservesPartialFailureResults) {
     }
 }
 
+#ifdef USE_HTTP
+TEST(TcpWriteVisibilityTest,
+     ScatterDistinguishesUnpublishedSegmentFromInvalidRanges) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "0");
+    ScopedEnvVar use_tev1("MC_USE_TEV1", "0");
+    ScopedEnvVar bind_address("MC_TCP_BIND_ADDRESS", "127.0.0.1");
+    LocalHttpMetadataServer metadata;
+    ASSERT_TRUE(metadata.ok());
+    const std::string published = "127.0.0.1:17943";
+    EngineHandle h;
+    h.init(metadata.uri(), published, 64 * 1024);
+    ASSERT_TRUE(h.ok);
+
+    auto* data = static_cast<char*>(h.pool);
+    data[0] = 'X';
+    memset(data + 1, '-', 6);
+    const std::vector<size_t> offsets{0}, lengths{1};
+    using Code = Status::Code;
+    std::vector<Code> codes(6, Code::kMaxCode);
+    auto read = [&](size_t i, const std::string& segment, size_t size = 1) {
+        return TransferEngine::ScatterTransferRange{
+            .opcode = TransferRequest::READ,
+            .remote_segment = segment,
+            .remote_base_offset = h.remote_base,
+            .remote_size = size,
+            .local_buffer = data + 1 + i,
+            .local_capacity = 1,
+            .local_offsets = offsets,
+            .remote_offsets = offsets,
+            .lengths = lengths,
+            .on_fragment_complete =
+                [&, i](size_t, const Status& status) {
+                    codes[i] = status.code();
+                },
+        };
+    };
+    // The first name is well-formed but absent from the local HTTP store.
+    auto operation = h.engine->submitScatter(
+        {read(0, "127.0.0.1:17944"), read(1, ""), read(2, "/"), read(3, "///"),
+         read(4, published, 0), read(5, published)});
+    EXPECT_TRUE(operation.wait().IsEndpoint());
+    EXPECT_EQ(codes,
+              (std::vector<Code>{Code::kEndpoint, Code::kInvalidArgument,
+                                 Code::kInvalidArgument, Code::kInvalidArgument,
+                                 Code::kInvalidArgument, Code::kOk}));
+    EXPECT_EQ(std::string(data + 1, 6), "-----X");
+}
+#endif
+
 // Mixed-version quadrant: a pooled legacy (v1) initiator against the current
 // server still transfers data correctly over repeated exchanges on one fixed
 // lane (with the old weaker WRITE completion semantics).

@@ -36,6 +36,7 @@
 #include "client_buffer.h"
 #include "replica_selection.h"
 #include "read_fallback_policy.h"
+#include "metadata/packed_page_index.h"
 #include "batch_read_fanout.h"
 #include "common.h"
 #include "config.h"
@@ -90,6 +91,8 @@ DEFINE_int32(http_port, 9300,
 
 namespace mooncake {
 namespace {
+bool BackupReadFallbackEnabled();
+
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
 
 size_t DivideRoundUp(size_t value, size_t divisor) {
@@ -3167,6 +3170,15 @@ std::vector<int> RealClient::batchProbeKey(const std::vector<std::string> &keys,
     }
 
     return results;
+}
+
+std::vector<std::string> RealClient::batchProbePackedPages(
+    const std::vector<std::string> &keys) {
+    if (!client_ || keys.empty()) {
+        return {};
+    }
+    return client_->BatchProbePackedPages(keys).value_or(
+        std::vector<std::string>{});
 }
 
 #define DEFINE_REAL_WEIGHT_METHOD(method, client_method, request_type, \
@@ -7351,9 +7363,10 @@ RealClient::prepare_session_range_read_requests(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets,
-    std::vector<int> &results) {
+    std::vector<int> &results, bool allow_requery) {
     std::vector<SessionRangeReadRequest> requests;
     requests.reserve(keys.size());
+    std::vector<size_t> expired_indices;
 
     std::lock_guard<std::mutex> lock(session_mutex_);
     auto validation_time = std::chrono::steady_clock::now();
@@ -7369,12 +7382,14 @@ RealClient::prepare_session_range_read_requests(
 
         auto session = get_sessions_.find(keys[request_index]);
         if (session == get_sessions_.end()) continue;
-        if (session->second.IsLeaseExpired(validation_time)) {
+        const bool expired = session->second.IsLeaseExpired(validation_time);
+        if (expired && !allow_requery) {
             get_sessions_.erase(session);
             results[request_index] =
                 static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
             continue;
         }
+        if (expired) expired_indices.push_back(request_index);
         if (session->second.replicas.empty() ||
             (!StoreHcaAffinityEnabled() &&
              session->second.replicas.size() != 1)) {
@@ -7423,16 +7438,16 @@ RealClient::prepare_session_range_read_requests(
 
         requests.push_back(SessionRangeReadRequest{
             keys[request_index], request_index, replica, session->second,
-            std::vector<void *>(buffers.begin(), buffers.end()),
-            std::vector<size_t>(sizes.begin(), sizes.end()),
-            std::vector<size_t>(offsets.begin(), offsets.end()),
-            transferred_bytes, session->second.lease_timeout});
+            buffers, sizes, offsets, transferred_bytes,
+            session->second.lease_timeout});
     }
+    // Repeated keys in this batch share the same snapshot. A fresh lease
+    // obtained by the retry applies only to that attempt.
+    for (size_t i : expired_indices) get_sessions_.erase(keys[i]);
     return requests;
 }
 
-RealClient::SessionRangeReadPlan
-RealClient::classify_session_range_read_requests(
+void RealClient::execute_session_range_reads(
     std::vector<SessionRangeReadRequest> requests, std::vector<int> &results) {
     SessionRangeReadPlan read_plan;
     for (auto &request : requests) {
@@ -7449,7 +7464,11 @@ RealClient::classify_session_range_read_requests(
                 static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
         }
     }
-    return read_plan;
+    execute_session_memory_range_reads(read_plan.memory_requests, results);
+    execute_session_dfs_range_reads(read_plan.dfs_requests, results);
+    execute_session_local_disk_range_reads(read_plan.local_disk_requests,
+                                           results);
+    execute_session_disk_range_reads(read_plan.disk_requests, results);
 }
 
 void RealClient::execute_session_memory_range_reads(
@@ -7995,7 +8014,12 @@ void RealClient::mark_get_session_lease_expired_locked(
     const SessionRangeReadRequest &request, std::vector<int> &results) {
     results[request.result_index] =
         static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-    get_sessions_.erase(request.object_key);
+    // A retry or concurrent session start may already have a different lease.
+    auto it = get_sessions_.find(request.object_key);
+    if (it != get_sessions_.end() &&
+        it->second.lease_timeout == request.lease_deadline) {
+        get_sessions_.erase(it);
+    }
 }
 
 void RealClient::fail_file_backed_requests_for_key(
@@ -8005,6 +8029,77 @@ void RealClient::fail_file_backed_requests_for_key(
         if (request.object_key == object_key) {
             results[request.result_index] = static_cast<int>(toInt(error));
         }
+    }
+}
+
+void RealClient::read_packed_ranges_with_fallback(
+    const std::vector<SessionRangeReadRequest> &requests,
+    std::vector<int> &results) {
+    // The session already did the primary BatchQuery. Pass its snapshot to
+    // the ordinary read policy; it can replace a suspect primary even on the
+    // first attempt. No session lock is held during queries or transfers.
+    std::vector<std::string> keys;
+    std::vector<tl::expected<QueryResult, ErrorCode>> cached;
+    keys.reserve(requests.size());
+    cached.reserve(requests.size());
+    for (const auto &request : requests) {
+        keys.push_back(request.object_key);
+        cached.emplace_back(request.cached_query_result);
+    }
+    const auto local = client_->GetLocalEndpoints();
+    auto read = [&](const std::vector<size_t> &indices,
+                    const std::vector<tl::expected<QueryResult, ErrorCode>>
+                        &queries) {
+        std::vector<int> status(indices.size(),
+                                toInt(ErrorCode::INVALID_REPLICA));
+        std::vector<SessionRangeReadRequest> batch;
+        batch.reserve(indices.size());
+        for (size_t i = 0; i < indices.size(); ++i) {
+            const auto &src = requests[indices[i]];
+            const auto &q = queries[i];
+            if (!q) {
+                status[i] = toInt(q.error());
+                continue;
+            }
+            if (q->IsLeaseExpired()) {
+                status[i] = toInt(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            const auto *replica = SelectSessionReplica(q->replicas, local);
+            // The original range bounds are valid only for the same object.
+            if (!replica || calculate_total_size(*replica) !=
+                                calculate_total_size(src.selected_replica)) {
+                continue;
+            }
+            if (src.cached_query_result.object_checksum && q->object_checksum &&
+                src.cached_query_result.object_checksum != q->object_checksum) {
+                status[i] = toInt(ErrorCode::CHECKSUM_MISMATCH);
+                continue;
+            }
+            batch.push_back(
+                {src.object_key, i, *replica, FilterQueryResult(*q, *replica),
+                 src.destination_buffers, src.range_sizes, src.source_offsets,
+                 src.transferred_bytes, q->lease_timeout});
+        }
+        execute_session_range_reads(std::move(batch), status);
+        std::vector<tl::expected<int64_t, ErrorCode>> out;
+        out.reserve(status.size());
+        for (size_t i = 0; i < status.size(); ++i) {
+            if (status[i] < 0) {
+                out.emplace_back(tl::unexpected(fromInt(status[i])));
+            } else if (static_cast<size_t>(status[i]) !=
+                       requests[indices[i]].transferred_bytes) {
+                out.emplace_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
+            } else {
+                out.emplace_back(status[i]);
+            }
+        }
+        return out;
+    };
+    const auto completed =
+        ReadWithBackupFallback(keys, std::move(cached), read);
+    for (size_t i = 0; i < completed.size(); ++i) {
+        results[requests[i].result_index] = to_py_ret(completed[i]);
     }
 }
 
@@ -8020,16 +8115,24 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         return results;
     }
 
+    const auto start = std::chrono::steady_clock::now();
+    // Ordinary sessions may span multiple calls on mutable keys. Keep their
+    // original snapshot semantics, even if fallback is enabled for packed KV.
+    const bool fallback =
+        BackupReadFallbackEnabled() && !keys.empty() &&
+        std::all_of(keys.begin(), keys.end(), [](const auto &key) {
+            return !route::PackedPageHead(key).empty();
+        });
     auto requests = prepare_session_range_read_requests(
-        keys, all_buffers, all_sizes, all_src_offsets, results);
-    auto read_plan =
-        classify_session_range_read_requests(std::move(requests), results);
-
-    execute_session_memory_range_reads(read_plan.memory_requests, results);
-    execute_session_dfs_range_reads(read_plan.dfs_requests, results);
-    execute_session_local_disk_range_reads(read_plan.local_disk_requests,
-                                           results);
-    execute_session_disk_range_reads(read_plan.disk_requests, results);
+        keys, all_buffers, all_sizes, all_src_offsets, results, fallback);
+    if (fallback && !requests.empty()) {
+        read_packed_ranges_with_fallback(requests, results);
+    } else {
+        execute_session_range_reads(std::move(requests), results);
+    }
+    client_->ObserveTransferOperation(
+        TransferOperationKind::kRead, "batch_get_into_multi_buffer_ranges",
+        sum_positive_results(results), elapsed_us_since(start));
     return results;
 }
 

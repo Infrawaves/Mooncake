@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -25,6 +26,33 @@
 #include <vector>
 
 namespace mooncake::test {
+
+class ScopedPackedPagesMode {
+   public:
+    explicit ScopedPackedPagesMode(bool enabled = true,
+                                   const char* width = nullptr) {
+        if (const char* old = std::getenv(kName)) previous_ = old;
+        if (const char* old = std::getenv(kWidth)) previous_width_ = old;
+        EXPECT_EQ(enabled ? setenv(kName, "1", 1) : unsetenv(kName), 0);
+        EXPECT_EQ(width ? setenv(kWidth, width, 1) : unsetenv(kWidth), 0);
+    }
+    ~ScopedPackedPagesMode() {
+        EXPECT_EQ(
+            previous_ ? setenv(kName, previous_->c_str(), 1) : unsetenv(kName),
+            0);
+        EXPECT_EQ(previous_width_ ? setenv(kWidth, previous_width_->c_str(), 1)
+                                  : unsetenv(kWidth),
+                  0);
+    }
+    ScopedPackedPagesMode(const ScopedPackedPagesMode&) = delete;
+    ScopedPackedPagesMode& operator=(const ScopedPackedPagesMode&) = delete;
+
+   private:
+    static constexpr const char* kName = "MC_STORE_PACKED_PAGES";
+    static constexpr const char* kWidth = "MC_STORE_PACKED_PAGE_WIDTH";
+    std::optional<std::string> previous_;
+    std::optional<std::string> previous_width_;
+};
 
 std::vector<ObjectMeta> MakeObjectMetas(const std::vector<std::string>& keys) {
     std::vector<ObjectMeta> object_metas;

@@ -35,6 +35,7 @@
 #include "config/dfs_enablement_config.h"
 #include "config/master_metadata_config.h"
 #include "environ.h"
+#include "environment_variables.h"
 #include "segment.h"
 #include "segment/region_driver.h"
 // nof_runtime.h is compiled unconditionally (returns a null initiator in
@@ -56,6 +57,7 @@
 #include "kv_event/kv_event_config.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
+#include "metadata/packed_page_index.h"
 #include "eviction/evictor.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
@@ -63,6 +65,21 @@
 namespace mooncake {
 
 namespace {
+
+size_t ConfiguredPackedPageWidth() {
+    using Vars = MasterMetadataEnvironmentVariables;
+    if (!Environ::ReadOr(Vars::MC_STORE_PACKED_PAGES, false)) return 0;
+    const auto value = Environ::Read(Vars::MC_STORE_PACKED_PAGE_WIDTH);
+    if (!value) return route::kDefaultPackedPageWidth;
+    const auto width = route::ParsePackedPageWidth(*value);
+    if (!width) {
+        throw std::invalid_argument(
+            "MC_STORE_PACKED_PAGE_WIDTH must be a decimal integer in [" +
+            std::to_string(route::kMinPackedPageWidth) + ", " +
+            std::to_string(route::kMaxPackedPageWidth) + "]");
+    }
+    return width;
+}
 
 uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
     if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
@@ -514,7 +531,8 @@ SsdBackupCoordinator::Config MasterService::SsdBackupConfigFor(
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : graceful_unmount_scheduler_(
+    : packed_page_width_(ConfiguredPackedPageWidth()),
+      graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =
                   this->UnmountSegment(record.segment_id, record.client_id);
@@ -607,6 +625,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // startup configuration.
     http_metadata_prefix_ =
         MasterMetadataConfig::FromEnvironment().HttpMetadataPrefix();
+    if (packed_page_width_) {
+        LOG(INFO) << "MC_STORE_PACKED_PAGES enabled: accepting only sglp"
+                  << packed_page_width_ << "v1 objects";
+    }
     if (allocation_strategy_type_ == AllocationStrategyType::LOCAL_FIRST) {
         LOG(INFO) << "Local-first allocation strategy enabled";
     }
@@ -3115,6 +3137,11 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 #endif
 }
 
+bool MasterService::AcceptsObjectKey(std::string_view key) const {
+    if (!packed_page_width_) return route::PackedPageWidthToken(key).empty();
+    return !route::PackedPageHead(key, packed_page_width_).empty();
+}
+
 auto MasterService::ExistKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
     return ExistKeyImpl(key, tenant_id, /*grant_lease=*/true);
@@ -3128,6 +3155,9 @@ auto MasterService::ProbeKey(const std::string& key, const TenantId& tenant_id)
 auto MasterService::ExistKeyImpl(const std::string& key,
                                  const TenantId& tenant_id, bool grant_lease)
     -> tl::expected<bool, ErrorCode> {
+    if (!AcceptsObjectKey(key)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRO accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
@@ -3217,6 +3247,38 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     return results;
 }
 
+std::vector<std::string> MasterService::BatchProbePackedPages(
+    const std::vector<std::string>& keys, const TenantId& tenant_id) {
+    if (!packed_page_width_ || keys.empty() || !tenant_id.IsValid() ||
+        std::any_of(keys.begin(), keys.end(), [this](const auto& key) {
+            return !AcceptsObjectKey(key);
+        })) {
+        return {};
+    }
+    std::shared_lock lock(master_state_mutex_);
+    const auto* ns = namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
+    if (ns == nullptr) return {"0"};
+    auto try_lease = [&](const std::string& key) {
+        auto guard = ns->objects.Read(key);
+        return guard && guard->metadata().IsValid() &&
+               ReadExistence(guard->metadata(), /*grant_lease=*/true);
+    };
+
+    // Do not assume a deeper hit implies its ancestors survived eviction.
+    // Release the guard on each key before walking the head index or taking
+    // another slot. A candidate may have disappeared since the snapshot.
+    size_t exact = 0;
+    while (exact < keys.size() && try_lease(keys[exact])) ++exact;
+    std::vector<std::string> result{std::to_string(exact)};
+    if (exact < keys.size()) {
+        // The search stops at the first successful lease, so only the
+        // returned branch is protected across the probe-to-GET interval.
+        auto best = ns->objects.BestReadablePackedPage(keys[exact], try_lease);
+        if (best) result.push_back(std::move(*best));
+    }
+    return result;
+}
+
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
     const std::vector<std::string>& keys, const TenantId& tenant_id,
     bool grant_lease, bool refresh_disk) {
@@ -3228,6 +3290,10 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
+        if (!AcceptsObjectKey(keys[i])) {
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
         MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
         if (!accessor.Exists()) {
             VLOG(1) << "key=" << keys[i] << ", tenant_id=" << normalized_tenant
@@ -3762,6 +3828,9 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
     std::vector<PreparedObject>& objects,
     std::vector<std::pair<TenantId, route::ObjectRef>>& installed) {
     for (const auto& object : objects) {
+        if (!AcceptsObjectKey(object.user_key)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
         if (MetadataAccessorRO(this, {object.tenant_id, object.user_key})
                 .IsPublished()) {
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
@@ -4914,6 +4983,9 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
 auto MasterService::GetReplicaList(const std::string& key,
                                    const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
+    if (!AcceptsObjectKey(key)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
 
@@ -5110,6 +5182,10 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
         MasterMetricManager::instance().inc_total_get_nums();
+        if (!AcceptsObjectKey(keys[i])) {
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
         MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
         if (!accessor.Exists()) {
             VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
@@ -5457,7 +5533,7 @@ auto MasterService::PrepareWriteStart(
     std::string_view action) -> tl::expected<WriteStartPlan, ErrorCode> {
     if ((config.replica_num == 0 && config.nof_replica_num == 0 &&
          config.dfs_replica_num == 0) ||
-        key.empty() || slice_length == 0) {
+        key.empty() || !AcceptsObjectKey(key) || slice_length == 0) {
         LOG(ERROR) << "key=" << key << ", replica_num=" << config.replica_num
                    << ", nof_replica_num=" << config.nof_replica_num
                    << ", dfs_replica_num=" << config.dfs_replica_num
@@ -5910,6 +5986,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
                                                 Replica& replica)
     -> tl::expected<bool, ErrorCode> {
     assert(tenant_id.IsValid());
+    if (!AcceptsObjectKey(key)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // Held for the whole request, so the policy's control plane cannot revoke
     // the tenant between the admission and the write.

@@ -41,10 +41,12 @@ class Namespace final : private route::RouteObserver {
     // namespace uses the sharded lease bucket index.
     explicit Namespace(TenantId id = {}, NamespacePolicy* policy = nullptr,
                        std::unique_ptr<PolicyAttachment> attachment = nullptr,
-                       std::unique_ptr<EvictionIndex> eviction_index = nullptr)
+                       std::unique_ptr<EvictionIndex> eviction_index = nullptr,
+                       bool enable_packed_pages = false)
         // The route is built first, so it reads the index before it moves.
-        : objects(this, eviction_index != nullptr &&
-                            eviction_index->observes_reads()),
+        : objects(this,
+                  eviction_index != nullptr && eviction_index->observes_reads(),
+                  enable_packed_pages),
           id_(std::move(id)),
           policy_(policy),
           attachment_(std::move(attachment)),

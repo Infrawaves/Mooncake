@@ -238,6 +238,22 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchProbeKey(
         });
 }
 
+tl::expected<std::vector<std::string>, ErrorCode>
+WrappedMasterService::BatchProbePackedPages(
+    const std::vector<std::string>& keys, const std::string& tenant_id) {
+    return WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& tenant)
+            -> tl::expected<std::vector<std::string>, ErrorCode> {
+            auto result = master_service_.BatchProbePackedPages(keys, tenant);
+            if (result.empty()) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            return result;
+        });
+}
+
 tl::expected<
     std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
     ErrorCode>
@@ -2207,6 +2223,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetStorageConfig,
         &WrappedMasterService::BatchExistKey,
         &WrappedMasterService::BatchProbeKey,
+        &WrappedMasterService::BatchProbePackedPages,
         &WrappedMasterService::MountLocalDiskSegment,
         &WrappedMasterService::UnmountLocalDiskSegment,
         &WrappedMasterService::OffloadObjectHeartbeat,

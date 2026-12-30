@@ -43,6 +43,11 @@ struct RpcNameTraits<&WrappedMasterService::BatchProbeKey> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchProbePackedPages> {
+    static constexpr const char* value = "BatchProbePackedPages";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::GetReplicaList> {
     static constexpr const char* value = "GetReplicaList";
 };
@@ -675,6 +680,13 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
         object_keys.size(), policy, object_keys, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " keys");
     return result;
+}
+
+tl::expected<std::vector<std::string>, ErrorCode>
+MasterClient::BatchProbePackedPages(const std::vector<std::string>& keys) {
+    // One variable-length response for the whole prefix, including on a miss.
+    return invoke_rpc<&WrappedMasterService::BatchProbePackedPages,
+                      std::vector<std::string>>(keys, tenant_id_.value());
 }
 
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>

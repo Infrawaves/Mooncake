@@ -207,7 +207,7 @@ class TransferEngine {
         ScatterTransferOperation& operator=(
             ScatterTransferOperation&&) noexcept;
 
-        // Destruction waits for physical completion before releasing state.
+        // Destruction waits for the operation to finish, as wait() does.
         ~ScatterTransferOperation();
 
         ScatterTransferOperation(const ScatterTransferOperation&) = delete;
@@ -217,6 +217,10 @@ class TransferEngine {
         // Single-consumer operation: do not wait concurrently or from a
         // fragment completion callback.
         Status wait();
+
+        // A failed wait can leave transport work holding the buffers. Do not
+        // retry into them until the transport is known to have stopped.
+        bool mayBeInFlight() const;
 
         // A wait timeout does not cancel the transfer. Keep this operation and
         // its CPU/GPU buffers alive until a later wait reaches completion.

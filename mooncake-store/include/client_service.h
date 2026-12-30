@@ -594,6 +594,11 @@ class Client {
         const std::vector<std::string>& keys,
         const GrantLeasePolicy& policy = {});
 
+    // Return the exact prefix length and at most one longest readable
+    // branch at the first miss. Both the prefix and that branch are leased.
+    tl::expected<std::vector<std::string>, ErrorCode> BatchProbePackedPages(
+        const std::vector<std::string>& keys);
+
     /**
      * @brief Create a copy task to copy an object's replicas to target segments
      * @param key Object key

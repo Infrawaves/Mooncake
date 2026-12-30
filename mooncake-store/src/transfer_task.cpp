@@ -1445,6 +1445,8 @@ class StoreScatterTransferOperation::Impl {
     }
 
     void forceCleanup() {
+        // A cancelled scatter may still be writing the caller's buffers.
+        NoteUnquiescedTransferFailure();
         failPending(Status::Socket("TENT scatter transfer cleanup timed out"));
         if (batch_id_ != 0) tent_engine_->freeBatch(batch_id_);
         batch_id_ = 0;
@@ -1572,6 +1574,7 @@ class StoreScatterTransferOperation::Impl {
         }
         auto status = tent_engine_->submitTransfer(batch_id_, tent_requests_);
         if (!status.ok()) {
+            NoteUnquiescedTransferFailure();  // Partial submission is possible.
             failPending(Status::Context(status.ToString()));
             tent_engine_->freeBatch(batch_id_);
             batch_id_ = 0;
@@ -1592,6 +1595,7 @@ class StoreScatterTransferOperation::Impl {
                 requestAbort(Status::Context(status.ToString()));
                 if (!abort_requested_ ||
                     std::chrono::steady_clock::now() >= abort_deadline_) {
+                    NoteUnquiescedTransferFailure();
                     complete(index, Status::Context(status.ToString()));
                     assert(remaining_ > 0);
                     --remaining_;
@@ -1600,6 +1604,7 @@ class StoreScatterTransferOperation::Impl {
             } else {
                 auto state = ToClassicTransferStatus(transfer_status.s);
                 if (!state) {
+                    NoteUnquiescedTransferFailure();
                     complete(
                         index,
                         Status::Socket("unknown TENT scatter transfer status"));
@@ -1607,6 +1612,9 @@ class StoreScatterTransferOperation::Impl {
                     continue;
                 }
                 if (*state == TransferStatusEnum::WAITING) continue;
+                if (*state == TransferStatusEnum::TIMEOUT) {
+                    NoteUnquiescedTransferFailure();
+                }
                 complete(index, *state == TransferStatusEnum::COMPLETED
                                     ? Status::OK()
                                     : Status::Socket(

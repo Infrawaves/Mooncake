@@ -242,6 +242,9 @@ struct StoreClusterIdentityEnvironmentVariables {
 
 struct MasterMetadataEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_METADATA_CLUSTER_ID);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_PACKED_PAGES);
+    // Use the same canonical decimal spelling as the physical object name.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_PACKED_PAGE_WIDTH);
 };
 
 struct TransferSubmitterEnvironmentVariables {

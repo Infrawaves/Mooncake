@@ -261,6 +261,12 @@ class MasterService {
         const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const TenantId& tenant_id);
 
+    // Lease the consecutive exact hits and return their count in result[0].
+    // At the first miss, also lease and return at most one physical key
+    // with the longest readable prefix. Empty means invalid input.
+    std::vector<std::string> BatchProbePackedPages(
+        const std::vector<std::string>& keys, const TenantId& tenant_id);
+
     /**
      * @brief Fetch all keys for a single tenant.
      * @return ErrorCode::OK if exists
@@ -1362,13 +1368,19 @@ class MasterService {
     // the namespaces so that it outlives them.
     NamespacePolicy* policy_ = nullptr;
 
+    // Zero selects ordinary keys. A packed master accepts a single width.
+    const size_t packed_page_width_;
+    bool AcceptsObjectKey(std::string_view key) const;
+
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable).
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id));
+                               : policy_->OnNamespaceCreated(tenant_id),
+            /*eviction_index=*/nullptr,
+            /*enable_packed_pages=*/packed_page_width_ != 0);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,

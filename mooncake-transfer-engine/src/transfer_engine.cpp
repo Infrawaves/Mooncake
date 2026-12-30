@@ -1362,6 +1362,8 @@ class TransferEngine::ScatterTransferOperation::Impl {
 
     ~Impl() { wait(); }
 
+    bool mayBeInFlight() const { return !completed_ || may_be_in_flight_; }
+
     Status wait() {
         while (!completed_) {
             poll();
@@ -1582,6 +1584,7 @@ class TransferEngine::ScatterTransferOperation::Impl {
             remember(free_status);
             return false;
         }
+        if (free_status.IsBatchCleanupDeferred()) may_be_in_flight_ = true;
         batch_id_ = INVALID_BATCH_ID;
         finish();
         return true;
@@ -1652,9 +1655,16 @@ class TransferEngine::ScatterTransferOperation::Impl {
                 }
                 if (*segment_handle ==
                     static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT)) {
-                    complete(range_index, fragment_index,
-                             Status::InvalidArgument(
-                                 "failed to open scatter transfer segment"));
+                    // Classic openSegment returns the same sentinel for a
+                    // slash-only name and an unavailable remote descriptor.
+                    const auto status =
+                        range.remote_segment.find_first_not_of('/') ==
+                                std::string::npos
+                            ? Status::InvalidArgument(
+                                  "empty scatter transfer segment")
+                            : Status::Endpoint(
+                                  "failed to open scatter transfer segment");
+                    complete(range_index, fragment_index, status);
                     continue;
                 }
 
@@ -1834,7 +1844,12 @@ class TransferEngine::ScatterTransferOperation::Impl {
                     if (finishDrainedLegacyFailure(fragment_status)) return;
                     continue;
                 }
+                // TENT can publish TIMEOUT before the RDMA completion arrives.
+                may_be_in_flight_ = true;
             } else {
+                // Only FAILED confirms a terminal error here.
+                if (status.s != TransferStatusEnum::FAILED)
+                    may_be_in_flight_ = true;
                 fragment_status =
                     Status::Socket("scatter transfer fragment failed");
             }
@@ -1847,8 +1862,10 @@ class TransferEngine::ScatterTransferOperation::Impl {
 
         if (remaining_ != 0) return;
         auto free_status = freeBatch(batch_id_);
-        if (!free_status.ok() && !free_status.IsBatchCleanupDeferred())
-            remember(free_status);
+        if (!free_status.ok()) {
+            may_be_in_flight_ = true;
+            if (!free_status.IsBatchCleanupDeferred()) remember(free_status);
+        }
         batch_id_ = INVALID_BATCH_ID;
         finish();
     }
@@ -1870,6 +1887,7 @@ class TransferEngine::ScatterTransferOperation::Impl {
     // A failed submit with zero slices is unpublished because the Transport
     // contract forbids publishing slices after submitTransferTask() returns.
     bool legacy_submit_failed_ = false;
+    bool may_be_in_flight_ = false;
     bool completed_ = false;
 };
 
@@ -1890,6 +1908,10 @@ Status TransferEngine::ScatterTransferOperation::wait() {
     return impl_
                ? impl_->wait()
                : Status::InvalidArgument("invalid scatter transfer operation");
+}
+
+bool TransferEngine::ScatterTransferOperation::mayBeInFlight() const {
+    return impl_ && impl_->mayBeInFlight();
 }
 
 Status TransferEngine::ScatterTransferOperation::waitFor(

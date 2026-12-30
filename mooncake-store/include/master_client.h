@@ -161,6 +161,9 @@ class MasterClient {
         const std::vector<std::string>& object_keys,
         const GrantLeasePolicy& policy = {});
 
+    [[nodiscard]] tl::expected<std::vector<std::string>, ErrorCode>
+    BatchProbePackedPages(const std::vector<std::string>& keys);
+
     /**
      * @brief Calculate Store-observed cache reuse metrics
      * @param object_keys None

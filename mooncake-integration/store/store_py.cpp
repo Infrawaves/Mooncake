@@ -2729,6 +2729,22 @@ PYBIND11_MODULE(_store, m) {
             "RefreshDisk leases every readable hit and requests a best-effort "
             "primary SSD LRU refresh; candidate_size is ignored.")
         .def(
+            "batch_probe_packed_pages",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys) {
+                auto client = self.get_real_client();
+                if (!client) {
+                    return std::vector<std::string>{};
+                }
+                py::gil_scoped_release release;
+                return client->batchProbePackedPages(keys);
+            },
+            py::arg("keys"),
+            "Return the decimal count of consecutive exact hits followed by "
+            "at most one physical key with the longest readable prefix at "
+            "the first miss. Lease the exact hits and the returned branch. "
+            "Returns [] on error or without a real client.")
+        .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
                 int rc = self.store_ ? self.store_->tearDownAll() : 0;
