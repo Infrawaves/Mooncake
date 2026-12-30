@@ -63,6 +63,7 @@
 #include "common/transparent_string_hash.h"
 #include "metadata/group_index.h"
 #include "metadata/object_state.h"
+#include "metadata/packed_page_index.h"
 #include "mutex.h"
 #include "object_metadata.h"
 
@@ -428,9 +429,13 @@ class ObjectRoute {
     // `observer`, when set, outlives the route; it hears of read releases
     // only when `report_reads` is set.
     explicit ObjectRoute(RouteObserver* observer = nullptr,
-                         bool report_reads = false)
+                         bool report_reads = false,
+                         bool enable_packed_pages = false)
         : observer_(observer),
-          report_reads_(observer != nullptr && report_reads) {}
+          report_reads_(observer != nullptr && report_reads),
+          packed_pages_(enable_packed_pages
+                            ? std::make_unique<PackedPageIndex>()
+                            : nullptr) {}
     ObjectRoute(const ObjectRoute&) = delete;
     ObjectRoute& operator=(const ObjectRoute&) = delete;
 
@@ -515,6 +520,14 @@ class ObjectRoute {
         return groups_.Members(group_id);
     }
 
+    template <class Readable>
+    [[nodiscard]] std::optional<std::string> BestReadablePackedPage(
+        std::string_view key, Readable&& readable) const {
+        if (!packed_pages_) return std::nullopt;
+        return packed_pages_->BestReadable(key,
+                                           std::forward<Readable>(readable));
+    }
+
     // Rebuilds group membership and the group leases from object metadata,
     // for the snapshot and standby restore paths. The first pass takes the
     // latest restored deadline per group, so a grouped object is not left on a
@@ -571,6 +584,8 @@ class ObjectRoute {
     mutable std::array<Stripe, kStripeCount> stripes_;
     // Group membership and the one shared Lease per group.
     GroupIndex groups_;
+    // Fixed before publication. Ordinary namespaces need no index stripes.
+    const std::unique_ptr<PackedPageIndex> packed_pages_;
 };
 
 // --- Guard ------------------------------------------------------------------
@@ -872,11 +887,14 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
         SpinLocker locker(&metadata.lock);
         metadata.lease_ = std::move(lease);
     }
+    // Normal puts and restored publications both pass through this point.
+    if (packed_pages_) packed_pages_->Add(slot.key());
     object_count_.fetch_add(1, std::memory_order_relaxed);
     return generation;
 }
 
 inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
+    if (packed_pages_) packed_pages_->Remove(slot.key());
     const std::string& group_id = slot.record_->metadata.group_id;
     if (!group_id.empty()) {
         (void)groups_.RemoveMember(group_id, slot.key());

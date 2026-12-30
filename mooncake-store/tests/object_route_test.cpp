@@ -219,6 +219,142 @@ TEST(ObjectRouteTest, PublishAfterTearDownOnTheSameGuardReplacesTheObject) {
     EXPECT_TRUE(route.Read(ObjectRef{"k1", second}).has_value());
 }
 
+std::string PackedKey(size_t width, std::string_view pages, char layout = 'a') {
+    auto key = "sglp" + std::to_string(width) + "v1:" + std::string(64, layout);
+    for (char page : pages) key += ":" + std::string(64, page);
+    return key;
+}
+
+TEST(ObjectRouteTest, OrdinaryRouteSkipsPackedIndex) {
+    ObjectRoute route;
+    const auto key = PackedKey(4, "bc");
+    ASSERT_NE(PublishObject(route, key), 0u);
+    EXPECT_TRUE(route.Contains(key));
+    EXPECT_FALSE(route.BestReadablePackedPage(
+        PackedKey(4, "b"), [](const std::string&) { return true; }));
+    EXPECT_TRUE(TearDownKey(route, key));
+}
+
+TEST(ObjectRouteTest, PackedHeadMembershipFollowsPhysicalSlotLifetime) {
+    ObjectRoute route(nullptr, false, /*enable_packed_pages=*/true);
+    const auto head = PackedKey(4, "b");
+    const auto longer = PackedKey(4, "bc");
+    const auto query = PackedKey(4, "bcd");
+    const auto readable = [&](const std::string& key) {
+        return route.Contains(key);
+    };
+    const auto best = [&] {
+        return route.BestReadablePackedPage(query, readable);
+    };
+    ASSERT_NE(PublishObject(route, head + ":not-a-page"), 0u);
+    ASSERT_NE(PublishObject(route, PackedKey(4, "bcd", 'f')), 0u);
+    ASSERT_NE(PublishObject(route, PackedKey(3, "bcd")), 0u);
+    EXPECT_FALSE(best());
+    ASSERT_NE(PublishObject(route, head), 0u);
+    EXPECT_EQ(best(), head);
+    ASSERT_NE(PublishObject(route, longer), 0u);
+    const auto snapshot = best();
+    ASSERT_TRUE(TearDownKey(route, head));
+    EXPECT_EQ(route.BestReadablePackedPage(head, readable), longer);
+    EXPECT_FALSE(route.BestReadablePackedPage(query.substr(0, query.size() - 1),
+                                              readable));
+    {
+        auto guard = route.WriteKey(longer);
+        guard.TearDown();
+        test::PublishEnvelope(guard);
+    }
+    EXPECT_EQ(best(), longer);
+    ASSERT_TRUE(TearDownKey(route, longer));
+    EXPECT_FALSE(best());
+    EXPECT_EQ(snapshot, longer);
+}
+
+TEST(ObjectRouteTest, PackedLookupExpandsPastUnreadableNeighborsOnEitherSide) {
+    for (size_t width = 2; width <= 32; ++width) {
+        SCOPED_TRACE(width);
+        const auto prefix = PackedKey(width, std::string(width - 1, '8'));
+        const auto query = prefix + ":" + std::string(64, '8');
+        for (bool left : {false, true}) {
+            SCOPED_TRACE(left);
+            ObjectRoute route(nullptr, false, /*enable_packed_pages=*/true);
+            auto unreadable = query;
+            unreadable.back() = left ? '7' : '9';
+            const auto best =
+                left ? prefix : prefix + ":" + std::string(64, 'a');
+            ASSERT_NE(PublishObject(route, unreadable), 0u);
+            ASSERT_NE(PublishObject(route, best), 0u);
+            // Sharing 63 of a digest's 64 digits adds no matching page.
+            for (char digit : std::string("0123cdef")) {
+                auto shorter = prefix;
+                shorter.back() = digit;
+                ASSERT_NE(PublishObject(route, shorter), 0u);
+            }
+            size_t checks = 0;
+            auto found = route.BestReadablePackedPage(
+                query, [&](const std::string& key) {
+                    ++checks;
+                    return key != unreadable && route.Contains(key);
+                });
+            EXPECT_EQ(found, best);
+            EXPECT_LE(checks, 3u);  // At most one readable neighbor per side.
+        }
+    }
+}
+
+TEST(ObjectRouteTest, PackedLookupReleasesIndexBeforeCheckingTheSlot) {
+    ObjectRoute route(nullptr, false, /*enable_packed_pages=*/true);
+    const auto head = PackedKey(4, "1");
+    const auto branch = PackedKey(4, "12");
+    ASSERT_NE(PublishObject(route, head), 0u);
+    ASSERT_NE(PublishObject(route, branch), 0u);
+    std::future<bool> removed;
+    auto found = route.BestReadablePackedPage(
+        PackedKey(4, "123"), [&](const std::string& key) {
+            if (key == branch && !removed.valid()) {
+                removed = std::async(std::launch::async, [&] {
+                    return TearDownKey(route, branch);
+                });
+                // A writer needs the same index stripe. Bound the wait so a
+                // lock-order regression fails the test instead of hanging it.
+                if (removed.wait_for(std::chrono::seconds(5)) !=
+                    std::future_status::ready) {
+                    ADD_FAILURE() << "packed index locked during callback";
+                    return false;
+                }
+            }
+            return route.Contains(key);
+        });
+    ASSERT_TRUE(removed.valid());
+    EXPECT_TRUE(removed.get());
+    EXPECT_EQ(found, head);
+}
+
+TEST(ObjectRouteTest, PackedPageLookupSurvivesConcurrentBranchChurn) {
+    ObjectRoute route(nullptr, false, /*enable_packed_pages=*/true);
+    const auto head = PackedKey(4, "1");
+    const auto branch = PackedKey(4, "12");
+    const auto query = PackedKey(4, "123");
+    const auto readable = [&](const std::string& key) {
+        return route.Contains(key);
+    };
+    ASSERT_NE(PublishObject(route, head), 0u);
+    std::atomic<bool> start{false};
+    std::thread writer([&] {
+        while (!start.load()) std::this_thread::yield();
+        for (int i = 0; i < 512; ++i) {
+            ASSERT_NE(PublishObject(route, branch), 0u);
+            ASSERT_TRUE(TearDownKey(route, branch));
+        }
+    });
+    start.store(true);
+    for (int i = 0; i < 512; ++i) {
+        auto found = route.BestReadablePackedPage(query, readable);
+        EXPECT_TRUE(found == head || found == branch);
+    }
+    writer.join();
+    EXPECT_EQ(route.BestReadablePackedPage(query, readable), head);
+}
+
 // --- Groups and leases -------------------------------------------------------
 
 TEST(ObjectRouteTest, PublishJoinsTheGroupOnItsSharedLease) {

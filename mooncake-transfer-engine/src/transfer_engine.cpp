@@ -1652,9 +1652,16 @@ class TransferEngine::ScatterTransferOperation::Impl {
                 }
                 if (*segment_handle ==
                     static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT)) {
-                    complete(range_index, fragment_index,
-                             Status::InvalidArgument(
-                                 "failed to open scatter transfer segment"));
+                    // Classic openSegment returns the same sentinel for a
+                    // slash-only name and an unavailable remote descriptor.
+                    const auto status =
+                        range.remote_segment.find_first_not_of('/') ==
+                                std::string::npos
+                            ? Status::InvalidArgument(
+                                  "empty scatter transfer segment")
+                            : Status::Endpoint(
+                                  "failed to open scatter transfer segment");
+                    complete(range_index, fragment_index, status);
                     continue;
                 }
 

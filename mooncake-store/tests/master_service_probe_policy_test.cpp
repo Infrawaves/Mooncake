@@ -1,11 +1,13 @@
 #include "master_service_test_fixture.h"
 #include "rpc_service.h"
 
+#include <algorithm>
 #include <barrier>
 #include <cstdlib>
 #include <future>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
 namespace mooncake::test {
@@ -13,6 +15,13 @@ namespace mooncake::test {
 class BatchProbePolicyTest : public MasterServiceTest {
    protected:
     static constexpr GrantLeasePolicy kLastPair{ProbeLeaseMode::LastHitOnly, 2};
+
+    static std::string PackedKey(std::string_view pages, char layout = 'a',
+                                 const std::string& width = "4") {
+        std::string key = "sglp" + width + "v1:" + std::string(64, layout);
+        for (char page : pages) key += ":" + std::string(64, page);
+        return key;
+    }
 
     MasterServiceConfig RefreshConfig(size_t queue_limit = 50000) {
         MasterServiceConfig config;
@@ -69,6 +78,309 @@ class BatchProbePolicyTest : public MasterServiceTest {
         }
     }
 };
+
+TEST_F(BatchProbePolicyTest, PackedPagesModeRejectsIncompatibleKeys) {
+    const auto& tenant = TenantId::Default();
+    const auto packed = PackedKey("12", 'a', "2");
+    const std::string plain = "regular_key";
+    const auto expect_invalid = [](const auto& result) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    };
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        ScopedPackedPagesMode mode(enabled);
+        MasterService service(RefreshConfig());
+        const auto ctx = PrepareSimpleSegment(service);
+        ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+        const auto& allowed = enabled ? packed : plain;
+        ExpectResults(service.BatchExistKey({allowed}, tenant), {false});
+        if (!enabled) {
+            EXPECT_TRUE(
+                service.BatchProbePackedPages({packed}, tenant).empty());
+        }
+        for (const auto& key :
+             {enabled ? plain : packed, PackedKey("123", 'a', "2"),
+              PackedKey("0", 'A', "2"), PackedKey("1", 'a', "3"),
+              PackedKey("1")}) {
+            SCOPED_TRACE(key);
+            expect_invalid(service.PutStart(ctx.client_id, key, tenant, 1024,
+                                            {.replica_num = 1}));
+            expect_invalid(service.UpsertStart(ctx.client_id, key, tenant, 1024,
+                                               {.replica_num = 1}));
+            Replica replica(ctx.client_id, 1024, "disk-endpoint",
+                            ReplicaStatus::COMPLETE);
+            expect_invalid(
+                service.AddReplica(ctx.client_id, key, tenant, replica));
+            expect_invalid(service.ExistKey(key, tenant));
+            expect_invalid(service.ProbeKey(key, tenant));
+            expect_invalid(service.GetReplicaList(key, tenant));
+            const auto get = service.BatchGetReplicaList({key}, tenant);
+            ASSERT_EQ(get.size(), 1u);
+            expect_invalid(get.front());
+            const auto batch = service.BatchExistKey({key}, tenant);
+            ASSERT_EQ(batch.size(), 1u);
+            expect_invalid(batch.front());
+        }
+    }
+}
+
+TEST_F(BatchProbePolicyTest, PackedPageWidthBindsFullObjectsAndShortTails) {
+    const auto& tenant = TenantId::Default();
+    for (const char* width : {"2", "3", "5", "8", "32"}) {
+        SCOPED_TRACE(width);
+        ScopedPackedPagesMode mode(true, width);
+        MasterService service(RefreshConfig());
+        const auto ctx = PrepareSimpleSegment(service);
+        const auto full =
+            PackedKey(std::string(std::stoul(width), '1'), 'b', width);
+        const auto tail = PackedKey("1", 'b', width);
+        const auto extra = full + ":" + std::string(64, '2');
+        const auto other = PackedKey("1", 'b');
+        EXPECT_EQ(route::PackedPageHead(full), tail);
+        EXPECT_TRUE(route::PackedPageHead(extra).empty());
+        EXPECT_TRUE(
+            service.BatchProbePackedPages({tail, other}, tenant).empty());
+        EXPECT_TRUE(service.BatchProbePackedPages({extra}, tenant).empty());
+        PutCompletedObject(service, ctx.client_id, full, {.replica_num = 1});
+        EXPECT_EQ(service.BatchProbePackedPages({tail}, tenant),
+                  (std::vector<std::string>{"0", full}));
+        ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+        AddDisk(service, ctx.client_id, tail);
+        EXPECT_EQ(service.BatchProbePackedPages({full, tail}, tenant),
+                  (std::vector<std::string>{"2"}));
+        EXPECT_TRUE(service.GetReplicaList(tail, tenant));
+    }
+}
+
+TEST_F(BatchProbePolicyTest,
+       PackedPageWidthRejectsInvalidValuesOnlyWhenEnabled) {
+    for (const char* bad : {"", "0", "1", "04", "+4", "-4", " 4", "4 ", "4x",
+                            "33", "128", "18446744073709551616"}) {
+        SCOPED_TRACE(bad);
+        ScopedPackedPagesMode mode(true, bad);
+        EXPECT_THROW({ MasterService service; }, std::invalid_argument);
+        EXPECT_TRUE(route::PackedPageHead(PackedKey("1", 'a', bad)).empty());
+    }
+    ScopedPackedPagesMode mode(false, "invalid");
+    MasterService service;
+    const auto& tenant = TenantId::Default();
+    ExpectResults(
+        service.BatchExistKey(
+            {"sglp", "sglp-client", "sglp8v2:", "sglp3v1", "sglpv1:"}, tenant),
+        {false, false, false, false, false});
+    for (const char* key :
+         {"sglp2v1:", "sglp04v1:x", "sglp32v1:", "sglp128v1:"}) {
+        auto result = service.ProbeKey(key, tenant);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST_F(BatchProbePolicyTest, PackedPagesLeaseOnlyExactPrefixAndChosenBranch) {
+    ScopedPackedPagesMode mode(true, "4");
+    MasterService service(RefreshConfig());
+    const auto ctx = PrepareSimpleSegment(service);
+    const auto& tenant = TenantId::Default();
+    const auto first = PackedKey("0123");
+    const auto tail = PackedKey("4");
+    const auto branch = PackedKey("4567");
+    const auto other = PackedKey("48");
+    const auto miss = PackedKey("4569");
+    const auto later = PackedKey("89ab");
+    const auto writing = PackedKey("456");
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    for (const auto& key : {first, tail, later, PackedKey("4", 'b')}) {
+        PutCompletedObject(service, ctx.client_id, key, {.replica_num = 1});
+    }
+    AddDisk(service, ctx.client_id, first);
+    AddDisk(service, ctx.client_id, branch);
+    AddDisk(service, ctx.client_id, other);
+    ASSERT_TRUE(service.PutStart(ctx.client_id, writing, tenant, 1024,
+                                 {.replica_num = 1}));
+    const auto first_deadline = Deadline(service, first);
+    const auto tail_deadline = Deadline(service, tail);
+    const auto branch_deadline = Deadline(service, branch);
+    const auto disk_deadline = Deadline(service, other);
+    const auto later_deadline = Deadline(service, later);
+    const auto writing_deadline = Deadline(service, writing);
+    MasterServiceTestPeer peer(service);
+    EXPECT_EQ(service.BatchProbePackedPages({first, miss, later}, tenant),
+              (std::vector<std::string>{"1", branch}));
+    const auto leased_branch = Deadline(service, branch);
+    EXPECT_GT(Deadline(service, first), first_deadline);
+    EXPECT_GT(leased_branch, branch_deadline);
+    for (const auto& key : {first, branch}) {
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(true));
+    }
+    // Losing siblings, an in-flight write and an exact key beyond the gap
+    // must remain untouched. No SSD refresh is queued by either read.
+    EXPECT_EQ(service.BatchProbePackedPages({PackedKey("f"), miss}, tenant),
+              (std::vector<std::string>{"0"}));
+    EXPECT_EQ(Deadline(service, tail), tail_deadline);
+    EXPECT_EQ(Deadline(service, writing), writing_deadline);
+    EXPECT_EQ(Deadline(service, other), disk_deadline);
+    EXPECT_EQ(Deadline(service, later), later_deadline);
+    EXPECT_TRUE(TakeRefreshes(service, ctx.client_id).empty());
+    for (const auto& key : {tail, writing, other, later}) {
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(false));
+    }
+    // The same short tail now matches exactly, alongside both full groups.
+    EXPECT_EQ(service.BatchProbePackedPages({first, later, tail}, tenant),
+              (std::vector<std::string>{"3"}));
+    EXPECT_GT(Deadline(service, later), later_deadline);
+    EXPECT_GT(Deadline(service, tail), tail_deadline);
+    for (const auto& key : {first, later, tail}) {
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(true));
+    }
+    ASSERT_TRUE(
+        service.PutEnd(ctx.client_id, writing, tenant, ReplicaType::MEMORY));
+    EXPECT_EQ(service.BatchProbePackedPages({writing}, tenant),
+              (std::vector<std::string>{"1"}));
+
+    // Plain write dedup remains lease-free. Only RefreshDisk queues a refresh.
+    ExpectResults(service.BatchProbeKey({}, {other, miss}, tenant),
+                  {true, false});
+    EXPECT_EQ(Deadline(service, other), disk_deadline);
+    EXPECT_EQ(peer.UserReadSincePutForTesting(other),
+              std::optional<bool>(false));
+    EXPECT_TRUE(TakeRefreshes(service, ctx.client_id).empty());
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::RefreshDisk, 1},
+                                        {other, miss}, tenant),
+                  {true, false});
+    EXPECT_GT(Deadline(service, other), disk_deadline);
+    EXPECT_EQ(peer.UserReadSincePutForTesting(other),
+              std::optional<bool>(true));
+    EXPECT_EQ(Deadline(service, branch), leased_branch);
+    EXPECT_EQ(peer.UserReadSincePutForTesting(branch),
+              std::optional<bool>(true));
+    EXPECT_EQ(TakeRefreshes(service, ctx.client_id),
+              (std::set<std::string>{tenant.MakeScopedKey(other)}));
+}
+
+TEST_F(BatchProbePolicyTest,
+       PackedPagesFindLongestReadableBranchBeyondNeighbors) {
+    ScopedPackedPagesMode mode(true, "4");
+    MasterService service(RefreshConfig());
+    const auto ctx = PrepareSimpleSegment(service);
+    const auto& tenant = TenantId::Default();
+    const auto left = PackedKey("abbf"), right = PackedKey("abd0");
+    const auto full = PackedKey("abcf"), tail = PackedKey("abc");
+    for (const auto& key : {left, full, right}) {
+        PutCompletedObject(service, ctx.client_id, key, {.replica_num = 1});
+    }
+    // Leave abc0..abce published but unreadable throughout the search.
+    for (char c : std::string_view("0123456789abcde")) {
+        ASSERT_TRUE(service.PutStart(ctx.client_id,
+                                     PackedKey(std::string("abc") + c), tenant,
+                                     1024, {.replica_num = 1}));
+    }
+    const auto probe = [&](const std::string& key) {
+        return service.BatchProbePackedPages({key}, tenant);
+    };
+    MasterServiceTestPeer peer(service);
+    const auto remove_leased = [&](const std::string& key) {
+        EXPECT_EQ(peer.UserReadSincePutForTesting(key),
+                  std::optional<bool>(true));
+        const auto result = service.Remove(key, tenant);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::OBJECT_HAS_LEASE);
+        ASSERT_TRUE(service.Remove(key, tenant, /*force=*/true));
+    };
+    // The readable predecessor shares only two pages. Search farther right.
+    const auto writing = PackedKey("abc0");
+    EXPECT_EQ(probe(writing), (std::vector<std::string>{"0", full}));
+    EXPECT_EQ(probe(tail), (std::vector<std::string>{"0", full}));
+    remove_leased(full);
+
+    // Mirror the search: skip busy predecessors to reach the short tail.
+    PutCompletedObject(service, ctx.client_id, tail, {.replica_num = 1});
+    EXPECT_EQ(probe(full), (std::vector<std::string>{"0", tail}));
+    remove_leased(tail);
+
+    // Both remaining branches match two pages. Only the winner is leased.
+    const auto tie = probe(writing);
+    ASSERT_EQ(tie.size(), 2u);
+    EXPECT_EQ(tie[0], "0");
+    ASSERT_TRUE(tie[1] == left || tie[1] == right);
+    const auto& loser = tie[1] == left ? right : left;
+    EXPECT_EQ(peer.UserReadSincePutForTesting(loser),
+              std::optional<bool>(false));
+    ASSERT_TRUE(service.Remove(loser, tenant));
+    remove_leased(tie[1]);
+    EXPECT_EQ(probe(writing), (std::vector<std::string>{"0"}));
+    EXPECT_EQ(peer.UserReadSincePutForTesting(writing),
+              std::optional<bool>(false));
+}
+
+TEST_F(BatchProbePolicyTest, PackedPagesRejectMalformedSuffixesAndEmptyInput) {
+    ScopedPackedPagesMode mode(true, "4");
+    MasterService service;
+    const auto& tenant = TenantId::Default();
+    const auto valid = PackedKey("abcd");
+    const auto ctx = PrepareSimpleSegment(service);
+    PutCompletedObject(service, ctx.client_id, valid, {.replica_num = 1});
+    const auto deadline = Deadline(service, valid);
+    EXPECT_TRUE(service.BatchProbePackedPages({}, tenant).empty());
+    EXPECT_TRUE(
+        service.BatchProbePackedPages({valid}, TenantId("_bad")).empty());
+    for (const auto& bad : {PackedKey(""), PackedKey("12345"), PackedKey("z"),
+                            PackedKey("0", 'A'), valid + ":",
+                            valid.substr(0, valid.size() - 1)}) {
+        // Validate the whole batch before granting any read leases.
+        EXPECT_TRUE(
+            service.BatchProbePackedPages({valid, bad}, tenant).empty());
+        EXPECT_TRUE(service.BatchProbePackedPages({PackedKey("f"), bad}, tenant)
+                        .empty());
+    }
+    EXPECT_EQ(Deadline(service, valid), deadline);
+    EXPECT_EQ(MasterServiceTestPeer(service).UserReadSincePutForTesting(valid),
+              std::optional<bool>(false));
+}
+
+TEST_F(BatchProbePolicyTest, PackedPageHeadsAreTenantScopedAndEvictable) {
+    ScopedPackedPagesMode mode(true, "4");
+    auto config = MakeStrictTenantConfig({"left", "right"});
+    config.default_kv_lease_ttl = 60000;
+    MasterService service(config);
+    const auto ctx = PrepareSimpleSegment(service);
+    const TenantId left("left"), right("right");
+    const auto a = PackedKey("1234"), b = PackedKey("1235");
+    PutCompletedObject(service, ctx.client_id, a, left, {.replica_num = 1});
+    PutCompletedObject(service, ctx.client_id, b, right, {.replica_num = 1});
+    EXPECT_EQ(service.BatchProbePackedPages({b}, left),
+              (std::vector<std::string>{"0", a}));
+    EXPECT_EQ(service.BatchProbePackedPages({a}, right),
+              (std::vector<std::string>{"0", b}));
+    const auto removal = service.Remove(a, left);
+    ASSERT_FALSE(removal.has_value());
+    EXPECT_EQ(removal.error(), ErrorCode::OBJECT_HAS_LEASE);
+    ASSERT_TRUE(service.Remove(a, left, /*force=*/true));
+    EXPECT_EQ(service.BatchProbePackedPages({b}, left),
+              (std::vector<std::string>{"0"}));
+    PutCompletedObject(service, ctx.client_id, a, left, {.replica_num = 1});
+    EXPECT_EQ(service.BatchProbePackedPages({b}, left),
+              (std::vector<std::string>{"0", a}));
+    // Both branches survive eviction until their read leases expire.
+    MasterServiceTestPeer peer(service);
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    for (const auto& tenant : {left, right}) {
+        MasterServiceTestPeer::MetadataAccessorRW accessor(
+            &service, {tenant, tenant == left ? a : b});
+        ASSERT_TRUE(accessor.Exists());
+        ASSERT_FALSE(accessor.Get().IsLeaseExpired());
+        SpinLocker locker(&accessor.Get().lock);
+        accessor.Get().lease_->SetDeadline({});
+    }
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    for (const auto& tenant : {left, right}) {
+        EXPECT_EQ(service.BatchProbePackedPages({a}, tenant),
+                  (std::vector<std::string>{"0"}));
+    }
+}
 
 TEST_F(BatchProbePolicyTest,
        RefreshDiskLeasesAllHitsAndOnlyRefreshesPrimaries) {

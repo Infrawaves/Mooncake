@@ -95,6 +95,41 @@ TEST_F(MasterServiceTest, RestoreLifecycleSuccessfulRestoreReachesReady) {
         service.ExistKey("restored_key", TenantId::Default()).value_or(false));
 }
 
+TEST_F(MasterServiceTest, RestoreRejectsKeysIncompatibleWithPackedPagesMode) {
+    const auto tail = std::string(64, '0') + ":" + std::string(64, '1');
+    const std::vector<std::pair<bool, std::string>> cases{
+        {false, "sglp4v1:" + tail},
+        {true, "sglp3v1:" + tail},
+        {true, "regular_key"}};
+    for (const auto& [enabled, key] : cases) {
+        SCOPED_TRACE(key);
+        ScopedPackedPagesMode mode(enabled);
+        MasterService service(MakeStrictTenantConfig({"default"}));
+        [[maybe_unused]] const auto ctx = PrepareSimpleSegment(service, "ep1");
+        const auto seg = MakeStandbySegment("seg", "ep1", 4096);
+        const auto entry = MakeStandbyEntry(key, 128, 0x1000, "ep1");
+        auto result = service.RestoreFromStandbySnapshot({entry}, 0, {seg});
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST_F(MasterServiceTest, RestoreRecreatesPackedPageHeadFromPhysicalName) {
+    ScopedPackedPagesMode mode(true, "3");
+    MasterService service(MakeStrictTenantConfig({"default"}));
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(service, "ep1");
+    const auto seg = MakeStandbySegment("seg", "ep1", 4096);
+    const auto head =
+        "sglp3v1:" + std::string(64, '0') + ":" + std::string(64, '1');
+    const auto key = head + ":" + std::string(64, '2');
+    auto entry = MakeStandbyEntry(key, 128, 0x1000, "ep1");
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({entry}, 0, {seg}));
+    EXPECT_EQ(service.BatchProbePackedPages({head}, TenantId::Default()),
+              (std::vector<std::string>{"0", key}));
+    EXPECT_EQ(service.BatchProbePackedPages({key}, TenantId::Default()),
+              (std::vector<std::string>{"1"}));
+}
+
 TEST_F(MasterServiceTest, RestoreLifecycleRestoreAfterServingIsRefused) {
     MasterService service(MakeStrictTenantConfig({"default"}));
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service, "ep1");

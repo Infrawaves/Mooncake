@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -441,6 +442,11 @@ class RealClient : public PyClient {
      */
     std::vector<int> batchProbeKey(const std::vector<std::string> &keys,
                                    const GrantLeasePolicy &policy = {});
+
+    // Decimal count of consecutive exact hits, then at most one longest
+    // readable branch. Both are leased. Empty means failure.
+    std::vector<std::string> batchProbePackedPages(
+        const std::vector<std::string> &keys);
 
     /**
      * @brief isExist / batchIsExist with options. With
@@ -1373,8 +1379,9 @@ class RealClient : public PyClient {
 
     // KV transfer sessions (process-local; not shared with DummyClient).
     // get_sessions_ stores a FilterQueryResult'd QueryResult (single complete
-    // supported replica + lease); ranges only compare lease locally (no
-    // Master). MEMORY uses BatchTransferReadRanges; DFS reads through
+    // supported replica + lease). Only immutable packed objects with SSD
+    // fallback enabled can requery. MEMORY uses BatchTransferReadRanges;
+    // DFS reads through
     // request-scoped staging; LOCAL_DISK restores on the owner then
     // BatchTransferReadOffloadRanges; DISK BatchGets into a temp buffer then
     // scatters by src_offset.
@@ -1493,9 +1500,10 @@ class RealClient : public PyClient {
         size_t result_index;
         Replica::Descriptor selected_replica;
         QueryResult cached_query_result;
-        std::vector<void *> destination_buffers;
-        std::vector<size_t> range_sizes;
-        std::vector<size_t> source_offsets;
+        // Borrowed from the synchronous caller across both read attempts.
+        std::span<void *const> destination_buffers;
+        std::span<const size_t> range_sizes;
+        std::span<const size_t> source_offsets;
         size_t transferred_bytes;
         std::chrono::steady_clock::time_point lease_deadline;
     };
@@ -1528,10 +1536,14 @@ class RealClient : public PyClient {
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         const std::vector<std::vector<size_t>> &all_src_offsets,
+        std::vector<int> &results, bool allow_requery);
+
+    void execute_session_range_reads(
+        std::vector<SessionRangeReadRequest> requests,
         std::vector<int> &results);
 
-    SessionRangeReadPlan classify_session_range_read_requests(
-        std::vector<SessionRangeReadRequest> requests,
+    void read_packed_ranges_with_fallback(
+        const std::vector<SessionRangeReadRequest> &requests,
         std::vector<int> &results);
 
     void execute_session_memory_range_reads(

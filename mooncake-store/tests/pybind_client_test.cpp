@@ -185,6 +185,41 @@ class RealClientTest : public ::testing::Test {
     }
 };
 
+TEST_F(RealClientTest, PackedPageProbeOverRpcLeasesExactAndSelectedBranch) {
+    ScopedEnvVar packed("MC_STORE_PACKED_PAGES", "1");
+    ScopedEnvVar default_width("MC_STORE_PACKED_PAGE_WIDTH");
+    const std::string prefix = "sglp2v1:" + std::string(64, 'a') + ":";
+    const std::string first = prefix + std::string(64, 'b');
+    const std::string tail = prefix + std::string(64, 'c');
+    const std::string longer = tail + ":" + std::string(64, 'd');
+    const std::string sibling = tail + ":" + std::string(64, 'e');
+    EXPECT_TRUE(py_client_->batchProbePackedPages({first}).empty());
+    StartMasterAndSetupClient();
+    ASSERT_FALSE(HasFatalFailure());
+
+    const std::string data = "payload";
+    EXPECT_LT(py_client_->put("plain", std::span<const char>(data)), 0);
+    const auto other_width =
+        "sglp4v1:" + std::string(64, 'a') + ":" + std::string(64, 'b');
+    EXPECT_LT(py_client_->put(other_width, std::span<const char>(data)), 0);
+    EXPECT_TRUE(py_client_->batchProbePackedPages({other_width}).empty());
+    ASSERT_EQ(py_client_->put(first, std::span<const char>(data)), 0);
+    ASSERT_EQ(py_client_->put(longer, std::span<const char>(data)), 0);
+    ASSERT_EQ(py_client_->put(sibling, std::span<const char>(data)), 0);
+    const auto reply = py_client_->batchProbePackedPages({first, tail});
+    ASSERT_EQ(reply.size(), 2u);
+    EXPECT_EQ(reply[0], "1");
+    ASSERT_TRUE(reply[1] == longer || reply[1] == sibling);
+    const auto& other = reply[1] == longer ? sibling : longer;
+    EXPECT_EQ(py_client_->remove(first), toInt(ErrorCode::OBJECT_HAS_LEASE));
+    EXPECT_EQ(py_client_->remove(reply[1]), toInt(ErrorCode::OBJECT_HAS_LEASE));
+    EXPECT_EQ(py_client_->remove(other), 0);
+    EXPECT_EQ(py_client_->remove(reply[1], true), 0);
+    EXPECT_EQ(py_client_->remove(first, true), 0);
+    EXPECT_EQ(py_client_->batchProbePackedPages({first, tail}),
+              std::vector<std::string>{"0"});
+}
+
 TEST_F(RealClientTest, BatchGetIntoUsesSelectedLocalDiskEndpoint) {
     StartMasterAndSetupClient();
 
@@ -1824,6 +1859,7 @@ TEST_F(RealClientTest, TestPutGetSessionRanges) {
 
 // Issue #3658: read SSD-only keys through a separate TCP client.
 TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
+    ScopedEnvVar metrics("MC_STORE_CLIENT_METRIC", "1");
     ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
     ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
                                  "bucket_storage_backend");
@@ -1890,6 +1926,7 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
     }
     ASSERT_EQ(reader->batch_get_session_start(keys), std::vector<int>(3, 0));
 
+    size_t expected_read_bytes = 0;
     auto read_ranges = [&](const std::vector<size_t>& offsets,
                            const std::vector<size_t>& sizes) {
         std::fill(dst.begin(), dst.end(), 'Z');
@@ -1912,6 +1949,7 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
                   std::vector<int>(keys.size(), total));
         EXPECT_EQ(reader->get_offload_rpc_read_count(), before + 1);
         EXPECT_EQ(dst, expected);
+        expected_read_bytes += keys.size() * total;
     };
     read_ranges({0, kPageSize, 2 * kPageSize, 3 * kPageSize},
                 {kPageSize, kPageSize, kPageSize, kPageSize});
@@ -1925,6 +1963,7 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
                   {{kPageSize}, {kPageSize}}, {{0}, {2 * kPageSize}}),
               std::vector<int>(2, kPageSize));
     EXPECT_EQ(reader->get_offload_rpc_read_count(), before_duplicate + 1);
+    expected_read_bytes += 2 * kPageSize;
     EXPECT_EQ(dst.substr(0, kPageSize), src.substr(0, kPageSize));
     EXPECT_EQ(dst.substr(kPageSize, kPageSize),
               src.substr(2 * kPageSize, kPageSize));
@@ -1937,6 +1976,7 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
             {{kPageSize}, {kPageSize}, {kPageSize}},
             {{std::numeric_limits<size_t>::max()}, {0}, {kObjectSize}}),
         (std::vector<int>{invalid, kPageSize, invalid}));
+    expected_read_bytes += kPageSize;
     const auto before_empty = reader->get_offload_rpc_read_count();
     EXPECT_EQ(reader->batch_get_into_multi_buffer_ranges(
                   {keys[0], keys[1]}, {{}, {nullptr}}, {{}, {1}}, {{}, {0}}),
@@ -1952,6 +1992,26 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
     EXPECT_EQ(reader->batch_get_into_multi_buffer_ranges(
                   {keys[1]}, {{dst.data()}}, {{1}}, {{0}}),
               (std::vector<int>{invalid}));
+
+    // Both counters must include the DRAM and SSD fragments exactly once.
+    // Neither the gaps in SSD windows nor rejected ranges are payload.
+    const auto counters = reader->client_->SerializeMetrics();
+    ASSERT_TRUE(counters.has_value());
+    for (const std::string name : {"mooncake_transfer_read_bytes",
+                                   "mooncake_transfer_read_operation_bytes"}) {
+        auto start = counters->find("\n" + name);
+        ASSERT_NE(start, std::string::npos) << name;
+        ++start;
+        const auto line =
+            counters->substr(start, counters->find('\n', start) - start);
+        EXPECT_TRUE(line.ends_with(" " + std::to_string(expected_read_bytes)))
+            << line;
+        if (name == "mooncake_transfer_read_operation_bytes") {
+            EXPECT_NE(
+                line.find("op_name=\"batch_get_into_multi_buffer_ranges\""),
+                std::string::npos);
+        }
+    }
     ASSERT_EQ(reader->unregister_buffer(dst.data()), 0);
     EXPECT_EQ(reader->tearDownAll(), 0);
 }

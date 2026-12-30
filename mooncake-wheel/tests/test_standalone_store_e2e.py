@@ -13,6 +13,7 @@ import os
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from mooncake.store import MooncakeDistributedStore
 
@@ -65,6 +66,55 @@ def setup_embedded_master(
     )
 
 
+class TestPackedMaster(unittest.TestCase):
+    def test_batch_probe_packed_pages(self) -> None:
+        store = MooncakeDistributedStore()
+        with patch.dict(
+            os.environ, MC_STORE_PACKED_PAGES="1", MC_STORE_PACKED_PAGE_WIDTH="4"
+        ):
+            self.assertEqual(setup_embedded_master(store), 0)
+        self.addCleanup(store.close)
+        self.assertLess(store.put("plain", b"page"), 0)
+        namespace = f"sglp4v1:{time.time_ns():064x}:"
+
+        def key(pages):
+            return namespace + ":".join(digit * 64 for digit in pages)
+
+        first = key("0123")
+        branches = [key("bc"), key("bd"), key("bdef")]
+        ties = [key("e1"), key("e2")]
+        later = key("4567")
+        probe = store.batch_probe_packed_pages
+        self.assertEqual(probe([]), [])
+        self.assertEqual(probe(["malformed"]), [])
+        self.assertEqual(probe([first]), ["0"])
+        for name in [first, *branches, *ties, later]:
+            self.assertEqual(store.put(name, b"page"), 0)
+            self.addCleanup(store.remove, name, True)
+        self.assertEqual(probe([key("bc") + ":bad"]), [])
+        self.assertEqual(probe([first, key("a"), later]), ["1"])
+        self.assertEqual(probe([first, key("bcde"), later]), ["1", key("bc")])
+        # Probe leases the exact prefix and the winning short tail before GET.
+        self.assertLess(store.remove(first), 0)
+        self.assertLess(store.remove(key("bc")), 0)
+        self.assertEqual(store.remove(later), 0)
+        self.assertEqual(store.remove(key("bd")), 0)
+        self.assertEqual(store.put(key("bd"), b"page"), 0)
+        self.assertEqual(probe([first, key("bde0")]), ["1", key("bdef")])
+        self.assertEqual(probe([key("bde")]), ["0", key("bdef")])
+        self.assertLess(store.remove(key("bdef")), 0)
+        # A fresh head makes the lease check independent of previous probes.
+        response = probe([first, key("e")])
+        self.assertEqual(len(response), 2)
+        self.assertEqual(response[0], "1")
+        self.assertIn(response[1], ties)
+        self.assertLess(store.remove(response[1]), 0)
+        loser = next(name for name in ties if name != response[1])
+        self.assertEqual(store.remove(loser), 0)
+        self.assertEqual(probe([first, *branches]), ["4"])
+        self.assertLess(store.remove(key("bd")), 0)
+
+
 class TestStandaloneStoreE2E(unittest.TestCase):
     """Put/get, batch, session-range, and tensor paths without mooncake_master."""
 
@@ -95,6 +145,11 @@ class TestStandaloneStoreE2E(unittest.TestCase):
         self.assertEqual(self.store.get_size(key), len(payload))
         self.assertEqual(self.store.get(key), payload)
         self.assertEqual(self.store.is_exist(key), 1)
+
+    def test_default_master_rejects_packed_pages(self) -> None:
+        key = f"sglp4v1:{time.time_ns():064x}:" + "b" * 64
+        self.assertEqual(self.store.batch_probe_packed_pages([key]), [])
+        self.assertLess(self.store.put(key, b"page"), 0)
 
     def test_batch_put_from_and_get(self) -> None:
         batch_size = 3

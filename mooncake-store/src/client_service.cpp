@@ -272,6 +272,19 @@ void CompleteScatterRanges(
     }
 }
 
+// Scatter bypasses TransferSubmitter::updateTransferMetrics. Count only the
+// completed ranges, not the full replicas or the SSD restore windows.
+void RecordScatterReadBytes(
+    ClientMetric* metrics,
+    const std::vector<tl::expected<int64_t, ErrorCode>>& results) {
+    if (!metrics) return;
+    uint64_t bytes = 0;
+    for (const auto& result : results) {
+        bytes += result.value_or(0);
+    }
+    if (bytes) metrics->transfer_metric.total_read_bytes.inc(bytes);
+}
+
 struct ReplicaTransferSummary {
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
@@ -4354,6 +4367,11 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
     return response;
 }
 
+tl::expected<std::vector<std::string>, ErrorCode> Client::BatchProbePackedPages(
+    const std::vector<std::string>& keys) {
+    return master_client_.BatchProbePackedPages(keys);
+}
+
 WeightRpcResult<WeightRevisionMetadata> Client::BeginWeightImport(
     const BeginWeightImportRequest& request) {
     return master_client_.BeginWeightImport(request);
@@ -5083,6 +5101,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
     CompleteScatterRanges(*this, builder, results, entry_errors,
                           "Failed to submit batch range read",
                           "Range read failed");
+    RecordScatterReadBytes(metrics_.get(), results);
     return results;
 }
 
@@ -5159,6 +5178,7 @@ Client::BatchTransferReadOffloadRanges(
                    << ", error=" << static_cast<int>(entry_errors[i].value());
         results[i] = tl::unexpected(entry_errors[i].value());
     }
+    RecordScatterReadBytes(metrics_.get(), results);
     return results;
 }
 

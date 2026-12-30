@@ -231,6 +231,7 @@ endif()
 
 install(
   FILES "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/async_store.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/packed_pages.py"
   DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
   COMPONENT python)
 

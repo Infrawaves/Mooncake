@@ -45,6 +45,7 @@
 #include "storage_backend.h"
 #include "tenant/quota_policy_store.h"
 #include "test_server_helpers.h"
+#include "transfer_metadata.h"
 #include "transfer_task.h"
 
 #include <span>
@@ -6814,6 +6815,234 @@ TEST_F(FileStorageBackupHeldReadTest,
        MultiBuffersFullPrimaryRestorePoolUsesBackup) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(std::_Exit(PrimaryStorageFailureChild(1, true)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+class FileStorageBackupPackedReadTest : public FileStorageBackupHeldReadTest {
+   protected:
+    void SetUp() override {
+        const auto set = [](const char* name, const char* value) {
+            std::optional<std::string> previous;
+            if (const char* old = std::getenv(name)) previous = old;
+            EXPECT_EQ(setenv(name, value, 1), 0);
+            return HGuard{[name, previous] {
+                EXPECT_EQ(previous ? setenv(name, previous->c_str(), 1)
+                                   : unsetenv(name),
+                          0);
+            }};
+        };
+        const auto packed = set("MC_STORE_PACKED_PAGES", "1");
+        const auto width = set("MC_STORE_PACKED_PAGE_WIDTH", "4");
+        FileStorageBackupHeldReadTest::SetUp();  // Master reads the mode once.
+    }
+
+    static std::string PackedKey(const std::string& hashes) {
+        std::string key = "sglp4v1:" + std::string(64, 'a');
+        for (char hash : hashes) key += ":" + std::string(64, hash);
+        return key;
+    }
+
+    int PackedSegmentFailureChild() {
+        unsetenv("MC_USE_TENT");
+        unsetenv("MC_USE_TEV1");
+        setenv("MC_SSD_BACKUP_SUSPECT_TTL_MS", "15000", 1);
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(120));
+            DumpStacksAndExit("packed segment fallback did not finish");
+        }).detach();
+        World w;
+        if (int c = Setup(w)) return c;
+        if (!r_->client_->HasClassicTransport("tcp"))
+            return Fail(12, "expected classic TCP reader");
+        const auto disk = PackedKey("1234"), mem = PackedKey("5678");
+        const auto cold = Payload(1, 1, 16384), hot = Payload(2, 1, 16384);
+        if (int c = PutWithSsd(*a_, *h_, disk, cold, 13)) return c;
+        SleepPast(kLeaseMs);
+        test::MasterServiceTestPeer(Ms()).RunBatchEvictForTesting(1.0, 1.0);
+        if (int c = PutWithSsd(*a_, *h_, mem, hot, 14)) return c;
+
+        // R has never opened A's segment. Remove only its TE descriptor
+        // from this child's HTTP server. A still serves the restore RPC.
+        const auto segment = a_->client_->GetSegmentEndpoint();
+        TransferMetadata metadata(master_.metadata_url());
+        GetResult lookup = GetResult::kUnavailable;
+        if (!metadata.getSegmentDesc(segment) ||
+            metadata.removeSegmentDesc(segment) != 0 ||
+            metadata.getSegmentDesc(segment, &lookup) ||
+            lookup != GetResult::kNotFound) {
+            return Fail(15, "could not unpublish A's segment");
+        }
+        const std::vector<std::string> keys{disk, mem};
+        if (r_->batch_get_session_start(keys) != std::vector<int>{0, 0})
+            return Fail(16, "open packed sessions");
+        const auto lay = MakeLayout({256, 128}, 1);
+        const auto before = r_->get_offload_rpc_read_count();
+        ObsLog log;
+        StartObserving(log);
+        const auto result = r_->batch_get_into_multi_buffer_ranges(
+            keys, {{lay.ptrs[0][0]}, {lay.ptrs[1][0]}}, lay.lens,
+            {{12291}, {4115}});
+        StopObserving();
+        r_->batch_get_session_end(keys);
+        const auto error = E(ErrorCode::TRANSFER_FAIL);
+        if (int c = CheckLog(log,
+                             {{segment, "Amem"},
+                              {a_->local_rpc_addr, "A"},
+                              {h_->local_rpc_addr, "H"}},
+                             {"query|" + disk + "|local_disk|A|ok",
+                              "query|" + mem + "|memory|Amem|ok",
+                              "read#0|" + disk + "|local_disk|A|" + error,
+                              "read#0|" + mem + "|memory|Amem|" + error,
+                              "mark_suspect|||A|", "mark_suspect|||Amem|",
+                              "query_backup|" + disk + "|local_disk|H|ok",
+                              "query_backup|" + mem + "|local_disk|H|ok",
+                              "read#1|" + disk + "|local_disk|H|256",
+                              "read#1|" + mem + "|local_disk|H|128"},
+                             "mark_suspect|||H|", 17,
+                             "unpublished primary segment"))
+            return c;
+        // One A restore and one combined H restore for both failed reads.
+        if (result != std::vector<int>{256, 128} ||
+            !Holds(lay, 0, cold.substr(12291, 256)) ||
+            !Holds(lay, 1, hot.substr(4115, 128)) || !GuardsIntact(lay) ||
+            !r_->IsSuspectEndpoint(segment) ||
+            !r_->IsSuspectEndpoint(a_->local_rpc_addr) ||
+            r_->get_offload_rpc_read_count() - before != 2 ||
+            FallbackAttempts(*r_) != 2 || FallbackOk(*r_) != 2) {
+            return Fail(18, "wrong packed segment fallback results");
+        }
+        return r_->unregister_buffer(buf_.data());
+    }
+
+    int PackedRangesChild(bool fallback) {
+        setenv("MC_SSD_BACKUP_READ_FALLBACK", fallback ? "1" : "0", 1);
+        setenv("MC_SSD_BACKUP_SUSPECT_TTL_MS", "15000", 1);
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(120));
+            DumpStacksAndExit("packed range fallback did not finish");
+        }).detach();
+        World w;
+        if (int c = Setup(w)) return c;
+        const auto disk = PackedKey("1234"), mem = PackedKey("5678");
+        constexpr size_t page = 227840;
+        constexpr size_t fourth = 3 * page + 19, second = page + 27;
+        const auto cold = Payload(1, 1, 4 * page);
+        const auto hot = Payload(2, 1, 4 * page);
+        if (int c = PutWithSsd(*a_, *h_, disk, cold, 12)) return c;
+        SleepPast(kLeaseMs);
+        test::MasterServiceTestPeer(Ms()).RunBatchEvictForTesting(1.0, 1.0);
+        if (int c = PutMemory(*h_, mem, hot, 13)) return c;
+        if (int c = Tags(w, disk, mem, 14)) return c;
+
+        // Lose the primary locally, without notifying the Master.
+        const auto record = Record(disk);
+        auto backend = Backend(*a_->file_storage_);
+        const auto key = TenantId::Default().MakeScopedKey(disk);
+        std::unordered_map<std::string, StorageObjectMetadata> metadata;
+        if (!backend || !backend->BatchQuery({key}, metadata) ||
+            !metadata.contains(key) ||
+            !backend->DeleteBucket(metadata.at(key).bucket_id) ||
+            Record(disk) != record) {
+            return Fail(16, "failed to leave an advertised missing primary");
+        }
+
+        const std::vector<std::string> keys{mem, disk};
+        for (bool bypass : {false, true}) {
+            if (bypass) r_->MarkSuspectEndpoint(w.ep_a);
+            if (r_->batch_get_session_start(keys) != std::vector<int>{0, 0}) {
+                return Fail(17, "open packed sessions");
+            }
+            // A bad range in the middle must not shift the retry's output.
+            // Read part of page 4 before page 2, leaving a gap in the source.
+            const Layout lay = MakeLayout({192, 96, 300}, 2);
+            std::vector<std::vector<void*>> buffers;
+            for (const auto& p : lay.ptrs)
+                buffers.emplace_back(p.begin(), p.end());
+            const auto before = r_->get_offload_rpc_read_count();
+            const auto result = r_->batch_get_into_multi_buffer_ranges(
+                {mem, disk, disk}, buffers, lay.lens,
+                {{17, 900}, {cold.size(), 0}, {fourth, second}});
+            r_->batch_get_session_end(keys);
+            if (!fallback) {
+                if (result != std::vector<int>{192,
+                                               Code(ErrorCode::INVALID_PARAMS),
+                                               Code(ErrorCode::INVALID_KEY)} ||
+                    !Holds(lay, 0, hot.substr(17, 64) + hot.substr(900, 128)) ||
+                    !Untouched(lay, 1) || !Untouched(lay, 2) ||
+                    !GuardsIntact(lay) || FallbackAttempts(*r_) != 0 ||
+                    r_->get_offload_rpc_read_count() - before != 1) {
+                    return Fail(20, "disabled fallback changed range results");
+                }
+                break;
+            }
+            if (result != std::vector<int>{192, Code(ErrorCode::INVALID_PARAMS),
+                                           300} ||
+                !Holds(lay, 0, hot.substr(17, 64) + hot.substr(900, 128)) ||
+                !Untouched(lay, 1) ||
+                !Holds(lay, 2,
+                       cold.substr(fourth, 100) + cold.substr(second, 200)) ||
+                !GuardsIntact(lay)) {
+                return Fail(18, "wrong packed range bytes, indices or guards");
+            }
+            // Only the first cold read retries. The suspect bypass starts on H.
+            if (FallbackAttempts(*r_) != 1 || FallbackOk(*r_) != 1 ||
+                r_->get_offload_rpc_read_count() - before != (bypass ? 1 : 2) ||
+                r_->IsSuspectEndpoint(w.ep_a) != bypass ||
+                DiskEndpoint(r_->client_->Query(disk)) != w.ep_a) {
+                return Fail(19, "unexpected packed retry or primary selection");
+            }
+        }
+        // Let a valid immutable object's session expire before its range call.
+        // Only the opted-in reader may obtain a fresh lease and read again.
+        if (r_->batch_get_session_start({mem}) != std::vector<int>{0}) {
+            return Fail(21, "open packed lease test");
+        }
+        SleepPast(kLeaseMs);
+        // Repeated keys must share the expired snapshot until the batch is
+        // validated. Use distinct destinations to detect shifted results.
+        const Layout lay = MakeLayout({256, 128}, 1);
+        const auto before = FallbackAttempts(*r_);
+        const auto result = r_->batch_get_into_multi_buffer_ranges(
+            {mem, mem}, {{lay.ptrs[0][0]}, {lay.ptrs[1][0]}}, lay.lens,
+            {{second}, {fourth}});
+        r_->batch_get_session_end({mem});
+        if (!GuardsIntact(lay) ||
+            FallbackAttempts(*r_) != before + (fallback ? 2 : 0)) {
+            return Fail(22, "unexpected packed lease renewal");
+        }
+        if (fallback) {
+            if (result != std::vector<int>{256, 128} ||
+                !Holds(lay, 0, hot.substr(second, 256)) ||
+                !Holds(lay, 1, hot.substr(fourth, 128))) {
+                return Fail(23,
+                            "incorrect repeated packed range after renewal");
+            }
+        } else if (result !=
+                       std::vector<int>{Code(ErrorCode::LEASE_EXPIRED),
+                                        Code(ErrorCode::INVALID_PARAMS)} ||
+                   !Untouched(lay, 0) || !Untouched(lay, 1)) {
+            return Fail(24, "disabled fallback renewed expired session");
+        }
+        return r_->unregister_buffer(buf_.data());
+    }
+};
+
+TEST_F(FileStorageBackupPackedReadTest,
+       MissingSegmentFallsBackForDiskAndMemory) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PackedSegmentFailureChild()),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(FileStorageBackupPackedReadTest, MissingPrimaryAndSuspectBypass) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PackedRangesChild(true)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(FileStorageBackupPackedReadTest, DisabledFallbackPreservesShortRead) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(PackedRangesChild(false)),
                 ::testing::ExitedWithCode(0), "");
 }
 
