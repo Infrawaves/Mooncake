@@ -261,7 +261,10 @@ void CompleteScatterRanges(
         }
         return;
     }
-    (void)operation->wait();
+    // A backup read would reuse the same destination buffers.
+    if (!operation->wait().ok() && operation->mayBeInFlight()) {
+        NoteUnquiescedTransferFailure();
+    }
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].has_value() || !entry_errors[i].has_value()) {
             continue;

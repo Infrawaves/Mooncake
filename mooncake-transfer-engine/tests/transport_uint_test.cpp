@@ -746,6 +746,10 @@ class PartialFailureSubmissionTransport : public BatchResultTransport {
    public:
     Status submitTransferTask(
         const std::vector<TransferTask*>& tasks) override {
+        if (hold_callback && !tasks.empty()) {
+            pinned = &toBatchDesc(tasks.front()->batch_id);
+            pinned->active_completion_callbacks.fetch_add(1);
+        }
         for (auto* task : tasks) {
             request_counts.push_back(task->request_count);
             task->slice_count = task->request_count;
@@ -772,6 +776,8 @@ class PartialFailureSubmissionTransport : public BatchResultTransport {
 
     void addExtraSlice() { extra_slice_ = true; }
 
+    bool hold_callback = false;
+    BatchDesc* pinned = nullptr;
     std::vector<size_t> request_counts;
 
    private:
@@ -1811,12 +1817,20 @@ TEST_F(TransportTest, ScatterSubmitFailurePreservesCompletedFragments) {
         };
         auto operation = engine.submitScatter({range, range});
         EXPECT_FALSE(operation.wait().ok());
+        EXPECT_EQ(operation.mayBeInFlight(), transport->hold_callback);
+        if (transport->pinned) {
+            transport->pinned->active_completion_callbacks.fetch_sub(1);
+            transport->pinned = nullptr;
+        }
         return fragment_ok;
     };
 
     EXPECT_EQ(run(), (std::vector<bool>{true, false}));
     EXPECT_EQ(transport->request_counts, (std::vector<size_t>{2}));
     transport->addExtraSlice();
+    EXPECT_EQ(run(), (std::vector<bool>{false, false}));
+    // A callback still holding the batch must block retry.
+    transport->hold_callback = true;
     EXPECT_EQ(run(), (std::vector<bool>{false, false}));
 }
 
@@ -2104,8 +2118,10 @@ TEST_F(TransportTest, LegacyScatterDrainWaitsForEventPublication) {
 
     auto operation = engine.submitScatter({range});
     EXPECT_TRUE(operation.waitFor(std::chrono::milliseconds(20)).IsClock());
+    EXPECT_TRUE(operation.mayBeInFlight());
     transport->publishCompletion();
     EXPECT_FALSE(operation.wait().ok());
+    EXPECT_FALSE(operation.mayBeInFlight());
 }
 #endif
 TEST_F(TransportTest, CqMarkSuccessPublishesBatchFinishedTaskCount) {
